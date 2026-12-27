@@ -42,7 +42,7 @@ internal fun aacEldStartupSetting(service: XposedService, choice: Boolean? = nul
 }.getOrNull()
 
 @Composable
-internal fun HearingVolumeSetup() {
+internal fun HearingVolumeSetup(modifier: Modifier = Modifier) {
     if (!supportsHearingVolumeSetup(Build.DEVICE, Build.VERSION.SDK_INT)) return
     val status by XposedState.state.collectAsStateWithLifecycle()
     if (!status.available || !status.bluetoothScopeEnabled) return
@@ -65,10 +65,10 @@ internal fun HearingVolumeSetup() {
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { update() }
     if (failed) {
         Text("Couldn’t verify the AAC-ELD setting. Check Bluetooth access in Xposed and reopen this screen.",
-            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+            modifier = modifier, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
     }
     val checked = enabled ?: return
-    Column {
+    Column(modifier) {
         Row(
             Modifier.fillMaxWidth().toggleable(checked, enabled = !busy, role = Role.Switch,
                 onValueChange = { update(it) }).heightIn(min = 56.dp),
@@ -78,7 +78,7 @@ internal fun HearingVolumeSetup() {
             Text("Use AAC-ELD for Bluetooth audio", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
             Switch(checked, onCheckedChange = null, enabled = !busy)
         }
-        Text("The test needs AAC-ELD. This setting also affects regular Bluetooth playback. " +
+        Text("Hearing Test needs AAC-ELD. This setting also affects regular Bluetooth playback. " +
             "After changing it, pause audio, turn Bluetooth off and back on, then reconnect your AirPods.",
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }

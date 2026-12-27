@@ -56,6 +56,7 @@ import me.kavishdevar.librepods.presentation.components.primitives.StyledScaffol
 import me.kavishdevar.librepods.presentation.components.primitives.styledListItem
 import me.kavishdevar.librepods.presentation.components.primitives.styledToggle
 import me.kavishdevar.librepods.presentation.overlays.QuickSetting
+import me.kavishdevar.librepods.presentation.screens.apple.HearingVolumeSetup
 import me.kavishdevar.librepods.presentation.viewmodel.AppSettingsViewModel
 import me.kavishdevar.librepods.services.FirmwareUpdateNotifications
 import me.kavishdevar.librepods.utils.XposedState
@@ -133,6 +134,9 @@ fun AppSettingsScreen(
 
             PrivilegedAccessSetting()
             Spacer(modifier = Modifier.height(16.dp))
+
+            // The codec preference survives disconnects. Keep it reachable without a test session.
+            HearingVolumeSetup(Modifier.padding(bottom = 16.dp))
 
             StyledList(
                 title = stringResource(R.string.advanced_options),

@@ -339,8 +339,9 @@ to verify the volume reported by the AirPods.
 **AAC-ELD is off by default.** On **Bluetooth volume unavailable** or
 **Before you begin**, turn on **Use AAC-ELD for Bluetooth audio**. This
 setting also affects regular Bluetooth playback. It stays on after the test
-until you turn it off on the same screen. After either change, pause audio,
-turn Bluetooth off and back on, then reconnect the AirPods.
+until you turn it off. You can also change it in **LibrePods → Settings**
+with the AirPods disconnected. After either change, pause audio, turn
+Bluetooth off and back on, then reconnect the AirPods.
 
 1. Wear both AirPods in a quiet place and select them as your media output.
    Pause playback, calls, microphone use, head tracking and heart rate.

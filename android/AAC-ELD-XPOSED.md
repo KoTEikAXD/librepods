@@ -21,7 +21,8 @@ for microphone routing.
   running Android 17 with AirPods Pro 3 on 9B47, open
   [Hearing Health → Hearing Test](README.md#hearing-test) in the public APK
   and toggle **Use AAC-ELD for Bluetooth audio**. The choice persists
-  after the test and applies to regular playback. The separate
+  after the test and applies to regular playback. You can also change it
+  in **LibrePods → Settings** with no AirPods connected. The separate
   [developer tool](tools/eld-prototype-control/README.md)
   still requires a matching, same-signed debug installation.
 - A peer that advertises compatible Apple capabilities and accepts the
