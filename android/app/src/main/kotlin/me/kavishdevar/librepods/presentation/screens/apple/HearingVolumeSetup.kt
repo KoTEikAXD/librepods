@@ -33,8 +33,11 @@ internal fun aacEldStartupSetting(service: XposedService, choice: Boolean? = nul
         service.scope.none { it in NativeGameTransportRules.BLUETOOTH_PACKAGES }) return null
     val prefs = service.getRemotePreferences(NativeGameTransportRules.APP)
     if (choice == null) return prefs.getBoolean(AAC_ELD_HOOK, false)
-    if (service !== XposedServiceHolder.service || !prefs.edit().putBoolean(AAC_ELD_HOOK, choice).commit())
-        return null
+    // The KTX edit block discards commit's result. A failed remote write can
+    // still appear in the local cache, so require both commit and readback.
+    val editor = prefs.edit()
+    editor.putBoolean(AAC_ELD_HOOK, choice)
+    if (service !== XposedServiceHolder.service || !editor.commit()) return null
     prefs.getBoolean(AAC_ELD_HOOK, !choice).takeIf { it == choice && service === XposedServiceHolder.service }
 }.getOrNull()
 
