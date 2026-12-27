@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: Publish a signed GitHub release (main pushes publish automatically)
+        description: Publish a signed GitHub release (Android changes on main publish automatically)
         type: boolean
         default: false
       release_tag:
@@ -31,6 +31,11 @@ on:
 
 permissions:
   contents: read
+
+# Replace stale pull request builds without interrupting main, tags or manual releases.
+concurrency:
+  group: android-ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -43,13 +48,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: true
           fetch-depth: 0
           persist-credentials: false
           ref: ${{ github.sha }}
       - name: Validate build and release metadata
         id: metadata
         env:
+          PUSH_BEFORE: ${{ github.event.before }}
           REQUEST_RELEASE: ${{ inputs.publish_release || false }}
           REQUEST_TAG: ${{ inputs.release_tag || '' }}
         run: |
@@ -70,16 +75,14 @@ jobs:
           java-version: 21
       - uses: gradle/actions/setup-gradle@v4
         with:
-          cache-read-only: ${{ github.event_name == 'pull_request' }}
-      - name: Cache Robolectric Android runtimes
-        uses: actions/cache@v4
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+      - name: Restore Robolectric Android runtimes
+        id: robolectric
+        uses: actions/cache/restore@v4
         with:
-          # Robolectric downloads its Android runtimes outside Gradle's dependency cache.
-          # Retain them across runners to avoid repeated large Maven Central downloads.
+          # Change only when the Robolectric version or tested Android SDKs change.
           path: ~/.m2/repository/org/robolectric
-          key: ${{ runner.os }}-${{ runner.arch }}-robolectric-v1-${{ hashFiles('android/app/build.gradle.kts', 'android/app/src/test/**') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-robolectric-v1-
+          key: ${{ runner.os }}-${{ runner.arch }}-robolectric-4.17-sdk33-37
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:
@@ -184,6 +187,12 @@ jobs:
       - name: Test, lint and build Android APKs
         working-directory: android
         run: ./gradlew --no-daemon :core:lintDebug :app:verifyPixel
+      - name: Save Robolectric Android runtimes
+        if: github.ref == 'refs/heads/main' && steps.robolectric.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: ${{ steps.robolectric.outputs.cache-primary-key }}
       - name: Verify AAC-ELD PCM32 and spatial-control APK payloads
         run: python3 .github/scripts/verify_android_codec.py --build-tools "$ANDROID_HOME/build-tools/36.0.0"
       - name: Verify trusted APK signatures
@@ -202,6 +211,7 @@ jobs:
         if: always()
         with:
           name: android-check-results
+          retention-days: 3
           path: |
             android/core/build/reports/tests/
             android/core/build/test-results/
@@ -224,6 +234,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: apk-debug
+          retention-days: 7
           path: artifacts/debug/*
           if-no-files-found: error
       - name: Verify and checksum release APK
@@ -245,6 +256,7 @@ jobs:
         if: steps.metadata.outputs.publish_release == 'true'
         with:
           name: apk-release
+          retention-days: 7
           path: artifacts/release/*
           if-no-files-found: error
       - name: Remove signing material
@@ -264,7 +276,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.build.outputs.commit }}
-          fetch-depth: 0
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:

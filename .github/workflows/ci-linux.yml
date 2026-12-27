@@ -32,6 +32,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: librepods-linux
+          retention-days: 7
           path: |
             linux/build/librepods
             linux/build/librepods-ctl

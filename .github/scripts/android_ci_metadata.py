@@ -21,7 +21,19 @@ def app_version(properties):
     return f"{major}.{minor}.{patch}{prerelease}-pixel{pixel}", code
 
 
-def release_request(event, ref, requested, tag, repository="", version="", commit=""):
+def android_changed(before, commit):
+    # Compare the entire push, including merges. A new branch has no previous tree.
+    if before == "0" * 40:
+        return True
+    if not re.fullmatch(r"[0-9a-f]{40}", before):
+        raise ValueError("Missing or invalid main push base")
+    result = subprocess.run(["git", "diff", "--quiet", before, commit, "--", "android/"])
+    if result.returncode not in (0, 1):
+        raise RuntimeError("Cannot determine Android changes for automatic release")
+    return result.returncode == 1
+
+
+def release_request(event, ref, requested, tag, repository="", version="", commit="", before=""):
     tagged = event == "push" and ref.startswith("refs/tags/")
     automatic = repository == "Ripthulhu/librepods" and event == "push" and ref == "refs/heads/main"
     publish = tagged or automatic or (event == "workflow_dispatch" and requested == "true")
@@ -29,6 +41,8 @@ def release_request(event, ref, requested, tag, repository="", version="", commi
     if automatic:
         if not re.fullmatch(r"[0-9a-f]{40}", commit) or not re.fullmatch(r"[A-Za-z0-9._-]+", version):
             raise ValueError("Automatic releases require the exact version and source commit")
+        if not android_changed(before, commit):
+            return False, ""
         tag = f"v{version}-{commit[:12]}"
     if publish and not re.fullmatch(r"(?:v|pixel-)[A-Za-z0-9][A-Za-z0-9._-]*", tag):
         raise ValueError("Publishing requires an explicit v* or pixel-* release tag")
@@ -48,6 +62,8 @@ def trusted_signing_source(repository, event, ref, commit, main_commit, on_main)
 
 
 def self_test():
+    from unittest.mock import patch
+
     root = Path(__file__).resolve().parents[2]
     workflow = (root / ".github/workflows/ci-android.yml").read_text()
     assert "inputs.branch" not in workflow, "Source overrides can bypass the workflow ref's signing trust"
@@ -69,12 +85,27 @@ def self_test():
     assert release_request("workflow_dispatch", "refs/heads/main", "true", "pixel-11") == (True, "pixel-11")
     assert release_request("push", "refs/tags/v2.0.0", "false", "") == (True, "v2.0.0")
     commit = "a" * 40
-    assert release_request("push", "refs/heads/main", "false", "", "Ripthulhu/librepods",
-                           "2.0.0-alpha.1-pixel115", commit) == (True, "v2.0.0-alpha.1-pixel115-aaaaaaaaaaaa")
+    main_push = ("push", "refs/heads/main", "false", "", "Ripthulhu/librepods", "2.0.0-alpha.1-pixel115", commit)
+    expected = (True, "v2.0.0-alpha.1-pixel115-aaaaaaaaaaaa")
+    assert release_request(*main_push, "0" * 40) == expected
+    base = "b" * 40
+    with patch.object(subprocess, "run") as diff:
+        diff.return_value.returncode = 0
+        assert release_request(*main_push, base) == (False, "")
+        diff.assert_called_once_with(["git", "diff", "--quiet", base, commit, "--", "android/"])
+        diff.return_value.returncode = 1
+        assert release_request(*main_push, base) == expected
+        diff.return_value.returncode = 128
+        try:
+            release_request(*main_push, base)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("Automatic release accepted an unreadable push base")
     assert release_request("push", "refs/heads/main", "false", "", "another/librepods", "v1", commit) == (False, "")
     for invalid_version, invalid_commit in (("", commit), ("v1\ninjected=value", commit), ("v1", "short")):
         try:
-            release_request("push", "refs/heads/main", "false", "", "Ripthulhu/librepods", invalid_version, invalid_commit)
+            release_request("push", "refs/heads/main", "false", "", "Ripthulhu/librepods", invalid_version, invalid_commit, "0" * 40)
         except ValueError:
             pass
         else:
@@ -114,7 +145,7 @@ if __name__ == "__main__":
         repository = os.environ["GITHUB_REPOSITORY"]
         publish, tag = release_request(event, ref,
                                        os.environ.get("REQUEST_RELEASE", "false"), os.environ.get("REQUEST_TAG", ""),
-                                       repository, version, commit)
+                                       repository, version, commit, os.environ.get("PUSH_BEFORE", ""))
         if publish:
             subprocess.run(["git", "check-ref-format", f"refs/tags/{tag}"], check=True)
         sign = False
