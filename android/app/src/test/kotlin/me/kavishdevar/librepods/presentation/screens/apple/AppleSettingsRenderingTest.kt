@@ -30,7 +30,6 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import java.io.File
-import me.kavishdevar.librepods.BuildConfig
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifier
 import me.kavishdevar.librepods.core.devices.AirPodsModel
@@ -136,7 +135,7 @@ class AppleSettingsRenderingTest {
 
             fun checkHearingLinks() {
                 val links = buildMap {
-                    if (BuildConfig.HEARING_BENCH) put("hearing-test", "Hearing Test")
+                    put("hearing-test", "Hearing Test")
                     put("ear-tip-fit", text(R.string.acoustic_seal_test))
                     put("diagnostics", text(R.string.vent_title))
                     put("hearing-protection", text(R.string.hearing_protection))

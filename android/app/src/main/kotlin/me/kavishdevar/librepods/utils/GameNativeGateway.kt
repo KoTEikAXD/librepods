@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package me.kavishdevar.librepods.utils
 
+import me.kavishdevar.librepods.BuildConfig
+
 /** Calls run serially in the Bluetooth process; implementations must return without waiting for HCI. */
 internal interface GameNativeGateway {
     fun query(): LongArray
@@ -60,14 +62,22 @@ internal object NativeGameTransportRules {
         RESTORE, BEGIN_CLOCK, BEGIN_PACED_DRAIN, CANCEL_CLOCK -> holdSerial.takeIf { it > 0 } ?: 0
         else -> 0 // No receipt means no authority over an existing shared-app hold.
     }
+    private fun validVolumeAction(action: Int, target: Int?) = when (action) {
+        VOLUME_SNAPSHOT, RECONFIRM_LISTENING_LEVEL -> target == null
+        0, 2 -> BuildConfig.HEARING_BENCH && target == null
+        1 -> BuildConfig.HEARING_BENCH && (target == null || target in 1..126)
+        else -> false
+    }
+
     fun validPayload(operation: Int, peer: ByteArray?, generation: Long, nativeSerial: Long,
         encoderGeneration: Long = 0, aclHandle: Int = 0, holdSerial: Long = 0,
         interval: Int = 0, drift: Int = 0, volumeTarget: Int? = null) =
-        (volumeTarget == null || operation == EXACT_VOLUME && interval == 1 && volumeTarget in 1..126) &&
+        (volumeTarget == null || operation == EXACT_VOLUME) &&
         when (operation) {
             HEARING_BENCH, EXACT_VOLUME -> validPeer(peer) && generation == 0L && nativeSerial == 0L &&
-                encoderGeneration == 0L && aclHandle == 0 && holdSerial == 0L &&
-                interval in 0..(if (operation == HEARING_BENCH) LAST_HEARING_TRIAL else RECONFIRM_LISTENING_LEVEL) && drift == 0
+                encoderGeneration == 0L && aclHandle == 0 && holdSerial == 0L && drift == 0 &&
+                if (operation == EXACT_VOLUME) validVolumeAction(interval, volumeTarget)
+                else BuildConfig.HEARING_BENCH && interval in 0..LAST_HEARING_TRIAL
             QUERY, CANCEL, RELEASE -> peer == null && generation == 0L && nativeSerial == 0L &&
                 encoderGeneration == 0L && aclHandle == 0 && holdSerial == 0L && interval == 0 && drift == 0
             PROBE_FLUSH, READ_FLUSH, PREPARE -> validPeer(peer) && generation > 0 && nativeSerial == 0L &&

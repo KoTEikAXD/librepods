@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Private measurement only, installed on the hash-matched Pixel 17 image.
+// Guided listening requires a confirmed receiver volume on a supported Pixel image.
 // Observe the control callback pair after AVCT reassembly, before AVRC
 // consumes the reply. Never modify, suppress or synthesize control packets.
 namespace volume {

@@ -14,6 +14,10 @@ import java.util.UUID
 internal class ListeningArchive(root: File) {
     private val directory = root.resolve("listening-history")
 
+    fun hasAttempts(): Boolean = synchronized(lock) {
+        Files.exists(directory.toPath(), NOFOLLOW_LINKS) && entries().isNotEmpty()
+    }
+
     fun save(id: String, right: Boolean, csv: String) {
         require(attemptId.matches(id))
         val side = if (right) "right" else "left"

@@ -44,6 +44,7 @@ import me.kavishdevar.librepods.core.devices.fitPrimaryGeneration
 import me.kavishdevar.librepods.core.devices.hearingBackupPair
 import me.kavishdevar.librepods.core.devices.wearingBothForFit
 import me.kavishdevar.librepods.core.devices.readyForHearingBench
+import me.kavishdevar.librepods.utils.RelativePlayer
 import me.kavishdevar.librepods.presentation.components.primitives.MaterialButtonStyle
 import me.kavishdevar.librepods.presentation.components.primitives.StyledButton
 import me.kavishdevar.librepods.presentation.components.primitives.StyledScaffold
@@ -142,7 +143,7 @@ internal fun AcousticSealScreen(viewModel: AppleViewModel, navigateBack: (() -> 
         val lifecycle = LocalLifecycleOwner.current.lifecycle
         val window = LocalWindowInfo.current
         val checks = remember(scope, window, lifecycle, viewModel) {
-            val quiet = if (BuildConfig.HEARING_BENCH && android.os.Build.VERSION.SDK_INT >= 36)
+            val quiet = if (android.os.Build.VERSION.SDK_INT >= 36)
                 HearingQuietMode(device.context) else null
             SealChecks(scope, quiet) {
                 window.isWindowFocused && lifecycle.currentState == Lifecycle.State.RESUMED &&
@@ -205,7 +206,7 @@ internal fun AcousticSealScreen(viewModel: AppleViewModel, navigateBack: (() -> 
             }
         }
         SoundEffectOnInteraction(enabled = false) {
-            if (BuildConfig.HEARING_BENCH && android.os.Build.VERSION.SDK_INT >= 36 && guidedWear != null) {
+            if (android.os.Build.VERSION.SDK_INT >= 36 && guidedWear != null) {
                 val leave: () -> Unit = { navigateBack?.invoke() }
                 val fit = (view as? SealView.Measured)?.verdict
                 val passed = fit?.leftGoodSeal == true && fit.rightGoodSeal
@@ -232,7 +233,7 @@ internal fun AcousticSealScreen(viewModel: AppleViewModel, navigateBack: (() -> 
                 } else {
                     HearingPreparation(device, session, checks, view, ::startTest, ::stop,
                         next = { if (!checks.busy && passed && !volumeUnconfirmed) showListening = true },
-                        back = leave)
+                        back = leave, readerAvailable = { RelativePlayer(device.context, address) {}.readerAvailable() })
                 }
                 return@SoundEffectOnInteraction
             }

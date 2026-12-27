@@ -221,15 +221,15 @@ effective per-stream attenuation or actual sample values.
 
 ## Private Pixel path
 
-For the in-ear experiment, follow the [relative listening comparison](relative/README.md).
-The encoder checks below are separate and run with both buds on the table.
+Standard builds include the [guided tone comparison](relative/README.md).
+The private encoder checks below run with both buds on the table.
 
 The Android app has a separate, opt-in measurement path. Build with
 `-PpixelHearingBench=true` on a private ARM64 PCM32 build with the seal
 screen available. Both app and Bluetooth process must load the same build.
 With both buds on the table, open Ear Tip Fit Test and select Run encoder
 comparison. Do not wear the buds during this check. Ordinary builds omit
-the measurement command handler and native observer.
+the bench command handler and encoder measurement observer.
 
 The player requires an idle, matching A2DP route, control session and live
 out-of-ear reports. It leaves stream volume, fitting and hearing-test mode

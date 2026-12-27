@@ -17,9 +17,13 @@ for microphone routing.
 - **Codec opt-in.** Debug and Release APKs contain the encoder. The
   Bluetooth process checks `aac_eld_hook` at startup, defaulting to off.
   This is separate from Apple identity (`vendor_id_hook`), the Shizuku
-  grant and Android’s codec preference. For developers, the
-  [opt-in tool](tools/eld-prototype-control/README.md) targets a matching,
-  same-signed debug installation. It is not a switch for the public APK.
+  grant and Android’s codec preference. On a supported Pixel 10 Pro XL
+  running Android 17 with AirPods Pro 3 on 9B47, open
+  [Hearing Health → Hearing Test](README.md#hearing-test) in the public APK
+  and toggle **Use AAC-ELD for Bluetooth audio**. The choice persists
+  after the test and applies to regular playback. The separate
+  [developer tool](tools/eld-prototype-control/README.md)
+  still requires a matching, same-signed debug installation.
 - A peer that advertises compatible Apple capabilities and accepts the
   configuration. Android must select the software Bluetooth path.
 

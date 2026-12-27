@@ -18,11 +18,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
-import me.kavishdevar.librepods.BuildConfig
 
 @Composable
 internal fun QuietModeSetup() {
-    if (!BuildConfig.HEARING_BENCH || Build.VERSION.SDK_INT < 36) return
+    if (Build.VERSION.SDK_INT < 36) return
     val context = LocalContext.current
     val manager = remember(context) { context.getSystemService(NotificationManager::class.java) }
     var allowed by remember { mutableStateOf(false) }

@@ -1,4 +1,4 @@
-"""Verify full AAC-ELD/PCM32 APKs and bundle their exact encoder source."""
+"""Verify Android audio and hearing test payloads and bundle the exact encoder source."""
 import argparse
 import gzip
 import hashlib
@@ -23,6 +23,8 @@ MARKER_PREFIX = b"LIBREPODS_AAC_ELD_BUILD_V1;"
 FDK_REVISION = "cac04476081a23c870fed05c36228cd02c5e7c3d"
 MARKER = MARKER_PREFIX + b"backend=owned-fdk;pcm_bits=32;fdk=" + FDK_REVISION.encode() + b"\0"
 NATIVE_ENTRY = "lib/arm64-v8a/libfluoride_hooks.so"
+VOLUME_JNI = b"Java_me_kavishdevar_librepods_utils_NativeBridge_volumeProof\0"
+BENCH_JNI = b"Java_me_kavishdevar_librepods_utils_NativeBridge_hearingBench\0"
 SPATIAL_ENTRY = "lib/arm64-v8a/libpixel_spatial_control.so"
 SPATIAL_JNI = tuple(b"Java_me_kavishdevar_librepods_shizuku_SpatialNativeClient_" + method + b"\0"
                     for method in (b"nativeRequest", b"nativeRelease", b"nativeSnapshot"))
@@ -100,6 +102,12 @@ def payload(archive, expected_notices):
     require(archive.getinfo(NATIVE_ENTRY).file_size <= 64 * 1024 * 1024, "Native library exceeds verification bound")
     native = archive.read(NATIVE_ENTRY)
     native_contract(native)
+    require(VOLUME_JNI in native, "APK is missing the hearing test volume check")
+    require(BENCH_JNI not in native, "APK includes the private hearing bench")
+    # The settings row key survives R8. Match the complete length-prefixed DEX string.
+    dex = [entry for entry in archive.infolist() if re.fullmatch(r"classes(?:[2-9]|[1-9]\d+)?\.dex", entry.filename)]
+    require(sum(entry.file_size for entry in dex) <= 256 * 1024 * 1024, "DEX files exceed verification bound")
+    require(any(b"\x0chearing-test\0" in archive.read(entry) for entry in dex), "APK is missing the Hearing Test row")
     require(SPATIAL_ENTRY in names, "APK has no ARM64 spatial-control client")
     require(archive.getinfo(SPATIAL_ENTRY).file_size <= 4 * 1024 * 1024, "Spatial client exceeds verification bound")
     spatial = archive.read(SPATIAL_ENTRY)
@@ -125,6 +133,17 @@ def tool(*args):
     return result.stdout
 
 
+def validate_hearing_manifest(badging, tree):
+    require(re.search(r"^uses-permission: name='android\.permission\.ACCESS_NOTIFICATION_POLICY'(?:\s|$)", badging, re.M),
+            "APK is missing hearing test notification policy access")
+    # Scope the exported attribute to this receiver, even when other receivers follow it.
+    receivers = [node for node in re.split(r"(?m)^[ \t]*E: ", tree) if node.startswith("receiver ") and
+                 re.search(r'A: android:name\(0x[0-9a-f]+\)="(?:me\.kavishdevar\.librepods)?\.utils\.HearingQuietTimeout"', node)]
+    require(len(receivers) == 1 and
+            re.search(r"A: android:exported\(0x[0-9a-f]+\)=\(type 0x12\)0x0\b", receivers[0]),
+            "APK must declare one non-exported HearingQuietTimeout receiver")
+
+
 def verify(apk, notices_dir, version_name, version_code, build_tools):
     expected_notices = {name: (notices_dir / name).read_bytes() for name in NOTICE_NAMES}
     with zipfile.ZipFile(apk) as archive:
@@ -133,10 +152,12 @@ def verify(apk, notices_dir, version_name, version_code, build_tools):
     package = re.search(r"^package: name='([^']+)' versionCode='([0-9]+)' versionName='([^']+)'", manifest, re.M)
     require(package is not None and package.groups() == ("me.kavishdevar.librepods", str(version_code), version_name),
             "APK package/version does not match the checked-out source")
+    validate_hearing_manifest(manifest, tool(build_tools / "aapt", "dump", "xmltree", apk, "AndroidManifest.xml"))
     tool(build_tools / "zipalign", "-c", "-P", "16", "4", apk)
     result.update(apk=str(apk), apk_sha256=hashlib.sha256(apk.read_bytes()).hexdigest(),
                   version_name=version_name, version_code=version_code,
-                  owned_fdk_pcm32=True, source_built_notices_match=True, zip_alignment_16k_verified=True)
+                  guided_hearing_test_verified=True, owned_fdk_pcm32=True,
+                  source_built_notices_match=True, zip_alignment_16k_verified=True)
     return result
 
 
@@ -350,7 +371,8 @@ def self_test():
         else:
             raise AssertionError("Malformed, stub or mismatched native payload accepted")
     notices = {name: (name + "\n").encode() for name in NOTICE_NAMES}
-    entries = {NATIVE_ENTRY: elf(), SPATIAL_ENTRY: elf(marker=b"".join(SPATIAL_JNI)),
+    entries = {NATIVE_ENTRY: elf(marker=MARKER + VOLUME_JNI), SPATIAL_ENTRY: elf(marker=b"".join(SPATIAL_JNI)),
+               "classes.dex": b"dex\n039\0", "classes2.dex": b"dex\n039\0\x0chearing-test\0",
                **{"assets/aac-eld/" + name: data for name, data in notices.items()}}
 
     def check(entries):
@@ -361,14 +383,37 @@ def self_test():
         with zipfile.ZipFile(data) as archive:
             return payload(archive, notices)
 
-    assert check(entries)["arm64_native_sha256"] == hashlib.sha256(elf()).hexdigest()
-    for removed in (NATIVE_ENTRY, SPATIAL_ENTRY, *("assets/aac-eld/" + name for name in NOTICE_NAMES)):
+    assert check(entries)["arm64_native_sha256"] == hashlib.sha256(entries[NATIVE_ENTRY]).hexdigest()
+    for removed in (NATIVE_ENTRY, SPATIAL_ENTRY, "classes2.dex", *("assets/aac-eld/" + name for name in NOTICE_NAMES)):
         try:
             check({key: value for key, value in entries.items() if key != removed})
         except ValueError:
             pass
         else:
             raise AssertionError("Incomplete APK accepted")
+    for change in ({NATIVE_ENTRY: elf()}, {NATIVE_ENTRY: elf(marker=MARKER + VOLUME_JNI + BENCH_JNI)},
+                   {"classes2.dex": b"dex\n039\0\x11hearing-test mode\0", "assets/row": entries["classes2.dex"]}):
+        try:
+            check({**entries, **change})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Missing or private hearing test payload accepted")
+    permission = "uses-permission: name='android.permission.ACCESS_NOTIFICATION_POLICY'\n"
+    receiver = ('    E: receiver (line=32)\n'
+                '      A: android:name(0x01010003)="me.kavishdevar.librepods.utils.HearingQuietTimeout"\n'
+                '      A: android:exported(0x01010010)=(type 0x12)0x0\n')
+    other = receiver.replace("HearingQuietTimeout", "OtherReceiver")
+    validate_hearing_manifest(permission, receiver + other)
+    for badging, tree in (("", receiver), (permission, other), (permission, receiver * 2),
+                          (permission, receiver.replace(")0x0", ")0xffffffff") + other),
+                          (permission, receiver.split("A: android:exported")[0] + "\n" + other)):
+        try:
+            validate_hearing_manifest(badging, tree)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Incorrect hearing test manifest accepted")
     for value in (b"", b"different notice\n"):
         try:
             check({**entries, "assets/aac-eld/NOTICE-FDK.txt": value})

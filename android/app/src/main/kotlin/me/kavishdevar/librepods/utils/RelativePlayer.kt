@@ -14,7 +14,6 @@ import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.random.Random
 import kotlinx.coroutines.*
-import me.kavishdevar.librepods.BuildConfig
 import me.kavishdevar.librepods.core.bluetooth.aacp.RoomLevel
 import me.kavishdevar.librepods.core.devices.ListeningGuard
 import me.kavishdevar.librepods.core.devices.PlaybackMeterMode
@@ -156,12 +155,19 @@ internal class RelativePlayer(context: Context, private val address: String, pri
     var needsReconnect = false
         private set
 
+    // Detect unsupported phones before the room and seal checks. This read never
+    // sets volume or authorizes playback. Each ear still needs fresh confirmation.
+    suspend fun readerAvailable(): Boolean = guarded("Volume check") {
+        val client = NativeGameTransportClient.get(app)
+        val server = client.query().takeIf { it.successful }?.server ?: return@guarded false
+        val peer = address.split(':').map { it.toInt(16).toByte() }.toByteArray()
+        client.volumeSnapshot(peer, server) != null
+    }
+
     suspend fun run(
         guard: ListeningGuard, mode: PlaybackMeterMode,
         ear: RelativeListening.Ear, responses: RelativeListening.Responses, trace: ListeningTrace,
     ): Boolean {
-        result = "This check needs the private Pixel build."
-        if (!BuildConfig.HEARING_BENCH) return false
         result = "Volume controls are busy."
         return guarded("Playback") {
             withContext(Dispatchers.IO) {
@@ -408,7 +414,7 @@ internal class RelativePlayer(context: Context, private val address: String, pri
         private suspend fun reconfirm(prior: VolumeProof): VolumeProof {
             check(selected() == original && idle() && snapshot() == prior)
             val issued = SystemClock.elapsedRealtime()
-            check(client.exactVolume(peer, NativeGameTransportRules.RECONFIRM_LISTENING_LEVEL, server).successful)
+            check(client.reconfirmListeningLevel(peer, server))
             return withTimeoutOrNull(2000L) {
                 while (isActive) {
                     delay(100)

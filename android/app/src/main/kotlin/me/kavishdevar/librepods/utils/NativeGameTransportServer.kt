@@ -121,25 +121,30 @@ internal class NativeGameTransportServer private constructor(
         }
         try {
             val values = when (request.operation) {
-                NativeGameTransportRules.EXACT_VOLUME -> if (BuildConfig.HEARING_BENCH) {
-                    if (request.interval == NativeGameTransportRules.VOLUME_SNAPSHOT) {
+                NativeGameTransportRules.EXACT_VOLUME -> when (request.interval) {
+                    NativeGameTransportRules.VOLUME_SNAPSHOT -> {
                         // A missing observer must not retire an unrelated hold on the shared lease.
                         val fields = try { NativeBridge.volumeProof(request.peer!!) }
                             catch (_: LinkageError) { null }
                             catch (_: RuntimeException) { null }
                         fields?.takeIf { VolumeProof.parse(it) != null }
                             ?: return reply(request, NativeGameTransportRules.UNAVAILABLE)
-                    } else if (request.interval == NativeGameTransportRules.RECONFIRM_LISTENING_LEVEL) {
+                    }
+                    NativeGameTransportRules.RECONFIRM_LISTENING_LEVEL -> {
                         val sent = try { ExactVolumeSession.reconfirmListeningLevel(request.peer!!) }
                             catch (_: LinkageError) { false }
                             catch (expected: ReflectiveOperationException) { false }
                             catch (_: RuntimeException) { false }
                         if (!sent) return reply(request, NativeGameTransportRules.UNAVAILABLE)
                         longArrayOf()
-                    } else ExactVolumeSession.request(ownerSerial, request.peer!!.copyOf(), request.interval,
-                        request.volumeTarget)
-                        .also { check(it.size == 5) }
-                } else return reply(request, NativeGameTransportRules.UNAVAILABLE)
+                    }
+                    0, 1, 2 -> {
+                        if (!BuildConfig.HEARING_BENCH) return reply(request, NativeGameTransportRules.UNAVAILABLE)
+                        ExactVolumeSession.request(ownerSerial, request.peer!!.copyOf(), request.interval,
+                            request.volumeTarget).also { check(it.size == 5) }
+                    }
+                    else -> return reply(request, NativeGameTransportRules.INVALID)
+                }
                 NativeGameTransportRules.HEARING_BENCH -> if (BuildConfig.HEARING_BENCH)
                     longArrayOf(NativeBridge.hearingBench(ownerSerial, request.peer!!, request.interval))
                 else return reply(request, NativeGameTransportRules.UNAVAILABLE)

@@ -41,7 +41,7 @@ internal object ExactVolumeSession {
     // At 9/25 there is no lowering or restore between ears. Reassert exactly
     // the previously acknowledged level, never take a caller-supplied target.
     @Synchronized fun reconfirmListeningLevel(peer: ByteArray): Boolean {
-        if (!BuildConfig.HEARING_BENCH || peer.size != 6 || current?.trip?.active == true) return false
+        if (!NativeGameTransportRules.validPeer(peer) || current?.trip?.active == true) return false
         val host = adapter ?: return false
         val prior = proof(peer) ?: return false
         if (!prior.canReconfirmListening(SystemClock.elapsedRealtime())) return false

@@ -51,6 +51,7 @@ internal fun NoiseCheck.readyForFit(measuredBy: SplNoise?, live: SplNoise) =
 internal fun HearingPreparation(
     device: AppleDevice, session: Long, checks: SealChecks, seal: SealView,
     startFit: () -> Unit, stop: () -> Unit, next: () -> Unit, back: () -> Unit,
+    readerAvailable: suspend () -> Boolean,
 ) {
     var step by remember { mutableStateOf(PreparationStep.READY) }
     val stopRoom = remember { AtomicBoolean(false) }
@@ -79,7 +80,7 @@ internal fun HearingPreparation(
         Column(Modifier.fillMaxSize().padding(top = top, bottom = bottom).padding(horizontal = 24.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
             when (step) {
-                PreparationStep.READY -> Readiness { step = PreparationStep.ROOM }
+                PreparationStep.READY -> Readiness(readerAvailable) { step = PreparationStep.ROOM }
                 PreparationStep.ROOM -> RoomCheck(device, session, checks, stopRoom) { step = PreparationStep.FIT }
                 PreparationStep.FIT -> FitCheck(seal, checks.busy, startFit, stop, next)
             }
@@ -113,7 +114,24 @@ private fun Explanation(text: String) {
 }
 
 @Composable
-private fun ColumnScope.Readiness(next: () -> Unit) {
+private fun ColumnScope.Readiness(readerAvailable: suspend () -> Boolean, next: () -> Unit) {
+    var attempt by remember { mutableIntStateOf(0) }
+    val reader by produceState<Boolean?>(null, attempt) {
+        value = null
+        value = readerAvailable()
+    }
+    if (reader != true) {
+        PreparationPage("Try again", { attempt++ }, enabled = reader == false) {
+            if (reader == null) {
+                Explanation("Checking Bluetooth volume…")
+            } else {
+                Heading("Bluetooth volume unavailable")
+                Explanation("The test needs a supported Pixel 10 Pro XL with the LibrePods Bluetooth module and AAC-ELD enabled. Reconnect both AirPods before retrying.")
+                HearingVolumeSetup()
+            }
+        }
+        return
+    }
     val statements = listOf(
         "I’m 18 or older.",
         "I have no cold, allergy symptoms, ear infection or sinus infection.",
@@ -122,7 +140,8 @@ private fun ColumnScope.Readiness(next: () -> Unit) {
     val answers = remember { mutableStateListOf(false, false, false) }
     PreparationPage("Continue", next, enabled = answers.all { it }) {
         Heading("Before you begin")
-        Explanation("This uncalibrated comparison won’t change your hearing profile. Continue only if all three statements apply.")
+        Explanation("This experimental comparison is uncalibrated. It can’t measure hearing loss or change your hearing profile. Stop if anything feels uncomfortable.")
+        Explanation("Keep stereo balance centered and mono audio off. Continue only if all three statements apply.")
         Column {
             statements.forEachIndexed { index, text ->
                 Row(Modifier.fillMaxWidth().toggleable(answers[index], role = Role.Checkbox,
@@ -135,6 +154,7 @@ private fun ColumnScope.Readiness(next: () -> Unit) {
         }
         Explanation("Your answers aren’t saved.")
         QuietModeSetup()
+        HearingVolumeSetup()
     }
 }
 

@@ -24,6 +24,7 @@ import java.util.UUID
 import kotlinx.coroutines.*
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
+import me.kavishdevar.librepods.BuildConfig
 import me.kavishdevar.librepods.utils.ListeningArchive
 import me.kavishdevar.librepods.utils.ListeningTrace
 import me.kavishdevar.librepods.core.devices.withRelativeListening
@@ -94,6 +95,23 @@ internal data class ListeningPanelState(
     }
 }
 
+// Scoring needs the current trial in memory. Only bench builds retain the transcript.
+internal suspend fun ListeningTrace.saveBenchAttempt(
+    enabled: Boolean, ear: RelativeListening.Ear, outcome: ListeningResult?, restored: Boolean,
+    archive: () -> ListeningArchive,
+): Boolean {
+    if (!enabled || !hasTrials) return true
+    val status = when {
+        outcome == ListeningResult.COMPLETE && !ear.usable -> "inconclusive"
+        else -> outcome?.name?.lowercase() ?: "interrupted"
+    }
+    return withContext(NonCancellable + Dispatchers.IO) {
+        runCatching {
+            archive().save(UUID.randomUUID().toString(), ear.right, csv(ear, status, restored))
+        }.isSuccess
+    }
+}
+
 @RequiresApi(36)
 @Composable
 internal fun RelativeListeningPanel(
@@ -107,6 +125,13 @@ internal fun RelativeListeningPanel(
     val app = device.context.applicationContext
     val scope = rememberCoroutineScope()
     var historyNote by remember { mutableStateOf("") }
+    var previousHistory by remember(app) { mutableStateOf(false) }
+    // A public build can replace a bench build without deleting its app data.
+    if (!BuildConfig.HEARING_BENCH) LaunchedEffect(app) {
+        previousHistory = withContext(Dispatchers.IO) {
+            runCatching { ListeningArchive(app.noBackupFilesDir).hasAttempts() }.getOrDefault(false)
+        }
+    }
     var clearing by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
     val active = checks.running == SealCheck.LISTENING
@@ -137,7 +162,7 @@ internal fun RelativeListeningPanel(
             val ear = RelativeListening.Ear(right = panel.activeRight)
             val player = RelativePlayer(device.context, device.macAddress.value) { phase = it }
             val trace = ListeningTrace.start(SystemClock::uptimeMillis, SystemClock::elapsedRealtime)
-            responses.observe(trace::tap)
+            if (BuildConfig.HEARING_BENCH) responses.observe(trace::tap)
             var outcome: ListeningResult? = null
             try {
                 val result = device.withRelativeListening(session, pair, primary, guidedWear) { guard, mode ->
@@ -162,19 +187,10 @@ internal fun RelativeListeningPanel(
                 if (cleanup.modeExitUnconfirmed) onVolumeWarning(panel.note)
                 else if (!attached && cleanup.warning.isNotEmpty()) onVolumeWarning(cleanup.warning)
                 if (panel.left === ear) checks.continueQuietly()
-                if (trace.hasTrials) {
-                    val status = when {
-                        outcome == ListeningResult.COMPLETE && !ear.usable -> "inconclusive"
-                        else -> outcome?.name?.lowercase() ?: "interrupted"
-                    }
-                    val saved = withContext(NonCancellable + Dispatchers.IO) {
-                        runCatching {
-                            ListeningArchive(app.noBackupFilesDir).save(UUID.randomUUID().toString(), ear.right,
-                                trace.csv(ear, status, player.restoration.isEmpty()))
-                        }.isSuccess
-                    }
-                    if (!saved) historyNote = "Couldn’t save this attempt on the phone."
+                val saved = trace.saveBenchAttempt(BuildConfig.HEARING_BENCH, ear, outcome, player.restoration.isEmpty()) {
+                    ListeningArchive(app.noBackupFilesDir)
                 }
+                if (!saved) historyNote = "Couldn’t save this attempt on the phone."
             }
         }
     }
@@ -193,6 +209,7 @@ internal fun RelativeListeningPanel(
                         val ok = withContext(Dispatchers.IO) {
                             runCatching { ListeningArchive(app.noBackupFilesDir).clear() }.isSuccess
                         }
+                        if (ok) previousHistory = false
                         historyNote = if (ok) "Listening history cleared." else "Couldn’t clear listening history."
                     } finally {
                         clearing = false
@@ -225,12 +242,19 @@ internal fun RelativeListeningPanel(
                     }
                     if (first != null && second != null) ListeningResults(first, second)
                     else if (!panel.reconnect) ListeningInstructions(right = first != null)
-                    Text("This phone keeps timing, taps, tone levels and noise readings for the last 12 ear attempts, " +
-                        "including retries. No audio is recorded.",
+                    val privacy = if (BuildConfig.HEARING_BENCH) {
+                        "This phone keeps timing, taps, tone levels and noise readings for the last 12 ear attempts, " +
+                            "including retries. No audio is recorded."
+                    } else {
+                        "LibrePods doesn’t record audio or save your tone responses. Your results disappear when you leave this test."
+                    }
+                    Text(privacy,
                         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (historyNote.isNotEmpty()) Text(historyNote, style = MaterialTheme.typography.bodyMedium)
-                    TextButton(onClick = { confirmClear = true }, enabled = !checks.busy && !clearing) {
-                        Text("Clear listening history")
+                    if (BuildConfig.HEARING_BENCH || previousHistory) {
+                        TextButton(onClick = { confirmClear = true }, enabled = !checks.busy && !clearing) {
+                            Text(if (previousHistory) "Clear previous listening history" else "Clear listening history")
+                        }
                     }
                 }
                 Spacer(Modifier.height(16.dp))

@@ -80,6 +80,7 @@ shown · **—** Unavailable
 | [Back up, compare and restore](android/README.md#back-up-hearing-settings) | ✅ | — | Save and verify an existing profile on Pro 3 with 9B47, including all 16 thresholds. |
 | [Audiogram import](android/README.md#import-an-audiogram) | ✅ | — | Compare Apple Health PDFs, JSON or manual entries. On already fitted Pro 3 buds running 9B47, back up and apply thresholds while keeping your adjustments. |
 | [Ear Tip Fit Test](android/README.md#ear-tip-fit-test) | ✅ | — | Pro 3 on 9B47 and Android 16 or newer. Compare tip sizes and seal history for each ear. |
+| [Hearing Test](android/README.md#hearing-test) | 🧪 | — | Compare uncalibrated tone levels in each ear. Requires Pro 3 on 9B47, a supported rooted Pixel 10 Pro XL on Android 17 and the AAC-ELD opt-in. |
 | [AirPods diagnostics](android/README.md#airpods-diagnostics) | 🧪 | — | Pro 3 on 9B47. Read saved hardware results and compare two in-case speaker checks. |
 | [Heart rate](android/README.md#heart-rate) | ✅ | — | Direct Pro 3 connection. View live readings and optionally enable alerts or save new readings to Health Connect. |
 
@@ -87,7 +88,7 @@ shown · **—** Unavailable
 
 | Feature | Android | Linux | Scope |
 | --- | :---: | :---: | --- |
-| [Native stereo AAC-ELD](android/AAC-ELD-XPOSED.md) | 🧪 | — | Up-to-date rooted Pixels only. Off by default. The opt-in tool requires a matching debug build. |
+| [Native stereo AAC-ELD](android/AAC-ELD-XPOSED.md) | 🧪 | — | Up-to-date rooted Pixels only. Off by default. On a supported Pixel 10 Pro XL with Pro 3 on 9B47, you can opt in from [Hearing Test](android/README.md#hearing-test). |
 | [Game Mode over direct Bluetooth](android/GAME-MODE.md) | 🧪 | — | Requires the Pixel encoder and Pro 3. Choose a 15–60 ms receiver buffer, default 60 ms. This setting excludes the rest of the audio path. |
 | [Head-tracked spatial audio](android/README.md#spatial-audio) | 🧪 | — | Needs root, Android 17 and a working spatializer. Head tracking requires Pro 3. |
 | [AirPods microphone recorder](android/README.md#recorder-and-calls) | 🧪 | — | Record a WAV file in the app with microphone permission and Shizuku or root. |
@@ -103,7 +104,7 @@ shown · **—** Unavailable
   on Pro 2 and AirPods 4 with ANC.
 - **Audio reliability.** Check [recovery after pauses and handoffs](android/GAME-MODE.md)
   over longer listening sessions, and test [long calls and VoIP](android/HQ-COMMUNICATION.md).
-- **Hearing test calibration.** The app can check room noise and ear tip fit.
+- **Hearing test calibration.** The tone comparison reports digital levels in dBFS.
   A calibrated hearing test still requires [per-ear output measurements](docs/protocol/hearing.md#what-the-checks-established).
 
 ## Development

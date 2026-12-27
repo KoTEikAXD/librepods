@@ -180,6 +180,26 @@ class HearingPreparationTest {
         }
     }
 
+    @Test fun unsupportedVolumeReaderBlocksRoomAndFitUntilRetrySucceeds() {
+        val device = mock(AppleDevice::class.java)
+        var probes = 0
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Material) {
+                val scope = rememberCoroutineScope()
+                val checks = remember { SealChecks(scope) { false } }
+                HearingPreparation(device, 1L, checks, SealView.Ready,
+                    startFit = { fail("Unexpected playback") }, stop = {}, next = {}, back = {},
+                    readerAvailable = { ++probes > 1 })
+            }
+        }
+        compose.onNodeWithText("Bluetooth volume unavailable").assertExists()
+        compose.onNodeWithText("Continue").assertDoesNotExist()
+        compose.onNodeWithText("Try again").performClick()
+        compose.onNodeWithText("Before you begin").assertExists()
+        compose.onNodeWithText("Continue").assertIsNotEnabled()
+        assertEquals(2, probes)
+    }
+
     @Test fun allThreeConfirmationsAreRequiredAndContinueDoesNotStartACheck() {
         val device = mock(AppleDevice::class.java)
         val aacp = mock(AACPManager::class.java)
@@ -192,7 +212,7 @@ class HearingPreparationTest {
                 val checks = remember { SealChecks(scope) { starts++; false } }
                 HearingPreparation(device, 1L, checks, SealView.Ready,
                     startFit = { fail("Unexpected playback") }, stop = {},
-                    next = { fail("Skipped room and fit checks") }, back = {})
+                    next = { fail("Skipped room and fit checks") }, back = {}, readerAvailable = { true })
             }
         }
         val proceed = compose.onNodeWithText("Continue")
@@ -241,7 +261,8 @@ class HearingPreparationTest {
                 val scope = rememberCoroutineScope()
                 val checks = remember { SealChecks(scope, quiet) { true } }
                 HearingPreparation(device, 1L, checks, SealView.Ready,
-                    startFit = { fail("Unexpected playback") }, stop = {}, next = {}, back = {})
+                    startFit = { fail("Unexpected playback") }, stop = {}, next = {}, back = {},
+                    readerAvailable = { true })
             }
         }
         val proceed = compose.onNodeWithText("Continue")

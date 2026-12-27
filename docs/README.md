@@ -16,6 +16,7 @@ or [Linux](../linux/README.md).
 | Change what a squeeze or swipe does in one app | [Stem controls](stem-controls.md) · [App rules](stem-controls.md#app-rules) · [Camera shutter](stem-controls.md#camera-and-diagnostics) |
 | Change how music responds when I speak | [Conversation Awareness](../android/README.md#conversation-awareness) |
 | Compare or apply an audiogram | [Back up the original](../android/README.md#back-up-hearing-settings) · [Import an audiogram](../android/README.md#import-an-audiogram) |
+| Compare tones in each ear | [Experimental Hearing Test and phone requirements](../android/README.md#hearing-test) |
 | Check fit or read saved results | [Ear Tip Fit Test](../android/README.md#ear-tip-fit-test) · [AirPods diagnostics](../android/README.md#airpods-diagnostics) · [Room noise](../android/README.md#monitor-ambient-noise) |
 | Monitor heart rate on Pro 3 | [Live readings, alerts and Health Connect](../android/README.md#heart-rate) |
 | Use head tracking for playback | [Spatial audio and calibration](../android/README.md#spatial-audio) |

@@ -43,10 +43,12 @@ class ListeningArchiveTest {
 
     @Test fun clearIsIdempotentAndOnlyDeletesOwnedTranscriptsAndStagingFiles() {
         val archive = ListeningArchive(folder.root)
+        assertFalse(archive.hasAttempts())
         archive.clear()
         assertFalse(history.exists())
         val original = folder.newFile("${id(1)}-left.csv").apply { writeText("original") }
         archive.save(id(1), false, "history")
+        assertTrue(ListeningArchive(folder.root).hasAttempts())
         val other = history.resolve("other-left.csv").apply { writeText("other") }
         val pending = history.resolve("${id(2)}.pending").apply { writeText("partial") }
         val nested = history.resolve("${id(3)}-right.csv").apply { mkdir() }
@@ -54,11 +56,21 @@ class ListeningArchiveTest {
         archive.clear()
         archive.clear()
 
+        assertFalse(archive.hasAttempts())
         assertFalse(history.resolve(original.name).exists())
         assertFalse(pending.exists())
         assertEquals("original", original.readText())
         assertEquals("other", other.readText())
         assertEquals("child", child.readText())
+    }
+
+    @Test fun leftoverStagingFileAloneStillOffersClearHistory() {
+        val archive = ListeningArchive(folder.root)
+        assertTrue(history.mkdir())
+        history.resolve("${id(1)}.pending").writeText("partial")
+        assertTrue(archive.hasAttempts())
+        archive.clear()
+        assertFalse(archive.hasAttempts())
     }
 
     @Test fun invalidIdsCannotSelectAPath() {

@@ -162,7 +162,7 @@ snapshot could therefore predate the test even if received during it.
 
 ## Pixel and iPhone comparisons
 
-The [private Pixel comparison](../../android/tools/hearing-audio-check/relative/README.md)
+The [guided Pixel comparison](../../android/tools/hearing-audio-check/relative/README.md)
 uses a separate mode session for each ear. A completed silent check and
 two good seals precede the first ear. A silent stereo lead-in establishes
 the route and Bluetooth volume. During a run the same mode characteristic

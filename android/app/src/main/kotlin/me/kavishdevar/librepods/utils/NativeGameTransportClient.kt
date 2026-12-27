@@ -26,8 +26,9 @@ internal class NativeGameTransportClient private constructor(private val context
     data class Reply(val status: Int, val values: LongArray = longArrayOf(), val server: String? = null) {
         val successful get() = status == NativeGameTransportRules.OK
         fun volumeProof(expectedServer: String): VolumeProof? =
-            if (BuildConfig.HEARING_BENCH && successful && server == expectedServer) VolumeProof.parse(values)
-            else null
+            if (successful && server == expectedServer) VolumeProof.parse(values) else null
+        fun reconfirmationDispatched(expectedServer: String) =
+            successful && server == expectedServer && values.isEmpty()
     }
     private data class Pending(val continuation: CancellableContinuation<Reply>, val operation: Int,
         val server: String?, val timeout: Runnable, val restoreSerial: Long)
@@ -69,18 +70,28 @@ internal class NativeGameTransportClient private constructor(private val context
 
     suspend fun query() = request(NativeGameTransportRules.QUERY)
     suspend fun hearingBench(peer: ByteArray, trial: Int, server: String) =
-        request(NativeGameTransportRules.HEARING_BENCH, peer = peer, interval = trial,
-            expectedServer = server, timeoutMs = 1500L)
+        if (BuildConfig.HEARING_BENCH)
+            request(NativeGameTransportRules.HEARING_BENCH, peer = peer, interval = trial,
+                expectedServer = server, timeoutMs = 1500L)
+        else Reply(NativeGameTransportRules.UNAVAILABLE)
     suspend fun exactVolume(peer: ByteArray, action: Int, server: String, target: Int? = null): Reply =
         if (BuildConfig.HEARING_BENCH)
             request(NativeGameTransportRules.EXACT_VOLUME, peer = peer, interval = action,
                 expectedServer = server, timeoutMs = 1500L, volumeTarget = target)
         else Reply(NativeGameTransportRules.UNAVAILABLE)
     suspend fun volumeSnapshot(peer: ByteArray, server: String): VolumeProof? {
-        if (!BuildConfig.HEARING_BENCH || !ownsServer(server)) return null
-        val reply = exactVolume(peer, NativeGameTransportRules.VOLUME_SNAPSHOT, server)
+        if (!ownsServer(server)) return null
+        val reply = request(NativeGameTransportRules.EXACT_VOLUME, peer = peer,
+            interval = NativeGameTransportRules.VOLUME_SNAPSHOT, expectedServer = server, timeoutMs = 1500L)
         // A new QUERY may have changed the server while the coroutine was resuming.
         return if (ownsServer(server)) reply.volumeProof(server) else null
+    }
+    // Success only means dispatch. The player still needs a fresh matching receiver acknowledgement.
+    suspend fun reconfirmListeningLevel(peer: ByteArray, server: String): Boolean {
+        if (!ownsServer(server)) return false
+        val reply = request(NativeGameTransportRules.EXACT_VOLUME, peer = peer,
+            interval = NativeGameTransportRules.RECONFIRM_LISTENING_LEVEL, expectedServer = server, timeoutMs = 1500L)
+        return ownsServer(server) && reply.reconfirmationDispatched(server)
     }
     suspend fun readFlush(peer: ByteArray, mediaGeneration: Long, encoderGeneration: Long, aclHandle: Int) =
         request(NativeGameTransportRules.READ_FLUSH, peer, mediaGeneration, encoderGeneration, aclHandle)

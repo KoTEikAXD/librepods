@@ -8,7 +8,6 @@ import android.util.Log
 import android.widget.ImageView
 import androidx.core.net.toUri
 import io.github.libxposed.api.XposedModule
-import me.kavishdevar.librepods.BuildConfig
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
@@ -247,7 +246,7 @@ class KotlinModule: XposedModule() {
                             if (server != null) {
                                 gameBridge = server
                                 gameBridgeContext = context
-                                if (BuildConfig.HEARING_BENCH) ExactVolumeSession.adapter = context
+                                ExactVolumeSession.adapter = context
                                 log(Log.INFO, TAG, "Native Game Mode diagnostic bridge ready")
                             }
                         }.onFailure { log(Log.WARN, TAG, "Native Game Mode bridge unavailable") }
@@ -259,7 +258,7 @@ class KotlinModule: XposedModule() {
                     runCatching { gameBridge?.close() }
                     gameBridge = null
                     gameBridgeContext = null
-                    if (BuildConfig.HEARING_BENCH) ExactVolumeSession.adapter = null
+                    ExactVolumeSession.adapter = null
                 }
                 chain.proceed()
             }

@@ -24,7 +24,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import me.kavishdevar.librepods.BuildConfig
 import me.kavishdevar.librepods.presentation.activities.MainActivity
 
 internal interface TestQuietMode {
@@ -184,7 +183,7 @@ internal class HearingQuietMode(
 
 class HearingQuietTimeout : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (!BuildConfig.HEARING_BENCH || Build.VERSION.SDK_INT < 36) return
+        if (Build.VERSION.SDK_INT < 36) return
         HearingQuietMode(context).onTimeout(intent)
     }
 }

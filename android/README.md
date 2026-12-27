@@ -217,11 +217,10 @@ Bluetooth module must also match a supported build. Running Android 17
 alone doesn't establish compatibility.
 
 These features need [Xposed and the codec opt-in](AAC-ELD-XPOSED.md#what-you-need).
-The APK includes the encoder but leaves it disabled by default. The opt-in
-tool needs a matching debug installation. Installing the public APK alone
-won't enable AAC-ELD. Ordinary Bluetooth playback uses Android’s standard codecs.
-After an update to the Bluetooth hook, restart Bluetooth and reconnect the
-AirPods. Changes to `system_server` hooks require a phone restart.
+AAC-ELD is off by default. On a supported Pixel 10 Pro XL with AirPods Pro 3
+on 9B47, the public APK lets you turn it on or off from [Hearing Test](#hearing-test).
+After changing the setting or updating the Bluetooth module, restart Bluetooth
+and reconnect the AirPods. Changes to `system_server` hooks require a phone restart.
 
 1. With the microphone idle, start music through directly paired AirPods Pro 3.
    [Check that AAC-ELD is active](AAC-ELD-XPOSED.md#check-the-active-codec).
@@ -324,7 +323,47 @@ for the current connection. Some settings may be read-only.
 To use an existing result, [back up your fitting](#back-up-hearing-settings)
 and [import an audiogram](#import-an-audiogram). The [room check](#monitor-ambient-noise)
 measures background noise and the [fit test](#ear-tip-fit-test) checks the seal.
-Neither measures your hearing thresholds. LibrePods has no calibrated hearing test.
+The [Hearing Test](#hearing-test) combines both checks with an optional tone comparison.
+
+### Hearing Test
+
+Open **AirPods Pro 3 → Hearing Health → Hearing Test** to compare tones in
+each ear. This experimental test is uncalibrated. It cannot diagnose hearing
+loss, produce a clinical audiogram or change your hearing profile.
+
+**Playback requirements.** Use AirPods Pro 3 on firmware 9B47 and a rooted
+Pixel 10 Pro XL on Android 17 with a supported Bluetooth build. Enable the
+LibrePods Xposed module for Bluetooth. The test needs [AAC-ELD](AAC-ELD-XPOSED.md#what-you-need)
+to verify the volume reported by the AirPods.
+
+**AAC-ELD is off by default.** On **Bluetooth volume unavailable** or
+**Before you begin**, turn on **Use AAC-ELD for Bluetooth audio**. This
+setting also affects regular Bluetooth playback. It stays on after the test
+until you turn it off on the same screen. After either change, pause audio,
+turn Bluetooth off and back on, then reconnect the AirPods.
+
+1. Wear both AirPods in a quiet place and select them as your media output.
+   Pause playback, calls, microphone use, head tracking and heart rate.
+   Turn off mono audio, center stereo balance and start with media volume
+   between 9 and 16 out of 25.
+2. Continue only if all three readiness statements apply, including being
+   18 or older. LibrePods discards your answers. **Set up Do Not Disturb**
+   is optional. Alarms can still sound.
+3. Tap **Start 20-second check** to measure room noise, then **Play test sound**
+   to check the fit. Both ear tips need a good seal.
+4. Choose **Start left ear**, then **Start right ear** when prompted. Allow
+   about 4–5 minutes per ear. Tap once per group of three tones, even if you
+   hear just one. Wait through silence without tapping. Tap **Stop** at any time.
+
+LibrePods sets media volume to 9/25 for the tones and tries to restore it
+after each ear. Check the media slider if prompted. If the app cannot
+confirm that hearing-test mode ended, keep playback paused and reconnect.
+
+Results show estimated digital tone levels in dBFS and repeat checks for
+five pitches. These levels cannot be used as hearing thresholds in dB HL.
+To keep the estimates, copy **Estimates (CSV)** before leaving the screen.
+The public APK records no audio and discards your tone responses when you
+leave. The [fit check](#ear-tip-fit-test) has its own history.
 
 ### Ear Tip Fit Test
 
@@ -538,7 +577,8 @@ which may change how your surroundings sound. It plays no tones.
 
 Allow about five seconds for the first room estimate. Stay on the screen for
 the final mode and profile checks. The room estimate clears if readings stop.
-The check measures room noise. The public APK has no calibrated hearing test.
+This check measures room noise only. The [Hearing Test](#hearing-test)
+uses a separate step for tones.
 
 ## Development builds
 

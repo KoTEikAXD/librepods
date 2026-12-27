@@ -533,8 +533,10 @@ mode or write a profile. Its acoustic level relative to iOS is unverified.
 
 A successful readback confirms settings. The seal check measures fit, and SPL0
 measures room noise. Neither supplies the per-ear output level required for a
-calibrated hearing test. The experimental tone comparison remains separate
-from the standard app and cannot establish hearing thresholds.
+calibrated hearing test. The [guided tone comparison](../../android/README.md#hearing-test)
+in standard builds checks the Bluetooth volume reported by the AirPods.
+Its estimates describe digital source levels in dBFS. They cannot establish
+hearing thresholds in dB HL or update a hearing profile.
 
 See the [host comparisons](../research/hearing.md#what-the-checks-established)
 for Android and Windows listening observations and the

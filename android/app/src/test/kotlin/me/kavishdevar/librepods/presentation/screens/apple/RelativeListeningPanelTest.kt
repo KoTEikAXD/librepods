@@ -2,12 +2,19 @@
 package me.kavishdevar.librepods.presentation.screens.apple
 
 import kotlin.random.Random
+import kotlinx.coroutines.runBlocking
 import me.kavishdevar.librepods.core.devices.ListeningResult
+import me.kavishdevar.librepods.utils.ListeningArchive
+import me.kavishdevar.librepods.utils.ListeningTrace
 import me.kavishdevar.librepods.utils.RelativeListening.Ear
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class RelativeListeningPanelTest {
+    @get:Rule val folder = TemporaryFolder()
+
     private fun completedEar(right: Boolean): Ear {
         val ear = Ear(right, Random(if (right) 19 else 11))
         while (!ear.finished) {
@@ -21,6 +28,28 @@ class RelativeListeningPanelTest {
     private val left = completedEar(false)
     private val right = Ear(true, Random(19))
     private val retry = ListeningPanelState(left = left).preparing()
+
+    @Test fun publicAttemptsKeepResultsInMemoryWithoutOpeningTheArchive() = runBlocking {
+        val trace = ListeningTrace(0)
+        trace.begin(right.probe, 0, 46)
+        for (outcome in listOf(null, ListeningResult.INTERRUPTED, ListeningResult.COMPLETE)) {
+            val ear = if (outcome == ListeningResult.COMPLETE) completedEar(true) else right
+            assertTrue(trace.saveBenchAttempt(false, ear, outcome, restored = true) {
+                error("Public listening must not open the archive for writing")
+            })
+            assertSame(ear.takeIf { it.usable }, retry.finish(ear, outcome).right)
+        }
+    }
+
+    @Test fun onlyBenchBuildsRetainTrialsAndSkipEmptyAttempts() = runBlocking {
+        val archive = ListeningArchive(folder.root)
+        val trace = ListeningTrace(0)
+        assertTrue(trace.saveBenchAttempt(true, right, null, restored = true) { archive })
+        assertFalse(archive.hasAttempts())
+        trace.begin(right.probe, 0, 46)
+        assertTrue(trace.saveBenchAttempt(true, right, null, restored = true) { archive })
+        assertTrue(archive.hasAttempts())
+    }
 
     @Test fun activeSideDoesNotChangeWhileSavingACompletedLeftEar() {
         val saving = ListeningPanelState().preparing().finish(left, ListeningResult.COMPLETE)

@@ -1,10 +1,12 @@
 # Compare a Pixel run with two iPhone references
 
-## Listening on the private Pixel build
+## Listening on a supported Pixel
 
-Use the [private ARM64 build](../README.md#private-pixel-path) with the
-matching volume reader loaded. This comparison uses AirPods Pro 3 running
-9B47. The phone sends stereo audio to one ear at a time with the AirPods in
+Standard builds include the [guided comparison](../../../README.md#hearing-test)
+for AirPods Pro 3 running 9B47. The volume reader requires a rooted Pixel
+10 Pro XL on Android 17, a verified Bluetooth build and the
+[Xposed module and AAC-ELD startup opt-in](../../../AAC-ELD-XPOSED.md#what-you-need).
+The phone sends stereo audio to one ear at a time with the AirPods in
 hearing-test mode. Responses stay out of the audiogram importer and the
 hearing aid settings. Results are source levels in dBFS. The physical output
 and equivalent dB HL have not been calibrated.
@@ -13,13 +15,13 @@ and equivalent dB HL have not been calibrated.
    and heart rate. Check that Android mono audio is off and balance is centered.
    Keep both buds in, use the same listening mode and settings throughout,
    and start between 9 and 16 of 25.
-2. Open **Hearing Health → Hearing Test**. Choose **Set up Do Not Disturb**
+2. Open **Hearing Health → Hearing Test**. Optionally choose **Set up Do Not Disturb**
    to allow LibrePods to silence interruptions during testing. Complete the
    local readiness questions and run the silent 20-second room check. The next step uses
    the existing fit clip and requires a good seal in both ears.
 3. Start each ear separately. The check requires a fresh volume reading and
    lowers media to 9/25 if necessary. If the last receiver report is over
-   five minutes old at 9/25, the private Bluetooth reader can request the
+   five minutes old at 9/25, the Bluetooth reader can request the
    same 46/127 level once while idle. An exact new acknowledgement on the
    same link is required. It checks 46/127 before and after each
    interval. Stop if uncomfortable. After muting playback and verifying mode
@@ -31,15 +33,16 @@ and equivalent dB HL have not been calibrated.
    two silent controls. A response during either one stops that ear. Keep
    responding the same way through the independent checks at the end.
 5. Copy the four-column results CSV while the results screen is open.
-   Store it privately along with the setup and fit notes. The app also
-   keeps a separate local [trial history](#trial-history).
+   Store it privately along with the setup and fit notes. Only the
+   [private bench build](../README.md#private-pixel-path) also keeps a
+   separate local [trial history](#trial-history).
 
 ### Mode and noise checks
 
-The private preview uses a dedicated Android mode, **LibrePods hearing checks**.
+The guided test uses a dedicated Android mode, **LibrePods hearing checks**.
 With notification policy access, it starts before measuring the room, stays on
 between successful steps and ends after the right ear, on interruption or when
-you leave. A separate ear tip test uses it for the duration of the fit check.
+you leave.
 It allows media and alarms, leaves other modes alone and requests a timeout
 after nine minutes from the last step in case LibrePods exits unexpectedly.
 Android may delay that timeout. If the notification service fails temporarily
@@ -52,8 +55,8 @@ After an interruption, wait for the player to stop, then retry the unfinished
 ear on the same screen. If the app could not confirm volume restoration,
 check the media slider before choosing to retry. The completed left ear stays
 in memory while the same connection, primary earbud and fit are current.
-Reconnecting or removing an earbud requires fresh checks. A private Bluetooth reader
-from an earlier preview needs a Bluetooth restart after the app update.
+Reconnecting or removing an earbud requires fresh checks. Restart Bluetooth
+after updating the module so it loads the matching volume reader.
 
 The player primes the stereo route with silence. Each ear requires an Off
 read, verified entry, a live mode heartbeat and a fresh eight-band SPL0
@@ -177,12 +180,14 @@ heard levels. Leave settings unchanged and note their state between runs.
 
 ### Trial history
 
-LibrePods keeps up to 12 recent ear attempts in the app's private
-`noBackupFilesDir/listening-history` directory. Left and right each count
+With `-PpixelHearingBench=true`, LibrePods keeps up to 12 recent ear attempts
+in the app's private `noBackupFilesDir/listening-history` directory. Left and right each count
 as one attempt. A trial transcript can contain responses and interference
 evidence. Use **Clear listening history** on the listening instructions
 or results page to remove the files. This leaves the current results
-and hearing profile intact. Use the two-ear summary CSV for `compare.py`.
+and hearing profile intact. Standard builds offer **Clear previous listening
+history** if files from a bench build remain. Use the two-ear summary CSV
+for `compare.py`.
 
 Each CSV row is a presentation, including interrupted groups and retries.
 `begin_ms`, `sent_ms`, `queued_ms`, `first_pulse_ms`, `end_ms` and touch times

@@ -21,7 +21,6 @@ package me.kavishdevar.librepods.presentation.components.apple
 import android.os.Build
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
-import me.kavishdevar.librepods.BuildConfig
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.devices.AirPodsModel
 import me.kavishdevar.librepods.presentation.components.primitives.StyledListSection
@@ -44,7 +43,7 @@ internal fun hearingHealthSection(
     hasSpeakerCheck: Boolean = false,
 ): StyledListSection = styledListSection("hearing_health", stringResource(R.string.hearing_health)) {
     if (navigateToSeal != null) {
-        if (BuildConfig.HEARING_BENCH) KeyedRow("hearing-test", "navigation") {
+        KeyedRow("hearing-test", "navigation") {
             styledListItem(
                 contentText = "Hearing Test",
                 supportingText = "Compare tones in each ear",

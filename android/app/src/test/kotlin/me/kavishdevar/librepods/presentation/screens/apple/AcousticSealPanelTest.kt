@@ -12,7 +12,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import me.kavishdevar.librepods.BuildConfig
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.bluetooth.aacp.EarTipFit
 import me.kavishdevar.librepods.core.devices.AirPodsModel
@@ -123,11 +122,9 @@ class AcousticSealPanelTest {
         hasHearing.value = true
         entry.assertIsDisplayed().performClick()
         assertEquals(listOf(false, false), guided)
-        if (BuildConfig.HEARING_BENCH) {
-            compose.onNodeWithText("Compare tones in each ear").assertIsDisplayed()
-            test.assertIsDisplayed().performClick()
-            assertEquals(listOf(false, false, true), guided)
-        } else test.assertDoesNotExist()
+        compose.onNodeWithText("Compare tones in each ear").assertIsDisplayed()
+        test.assertIsDisplayed().performClick()
+        assertEquals(listOf(false, false, true), guided)
         fitAvailable.value = false
         entry.assertDoesNotExist()
         test.assertDoesNotExist()

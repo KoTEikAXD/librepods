@@ -34,10 +34,16 @@ The signed APK comes with `SHA256SUMS`, `aac-eld-source.tar.gz` and
 `aac-eld-source.json`. Both build types compile the pinned encoder from
 source. See [encoder licensing and notices](tools/native-owned-fdk-tests/README.md#build-and-license-boundary).
 
-Standard builds include the [Ear Tip Fit Test](README.md#ear-tip-fit-test) and its
-verified sound file. The [tone comparison](tools/hearing-audio-check/relative/README.md)
-requires a separate experimental build. It cannot provide calibrated
-hearing thresholds.
+GitHub Actions keeps the debug and release downloads for seven days and
+the check reports for three days. These limits apply only to workflow
+artifacts. Published APKs remain available from [Releases](https://github.com/Ripthulhu/librepods/releases).
+
+Standard builds include the [Ear Tip Fit Test](README.md#ear-tip-fit-test),
+its verified sound file and the guided [Hearing Test](README.md#hearing-test).
+The tone comparison requires a supported Bluetooth volume reader and
+reports uncalibrated digital levels. Only private builds with
+`-PpixelHearingBench=true` include the [bench controls](tools/hearing-audio-check/README.md#private-pixel-path)
+and save [per-trial logs](tools/hearing-audio-check/relative/README.md#trial-history).
 
 ## Focused checks
 
