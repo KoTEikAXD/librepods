@@ -37,5 +37,5 @@
     <string name="seal_changed">You changed the volume, so the test stopped. Your new level has been kept.</string>
     <string name="seal_restore_failed">Could not confirm your previous volume. Check the media level before playing music.</string>
     <string name="seal_missing">The verified test sound is unavailable in this build.</string>
-    <string name="seal_note">The test sets volume to about halfway, then restores it. Changing volume stops the test and keeps your new level. Results stay on this phone.</string>
+    <string name="seal_note">The test sets volume to about halfway, then tries to restore it. Changing volume stops the test and keeps your new level. Results stay on this phone.</string>
 </resources>

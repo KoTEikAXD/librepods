@@ -50,6 +50,7 @@ import me.kavishdevar.librepods.presentation.components.primitives.StyledScaffol
 import me.kavishdevar.librepods.presentation.viewmodel.AppleViewModel
 import me.kavishdevar.librepods.utils.EarTipFitPlayer
 import me.kavishdevar.librepods.utils.EarTipFitPlayer.Outcome
+import me.kavishdevar.librepods.utils.HearingQuietMode
 import me.kavishdevar.librepods.utils.MeshEvent
 import me.kavishdevar.librepods.utils.SealHistoryStore
 import me.kavishdevar.librepods.utils.TipSizes
@@ -103,13 +104,14 @@ internal fun sealView(
 }
 
 @Composable
-internal fun AcousticSealScreen(viewModel: AppleViewModel, navigateBack: (() -> Unit)?) {
+internal fun AcousticSealScreen(viewModel: AppleViewModel, navigateBack: (() -> Unit)?, guided: Boolean = false) {
     val device = viewModel.hearingBackupDevice
     val state by device.state.collectAsState()
     val connection by device.connectionState.collectAsState()
     val address = device.macAddress.value
     // Keep a failed restore visible through Stop and temporary route or wear changes.
     var volumeUnconfirmed by remember(device, address) { mutableStateOf(false) }
+    var listeningWarning by remember(device, address) { mutableStateOf("") }
     val session = state.controlSession
     val pair = remember(address, session, state.liveFirmwareMetadata) { state.hearingBackupPair(address) }
     val history = remember(device, pair) {
@@ -130,20 +132,28 @@ internal fun AcousticSealScreen(viewModel: AppleViewModel, navigateBack: (() -> 
         else -> null
     }
     // Reseating a tip can interrupt wear detection. Never carry the comparison into another session.
-    var previous by remember(device, pair, session, state.stemActionGeneration, state.budRoleRaw.firstOrNull()) {
+    var previous by remember(device, pair, session, primary, state.budRoleRaw.firstOrNull()) {
         mutableStateOf<SealScores?>(null)
     }
-    key(device, pair, session, state.stemActionGeneration, state.budRoleRaw.firstOrNull(), unavailable) {
+    // Guided checks require an uninterrupted fit. The standalone comparison permits reseating.
+    val guidedWear = state.guidedWearGeneration.takeIf { guided }
+    key(device, pair, session, primary, state.budRoleRaw.firstOrNull(), unavailable, guidedWear) {
         val scope = rememberCoroutineScope()
         val lifecycle = LocalLifecycleOwner.current.lifecycle
         val window = LocalWindowInfo.current
         val checks = remember(scope, window, lifecycle, viewModel) {
-            SealChecks(scope) {
+            val quiet = if (BuildConfig.HEARING_BENCH && android.os.Build.VERSION.SDK_INT >= 36)
+                HearingQuietMode(device.context) else null
+            SealChecks(scope, quiet) {
                 window.isWindowFocused && lifecycle.currentState == Lifecycle.State.RESUMED &&
+                    (guidedWear == null || device.state.value.guidedWearGeneration == guidedWear) &&
                     (!BuildConfig.HEARING_BENCH || !blindComparisons.running)
             }
         }
+        DisposableEffect(checks) { onDispose { checks.stop() } }
+        if (checks.quietUnavailable) QuietModeWarning(checks::dismissQuietWarning)
         var view by remember { mutableStateOf<SealView>(SealView.Ready) }
+        var showListening by remember { mutableStateOf(false) }
         fun stop() {
             if (checks.running == SealCheck.FIT) view = SealView.Notice(R.string.seal_interrupted)
             checks.stop()
@@ -184,6 +194,9 @@ internal fun AcousticSealScreen(viewModel: AppleViewModel, navigateBack: (() -> 
                         ensureActive()
                         if (event != null) view = next.copy(meshEvent = event)
                     }
+                    if (guided && next is SealView.Measured) {
+                        if (next.verdict.leftGoodSeal && next.verdict.rightGoodSeal) checks.continueQuietly()
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
@@ -192,6 +205,37 @@ internal fun AcousticSealScreen(viewModel: AppleViewModel, navigateBack: (() -> 
             }
         }
         SoundEffectOnInteraction(enabled = false) {
+            if (BuildConfig.HEARING_BENCH && android.os.Build.VERSION.SDK_INT >= 36 && guidedWear != null) {
+                val leave: () -> Unit = { navigateBack?.invoke() }
+                val fit = (view as? SealView.Measured)?.verdict
+                val passed = fit?.leftGoodSeal == true && fit.rightGoodSeal
+                val blocked = when {
+                    listeningWarning.isNotEmpty() -> listeningWarning
+                    volumeUnconfirmed -> stringResource(R.string.seal_restore_failed)
+                    unavailable != null -> stringResource(unavailable)
+                    blind != null -> stringResource(R.string.seal_busy)
+                    else -> null
+                }
+                if (blocked != null || pair == null || primary == null) {
+                    LaunchedEffect(checks) { checks.stop() }
+                    StyledScaffold(title = "Hearing Test", navigateBack = leave) { top, bottom ->
+                        Column(Modifier.fillMaxSize().padding(top = top, bottom = bottom).padding(24.dp),
+                            verticalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterVertically)) {
+                            Text(blocked ?: stringResource(R.string.seal_connect), style = MaterialTheme.typography.bodyLarge)
+                            StyledButton(onClick = leave, modifier = Modifier.fillMaxWidth()) { Text("Done") }
+                        }
+                    }
+                } else if (showListening && passed) {
+                    RelativeListeningPanel(viewModel, session, pair, primary, guidedWear, checks,
+                        onVolumeWarning = { listeningWarning = it },
+                        back = leave)
+                } else {
+                    HearingPreparation(device, session, checks, view, ::startTest, ::stop,
+                        next = { if (!checks.busy && passed && !volumeUnconfirmed) showListening = true },
+                        back = leave)
+                }
+                return@SoundEffectOnInteraction
+            }
             if (showHistory && history != null) {
                 BackHandler { showHistory = false }
                 StyledScaffold(title = stringResource(R.string.seal_history_title),
@@ -217,10 +261,12 @@ internal fun AcousticSealScreen(viewModel: AppleViewModel, navigateBack: (() -> 
                     TableBenchPanel(viewModel, session, pair, state.readyForHearingBench(), checks, content)
                 } else {
                     val meterRunning = checks.running == SealCheck.TIMER || checks.running == SealCheck.COMPARISON
-                    AcousticSealPanel(view, unavailable, ::startTest, ::stop, content,
+                    val panel = if (checks.running == SealCheck.FIT && view != SealView.Playing) SealView.Preparing else view
+                    AcousticSealPanel(panel, unavailable, ::startTest, ::stop, content,
                         volumeUnconfirmed = volumeUnconfirmed,
                         diagnosticActive = meterRunning || (blind != null && unavailable == null),
                         historyBusy = history?.busy == true, tipControls = {
+                            if (unavailable == null && !checks.busy) QuietModeSetup()
                             if (history != null) SealTipControls(history) { if (!checks.busy) showHistory = true }
                         }) {
                         if (unavailable != null && blind?.failedSession != null) {
@@ -361,7 +407,7 @@ private fun Score(modifier: Modifier, side: Int, value: Float, previous: Float?)
 }
 
 @Composable
-private fun EarIndicator(left: Boolean, good: Boolean?, playing: Boolean, modifier: Modifier) {
+internal fun EarIndicator(left: Boolean, good: Boolean?, playing: Boolean, modifier: Modifier) {
     val accent = when (good) {
         true -> Color(0xFF28B76C)
         false -> Color(0xFFF39B32)

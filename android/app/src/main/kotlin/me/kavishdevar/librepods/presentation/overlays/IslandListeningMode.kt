@@ -39,7 +39,7 @@ internal class IslandListeningMode(private val nowMillis: () -> Long = SystemClo
                 speaking = true
                 restoreUntil = 0L
             }
-            0, 4, 6, 7, 8, 9 -> {
+            0, 4, 6, 7, 8, 9, 10 -> {
                 if (speaking && restoreMode != null) restoreUntil = nowMillis() + 2_000L
                 speaking = false
             }

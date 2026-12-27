@@ -38,7 +38,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItemColors
 import androidx.compose.material3.ListItemDefaults
@@ -48,24 +47,28 @@ import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import me.kavishdevar.librepods.presentation.design.DesignSystem
 import me.kavishdevar.librepods.presentation.design.LocalDesignSystem
@@ -795,10 +798,11 @@ internal fun StyledListItemContent(
                     .heightIn(min = height)
                     .padding(horizontal = 16.dp)
             ) {
-                val density = LocalDensity.current
-
-                val leadingContentWidth = remember { mutableStateOf(0.dp) }
-                val trailingContentWidth = remember { mutableStateOf(0.dp) }
+                // Insets affect only the divider. Observe size rather than every scroll offset
+                // and consume the pixel widths in drawing, without a second composition/layout.
+                val divider = index + 1 != count
+                val leadingWidth = if (divider && leadingContent != null) remember { mutableIntStateOf(0) } else null
+                val trailingWidth = if (divider && trailingContent != null) remember { mutableIntStateOf(0) } else null
 
                 Row(
                     modifier = Modifier
@@ -809,11 +813,8 @@ internal fun StyledListItemContent(
                     if (leadingContent != null) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.onGloballyPositioned { coordinates ->
-                                with(density) {
-                                    leadingContentWidth.value = coordinates.size.width.toDp()
-                                }
-                            }
+                            modifier = if (leadingWidth != null) Modifier.onSizeChanged { leadingWidth.intValue = it.width }
+                                else Modifier,
                         ) {
                             leadingContent()
                             Spacer(modifier = Modifier.width(12.dp))
@@ -842,22 +843,17 @@ internal fun StyledListItemContent(
                         }
                     }
 
-                    Box(
-                        modifier = Modifier.onGloballyPositioned { coordinates ->
-                            with (density) {
-                                if (trailingContent != null) trailingContentWidth.value = coordinates.size.width.toDp()
-                            }
-                        }
-                    ) {
-                        trailingContentDefault()
-                    }
+                    Box(if (trailingWidth != null) Modifier.onSizeChanged { trailingWidth.intValue = it.width }
+                        else Modifier) { trailingContentDefault() }
                 }
-                if (index+1 != count) {
-                    HorizontalDivider(
-                        thickness = 1.dp,
-                        color = Color(0x40888888),
-                        modifier = Modifier.padding(start = leadingContentWidth.value, end = trailingContentWidth.value)
-                    )
+                if (divider) {
+                    Spacer(Modifier.fillMaxWidth().height(1.dp).drawBehind {
+                        val start = leadingWidth?.intValue ?: 0
+                        val end = trailingWidth?.intValue ?: 0
+                        val left = if (layoutDirection == LayoutDirection.Ltr) start else end
+                        drawRect(Color(0x40888888), Offset(left.toFloat(), 0f),
+                            Size((size.width - start - end).coerceAtLeast(0f), size.height))
+                    })
                 }
             }
         }

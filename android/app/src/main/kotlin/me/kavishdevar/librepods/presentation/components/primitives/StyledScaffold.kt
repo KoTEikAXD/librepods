@@ -20,11 +20,8 @@ package me.kavishdevar.librepods.presentation.components.primitives
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
@@ -166,8 +163,8 @@ fun StyledScaffold(
             ) { paddingValues ->
                 val topPadding = paddingValues.calculateTopPadding()
                 val bottomPadding = paddingValues.calculateBottomPadding()
-                val startPadding = paddingValues.calculateLeftPadding(LocalLayoutDirection.current)
-                val endPadding = paddingValues.calculateRightPadding(LocalLayoutDirection.current)
+                val startPadding = paddingValues.calculateStartPadding(LocalLayoutDirection.current)
+                val endPadding = paddingValues.calculateEndPadding(LocalLayoutDirection.current)
 
                 Box(
                     modifier = Modifier
@@ -207,62 +204,35 @@ fun StyledScaffold(
                         }
                     }
 
-                    AnimatedVisibility(
-                        visible = visible,
-                        enter = fadeIn() + scaleIn(
-                            initialScale = 0f,
-                            animationSpec = tween()
-                        ),
-                        exit = fadeOut() + scaleOut(
-                            targetScale = 0.5f,
-                            animationSpec = tween(100)
-                        ),
-                        modifier = Modifier
-                            .zIndex(2f)
-                            .height(64.dp + topPadding)
-                            .fillMaxWidth()
-                    ){
-                        // Fixed chrome must not capture the scrolling viewport into two offscreen
-                        // layers just to blur the title and refract the back button on every frame.
+                    // The page transition already moves the header with the screen.
+                    if (visible) {
                         Box(
-                            modifier = Modifier.background(bgColor)
+                            modifier = Modifier.zIndex(2f)
+                                .height(64.dp + topPadding)
+                                .fillMaxWidth()
+                                .background(bgColor)
+                                .padding(top = topPadding),
+                            contentAlignment = Alignment.Center
                         ) {
-
-                            Box(
-                                modifier = Modifier.fillMaxSize().padding(top = topPadding),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Crossfade(targetState = title) {
-                                    Text(
-                                        text = it,
-                                        style = MaterialTheme.typography.titleLarge,
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = titleInset),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        textAlign = TextAlign.Center
-                                    )
-                                }
+                            Crossfade(targetState = title) {
+                                Text(
+                                    text = it,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = titleInset),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
+                                )
                             }
                         }
                     }
 
-                    AnimatedVisibility(
-                        visible = visible && actionButtons.isNotEmpty(),
-                        enter = fadeIn() + scaleIn(
-                            initialScale = 0f,
-                            animationSpec = tween()
-                        ),
-                        exit = fadeOut() + scaleOut(
-                            targetScale = 0.5f,
-                            animationSpec = tween(100)
-                        ),
-                        modifier = Modifier
-                            .zIndex(3f)
-                            .padding(top = topPadding + 8.dp, end = 16.dp)
-                            .align(Alignment.TopEnd)
-                    ) {
+                    if (visible && actionButtons.isNotEmpty()) {
                         Row(
-                            Modifier.onSizeChanged { actionsWidth = with(density) { it.width.toDp() } },
+                            Modifier.zIndex(3f)
+                                .padding(top = topPadding + 8.dp, end = 16.dp)
+                                .align(Alignment.TopEnd)
+                                .onSizeChanged { actionsWidth = with(density) { it.width.toDp() } },
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {

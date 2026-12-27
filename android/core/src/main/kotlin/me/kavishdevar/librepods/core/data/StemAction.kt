@@ -26,6 +26,11 @@ enum class StemPressBud(val value: Byte) {
 
     companion object {
         fun fromByte(byte: Byte): StemPressBud? = entries.find { it.value == byte }
+        fun fromSide(side: String): StemPressBud? = when (side) {
+            "left" -> LEFT
+            "right" -> RIGHT
+            else -> null
+        }
     }
 }
 
@@ -52,7 +57,8 @@ enum class StemAction {
     TOGGLE_CONVERSATION_AWARENESS,
     /** Runtime-only swipe actions, never saved as click choices. */
     SCROLL_UP,
-    SCROLL_DOWN;
+    SCROLL_DOWN,
+    TOGGLE_HEARING_AID;
     companion object {
         fun fromString(action: String): StemAction? {
             return entries.find { it.name == action }
@@ -65,7 +71,7 @@ enum class StemAction {
         )
         val clickActions: Set<StemAction> = setOf(
             NATIVE, DO_NOTHING, PLAY_PAUSE, PREVIOUS_TRACK, NEXT_TRACK,
-            DIGITAL_ASSISTANT, CYCLE_NOISE_CONTROL_MODES, TOGGLE_CONVERSATION_AWARENESS,
+            DIGITAL_ASSISTANT, CYCLE_NOISE_CONTROL_MODES, TOGGLE_CONVERSATION_AWARENESS, TOGGLE_HEARING_AID,
         )
     }
 }

@@ -34,7 +34,10 @@ suspend fun AppleDevice.checkSilentMeter(
         val trace = SilentMeter()
         val timer = sensors.checkHostMeter(room = true, silentMode = true, allowed = ::current, compare = { feed ->
             trace.run(feed, ::permitted, { synchronized(sensors) { sensors.currentSplNoise() } },
-                { watch -> att.withSilentMode(::permitted, watch) }, cue)
+                { watch ->
+                    aacp.duringAcousticCheck(access.socket) { att.withSilentMode(::permitted, watch) }
+                        ?: SilentModeResult.UNAVAILABLE
+                }, cue)
             cue("Stopping the sensor timer…")
         })
         fun canCompare() = att.ownsSession(owner) && idle()

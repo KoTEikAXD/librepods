@@ -64,6 +64,37 @@ class AppleSettingsDisplayStateTest {
         assertFalse("Retiring an unconfirmed request restores the reported value", sameAppleSettingsDisplay(pending, initial))
     }
 
+    @Test fun submenuReportsLeaveTheOverviewAloneButPendingAndLiveStrengthChangesReachTheSlider() {
+        val hidden = ControlCommandIdentifier.HPS_GAIN_SWIPE
+        val hiddenReport = initial.copy(state = initial.state.copy(
+            controlStates = initial.state.controlStates + (hidden to byteArrayOf(1)),
+            liveControlReports = setOf(hidden),
+            requestedControls = mapOf(hidden to byteArrayOf(2)),
+        ))
+        assertTrue(sameAppleSettingsDisplay(initial, hiddenReport))
+
+        val strength = ControlCommandIdentifier.AUTO_ANC_STRENGTH
+        val pending = initial.copy(state = initial.state.copy(requestedControls = mapOf(strength to byteArrayOf(70))))
+        val reported = pending.copy(state = pending.state.copy(
+            controlStates = pending.state.controlStates + (strength to byteArrayOf(52)),
+            liveControlReports = setOf(strength),
+        ))
+        assertFalse(sameAppleSettingsDisplay(initial, pending))
+        assertFalse(sameAppleSettingsDisplay(pending, reported))
+        assertFalse(sameAppleSettingsDisplay(reported, reported.copy(state = reported.state.copy(requestedControls = emptyMap()))))
+    }
+
+    @Test fun primaryEarAndMotionChangesUpdateTheOverviewWithoutWaitingForBatteryOrControlReports() {
+        val left = initial.state.copy(budRoleRaw = listOf(1))
+        val right = left.copy(budRoleRaw = listOf(2))
+        val active = right.copy(headTrackingState = BuddyState.ACTIVE)
+        val configured = active.copy(sensorStreamingConfig = 1)
+        val sequence = listOf(initial.state, left, right, active, configured, active, right, initial.state)
+        for ((before, after) in sequence.zipWithNext()) {
+            assertFalse(sameAppleSettingsDisplay(initial.copy(state = before), initial.copy(state = after)))
+        }
+    }
+
     @Test fun equalizerDiscoveryUsesReceivedPacketsWithoutRefreshingForEachPacketValue() {
         val eq = CustomEq(1, 50, 50, 50)
         val sent = initial.copy(state = initial.state.copy(aacpPackets = listOf(CustomEqPacket(eq, PacketDestination.DEVICE))))

@@ -192,7 +192,7 @@
     <string name="permissions_required">앱을 사용하려면 다음 권한이 필요합니다. 계속하려면 권한을 허용하세요.</string>
     <string name="shake_your_head_or_nod">고개를 가로젓거나 끄덕여 보세요!</string>
     <string name="troubleshooting_steps">문제 해결 단계</string>
-    <string name="hearing_test_value_instruction">청력 검사 결과의 청력 손실 값을 dB HL 단위로 입력하세요.</string>
+    <string name="hearing_test_value_instruction">청력 역치를 −10~90 dB HL 범위로 입력하세요. 완료를 누르거나 입력란을 벗어나면 변경 사항이 AirPods으로 전송됩니다.</string>
     <string name="about">정보</string>
     <string name="model_name">모델 이름</string>
     <string name="model_number">모델 번호</string>

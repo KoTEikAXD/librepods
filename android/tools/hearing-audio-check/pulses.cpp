@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
+#include <random>
 #include <vector>
 
 namespace {
@@ -151,6 +152,7 @@ void measure(const EldFdkApi& api, int hz, int ear, double peak, Mix mix = Mix::
             // A 1 dB bound on each aligned tone keeps the 5 dB steps ordered.
             if (hz == 1000) CHECK(std::abs(coherent) < 1. && snr > 18.);
             else if (hz == 4000) CHECK(std::abs(coherent) < 2. && snr > 7.);
+            else if (hz == 7500 || hz == 7850) CHECK(snr > 1.);
             else CHECK(hz == 8000 && snr > 11.5); // Broad threshold changes degrade this control.
         } else if (mix == Mix::OppositeNoise) CHECK(snr > 21.);
         else CHECK(std::abs(gain) < .6 && snr > (peak == -110. ? 19. : 26.));
@@ -165,6 +167,81 @@ void measure(const EldFdkApi& api, int hz, int ear, double peak, Mix mix = Mix::
     std::printf("%d,%c,%.12g,%d,%d,%d,%.5f,%.5f,%.5f,%.5f,%.5f\n", hz, ear ? 'R' : 'L',
                 peak, s16Nonzero, liveCenters, int(silent), gain, coherent, snr,
                 db(other / reference), db(gap / reference));
+}
+
+// Match the Windows fixture's random.Random(582). Python seeds MT19937 with
+// a one-word array, whereas std::mt19937(582) uses the single-integer seed.
+struct NoiseSeed {
+    using result_type = uint32_t;
+    template<class Iterator> void generate(Iterator first, Iterator last) const {
+        constexpr int count = std::mt19937::state_size;
+        CHECK(last - first == count);
+        std::array<uint32_t, count> words{19650218u};
+        auto mix = [&](int i) { return words[i] ^ (words[i] >> 30); };
+        for (int i = 1; i < count; ++i) words[i] = 1812433253u * mix(i - 1) + i;
+        int i = 1;
+        for (int round = 0; round < 2 * count - 1; ++round) {
+            const bool seed = round < count;
+            words[i] ^= mix(i - 1) * (seed ? 1664525u : 1566083941u);
+            words[i] += seed ? 582u : 0u - i;
+            if (++i == count) {
+                words[0] = words.back();
+                i = 1;
+            }
+        }
+        words[0] = 0x80000000u;
+        std::copy(words.begin(), words.end(), first);
+    }
+};
+
+// Keep the codec running across all three levels. A fresh encoder at
+// each step hides the inversion at -105 dBFS.
+void musicSteps(const EldFdkApi& api, int ear, int hz) {
+    const double omega = 2 * Pi * hz / Rate;
+    Codec codec(api);
+    double previous = 0.;
+    bool accurate = true;
+    for (int level : {-100, -105, -110}) {
+        Buffer input(2 * Period);
+        NoiseSeed seed;
+        std::mt19937 rng(seed);
+        const double amplitude = std::pow(10., level / 20.);
+        for (int i = 0; i < Period; ++i) {
+            const double envelope = std::clamp(std::min(i + 1, Pulse + Ramp - 1 - i) / double(Ramp), 0., 1.);
+            const double high = rng() >> 5;
+            const double uniform = (high * 0x1p26 + (rng() >> 6)) * 0x1p-53;
+            const double tone = envelope * amplitude * std::sin(2 * Pi * (i + 1) / Rate * hz);
+            input[2 * i + ear] = EldOwnedPcm(std::llround(Scale * float(tone)));
+            input[2 * i + 1 - ear] = EldOwnedPcm(std::llround(Scale * float(envelope * (1.8 * uniform - .9))));
+        }
+        const auto output = codec.process(input);
+        double real = 0., imag = 0., reference = 0., error = 0., partner = 0., partnerError = 0.;
+        constexpr int samples = Rate / 10;
+        for (int i = 0; i < samples; ++i) {
+            const int pos = 2 * (Rate / 20 + i) + ear;
+            const int aligned = pos + 2 * codec.cfg.delay_samples;
+            const double x = input[pos], y = output[aligned];
+            const double a = input[pos ^ 1], b = output[aligned ^ 1];
+            real += y * std::cos(omega * i);
+            imag += y * std::sin(omega * i);
+            reference += x * x;
+            error += (x - y) * (x - y);
+            partner += a * a;
+            partnerError += (a - b) * (a - b);
+        }
+        const double measured = 20 * std::log10(2 * std::hypot(real, imag) / (Scale * samples));
+        const double snr = 10 * std::log10(reference / error);
+        const double partnerSnr = 10 * std::log10(partner / partnerError);
+        const double step = previous - measured;
+        const bool ok = std::abs(measured - level) < 1. && snr > (hz == 8050 ? 18. : 12.) &&
+                        partnerSnr > 7.5 && (level == -100 || (step > 2. && step < 8.));
+        if (hz == 8050 || !ok)
+            std::fprintf(stderr, "%d Hz %c: %d dBFS -> %.3f dBFS, SNR %.3f dB, partner %.3f dB\n",
+                         hz, ear ? 'R' : 'L', level, measured, snr, partnerSnr);
+        accurate &= ok;
+        previous = measured;
+    }
+    CHECK(accurate);
 }
 
 // Keep one codec pair across all ear, frequency and level changes. The train
@@ -260,6 +337,11 @@ int main(int argc, char** argv) {
                 measure(api, 1000, ear, level, Mix::LoudNoise);
             measure(api, 4000, ear, -110., Mix::LoudNoise);
             measure(api, 8000, ear, -100., Mix::LoudNoise);
+            if (!precision) {
+                measure(api, 7500, ear, -110., Mix::LoudNoise);
+                measure(api, 7850, ear, -110., Mix::LoudNoise);
+                for (int hz : {8050, 7800, 7850, 8000, 7500, 7750, 2300, 1000}) musicSteps(api, ear, hz);
+            }
         }
         return 0;
     }

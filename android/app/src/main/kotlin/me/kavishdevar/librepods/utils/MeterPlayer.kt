@@ -19,6 +19,20 @@ import me.kavishdevar.librepods.utils.MeterPlan.Pattern
 import me.kavishdevar.librepods.utils.MeterPlan.PERIOD
 import me.kavishdevar.librepods.utils.MeterPlan.RATE
 
+// Both blind tracks share one reservation. A new track may still be priming,
+// but an interruption observed on a confirmed track must survive the restart.
+internal fun HearingPlaybackRoute.acceptsMeterTrack(routed: Boolean, matches: Boolean) =
+    if (routed) accepts(matches) else matches && !interrupted.get()
+
+internal fun HearingPlaybackRoute.acceptsMeterAudio(
+    ownTrack: Boolean, playbacks: Int, recording: Boolean, musicActive: Boolean,
+) = accepts(!recording && if (ownTrack) playbacks <= 1 else playbacks == 0 && !musicActive)
+
+// Cancellation may precede the first poll. Only the exact next acknowledgement
+// can finish a pending change, even if Android already shows the requested step.
+internal fun MeterVolume.confirmedForRestore(prior: VolumeProof, current: Int?, now: Long) =
+    canRestore(prior, current) && (matches(prior) || confirm(prior, now))
+
 /** One private test, one media route. Never issue an absolute-volume command
  * directly. Compare Android's slider with fresh, peer-acknowledged values. */
 @RequiresApi(36)
@@ -33,9 +47,9 @@ internal class MeterPlayer(
     private val attr = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
         .setSpatializationBehavior(AudioAttributes.SPATIALIZATION_BEHAVIOR_NEVER).build()
-    private val lost = AtomicBoolean()
+    private val route = HearingPlaybackRoute()
+    private val lost = route.interrupted
     private var targetId = 0
-    @Volatile private var routeLost = false
     private var stage = "Check that both buds are connected and all other audio is paused."
     var result = "No tones played."
         private set
@@ -66,11 +80,17 @@ internal class MeterPlayer(
         EarTipFitPlayer.expectedRoute(device.type, device.address, address)
 
     private fun selected(): Int? {
-        if (routeLost || audio.isVolumeFixed || audio.isStreamMute(media) ||
-            audio.mode != AudioManager.MODE_NORMAL || audio.getStreamMaxVolume(media) != 25) return null
-        val route = audio.getAudioDevicesForAttributes(attr).singleOrNull() ?: return null
-        return if (matches(route)) audio.getStreamVolume(media) else null
+        if (lost.get()) return null
+        val valid = !audio.isVolumeFixed && !audio.isStreamMute(media) &&
+            audio.mode == AudioManager.MODE_NORMAL && audio.getStreamMaxVolume(media) == 25 &&
+            audio.getAudioDevicesForAttributes(attr).singleOrNull()?.let(::matches) == true
+        return if (route.accepts(valid)) audio.getStreamVolume(media) else null
     }
+
+    private fun audioAvailable(ownTrack: Boolean) = route.acceptsMeterAudio(
+        ownTrack, audio.activePlaybackConfigurations.size, audio.activeRecordingConfigurations.isNotEmpty(),
+        musicActive = !ownTrack && audio.isMusicActive,
+    )
 
     private val client by lazy { NativeGameTransportClient.get(app) }
     private val peer by lazy { address.split(':').map { it.toInt(16).toByte() }.toByteArray() }
@@ -94,8 +114,7 @@ internal class MeterPlayer(
         stage = "Check that both buds are connected and all other audio is paused."
         val target = audio.getAudioDevicesForAttributes(attr).single()
         targetId = target.id
-        check(matches(target) && !audio.isMusicActive && audio.activePlaybackConfigurations.isEmpty() &&
-            audio.activeRecordingConfigurations.isEmpty())
+        check(matches(target) && audioAvailable(ownTrack = false))
         val blind = blindHalf != null
         val startIndex = checkNotNull(selected())
         stage = if (blind) "Start between 10 and 16 of 25." else "Start at 16/25."
@@ -128,7 +147,7 @@ internal class MeterPlayer(
         }
         stage = "No stable stereo route."
         val minBytes = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_FLOAT)
-        check(minBytes > 0 && feed.drain() != null && !audio.isMusicActive && selected() == startIndex)
+        check(minBytes > 0 && feed.drain() != null && audioAvailable(ownTrack = false) && selected() == startIndex)
         val handler = Handler(Looper.getMainLooper())
         val stopCurrent = AtomicReference<(() -> Unit)?>(null)
         val modeHalf = blindHalf ?: 1
@@ -140,23 +159,22 @@ internal class MeterPlayer(
             } }, handler).build()
 
         suspend fun restore() {
-            if (mode?.canRestoreVolume == false) return
+            if (mode?.canRestoreVolume == false || lost.get()) return
             if (volume.index == startIndex) return
             delay(350)
             val prior = snapshot() ?: return
-            if (!volume.canRestore(prior, selected()) || !client.ownsServer(server)) return
-            if (blindHalf != null && (!volume.matches(prior) || lost.get() || feed.drain() == null ||
-                    audio.isMusicActive || audio.activeRecordingConfigurations.isNotEmpty() ||
-                    audio.activePlaybackConfigurations.isNotEmpty())) return
+            if (blindHalf != null && feed.drain() == null) return
+            if (!audioAvailable(ownTrack = false) || !client.ownsServer(server)) return
+            if (!volume.confirmedForRestore(prior, selected(), SystemClock.elapsedRealtime())) return
             val issued = SystemClock.elapsedRealtime()
+            if (lost.get()) return
             audio.setStreamVolume(media, startIndex, 0)
             repeat(10) {
                 delay(100)
                 val p = snapshot() ?: return
                 if (p.generation != base.generation) return
-                if (selected() != startIndex || p.level != base.level || p.pending) return@repeat
-                if (p.request != base.level || p.accepted != base.level || p.label !in 0..15) return@repeat
-                if (p.serial != prior.serial + 1 || p.confirmedMs < issued) return@repeat
+                if (selected() != startIndex ||
+                    !RelativeAudio.restored(base, prior, p, issued, SystemClock.elapsedRealtime())) return@repeat
                 restored = true
                 restoration = "Restored $startIndex/25 · AirPods confirmed ${base.level}/127."
                 return
@@ -179,11 +197,10 @@ internal class MeterPlayer(
                 }
             }
             val routed = AtomicBoolean()
-            fun onTarget() = track.routedDevices.singleOrNull()?.let(::matches) == true
+            fun onTarget() = route.acceptsMeterTrack(routed.get(), track.routedDevices.singleOrNull()?.let(::matches) == true)
             val routing = AudioRouting.OnRoutingChangedListener {
                 synchronized(track) {
                     if (routed.get() && !stopped.get() && !runCatching { onTarget() }.getOrDefault(false)) {
-                        routeLost = true
                         lost.set(true)
                         stop()
                     }
@@ -205,14 +222,10 @@ internal class MeterPlayer(
                     val at = track.playbackHeadPosition - start
                     val now = System.nanoTime() / 1_000_000
                     lastCheck = now
-                    check(client.ownsServer(server) && audio.activeRecordingConfigurations.isEmpty() &&
-                        audio.activePlaybackConfigurations.size <= 1)
+                    check(client.ownsServer(server) && audioAvailable(ownTrack = true))
                     val index = checkNotNull(selected())
                     if (!adjusting) check(index == volume.index)
-                    if (routed.get() && !onTarget()) {
-                        routeLost = true
-                        error("Output changed")
-                    }
+                    if (routed.get()) check(onTarget()) { "Output changed" }
                     if (half >= 0) {
                         check(track.underrunCount == underruns)
                         for (reading in batch) readings.add(half, at, now, reading)
@@ -304,8 +317,7 @@ internal class MeterPlayer(
             }
 
             fun owns() = !lost.get() && !stopped.get() && onTarget() && selected() == 9 &&
-                audio.isMusicActive && client.ownsServer(server) && audio.activePlaybackConfigurations.size <= 1 &&
-                audio.activeRecordingConfigurations.isEmpty()
+                audio.isMusicActive && client.ownsServer(server) && audioAvailable(ownTrack = true)
 
             suspend fun measureMode(owner: PlaybackMeterMode) = coroutineScope {
                 if (blindHalf == null) {
@@ -341,6 +353,7 @@ internal class MeterPlayer(
                     check(SystemClock.elapsedRealtime() < until)
                     pump()
                 }
+                route.confirmed = true
                 routed.set(true)
                 for (half in halves) {
                     val index = pattern.level(half)
@@ -381,8 +394,7 @@ internal class MeterPlayer(
             } else {
                 val firstEnd = playTrack(0..0)
                 fun idle() = mode?.canRestoreVolume == true && !lost.get() && selected() == 9 &&
-                    client.ownsServer(server) && !audio.isMusicActive && audio.activePlaybackConfigurations.isEmpty() &&
-                    audio.activeRecordingConfigurations.isEmpty() && feed.drain() != null
+                    client.ownsServer(server) && audioAvailable(ownTrack = false) && feed.drain() != null
                 MeterTail.await(firstEnd, SystemClock::elapsedRealtime) {
                     check(idle() && volume.matches(snapshot()) && selected() == 9 && !lost.get() && feed.drain() != null)
                 }

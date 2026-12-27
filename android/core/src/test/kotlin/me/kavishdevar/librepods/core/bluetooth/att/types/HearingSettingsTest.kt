@@ -202,6 +202,7 @@ class HearingSettingsTest {
     @Test fun unenrolledHearingHeadersRemainReadableAndNeverWrite() {
         for (format in byteArrayOf(0x60, 0x64)) {
             val data = report(true).also { byteArrayOf(2, 0, format, 0).copyInto(it) }
+            ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).putFloat(4, -5f)
             val original = data.copyOf()
             val settings = parseHearingAidSettingsResponse(data)!!
             assertTrue(hearingAidSettingsCompatibleWithEdits(data))
@@ -213,9 +214,8 @@ class HearingSettingsTest {
         }
     }
 
-    @Test fun signedThresholdsAreReadableButCannotAuthorizeAnEditOrEnterAnOutgoingFitting() {
+    @Test fun signedThresholdsCanBeEditedInEveryBandAndSurviveUnrelatedEditsExactly() {
         val baseline = report(true)
-        val normal = parseHearingAidSettingsResponse(baseline)!!
         for (start in listOf(4, 52)) for (band in 0..7) for (value in listOf(-10f, -5f, -.5f, -Float.MIN_VALUE)) {
             val data = baseline.copyOf()
             ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).putFloat(start + 4 * band, value)
@@ -223,10 +223,19 @@ class HearingSettingsTest {
             val signed = parseHearingAidSettingsResponse(data)!!
             val channel = if (start == 4) signed.leftEQ else signed.rightEQ
             assertEquals(value.toRawBits(), channel[band].toRawBits())
-            assertFalse(hearingAidSettingsCompatibleWithEdits(data))
-            assertFalse(hearingAidSettingsWritable(data))
-            sendHearingAidSettings(data, normal) { _, _, _ -> fail("Replaced signed baseline") }
-            sendHearingAidSettings(baseline, signed) { _, _, _ -> fail("Sent signed draft") }
+            assertTrue(hearingAidSettingsCompatibleWithEdits(data))
+            assertTrue(hearingAidSettingsWritable(data))
+            var edit: ByteArray? = null
+            sendHearingAidSettings(baseline, signed) { _, bytes, _ -> edit = bytes }
+            assertArrayEquals(saved, edit)
+            var adjusted: ByteArray? = null
+            sendHearingAidSettings(data, signed.copy(ownVoiceAmplification = .2f)) { _, bytes, expected ->
+                assertArrayEquals(saved, expected)
+                adjusted = bytes
+            }
+            val expected = saved.copyOf()
+            ByteBuffer.wrap(expected).order(ByteOrder.LITTLE_ENDIAN).putFloat(100, .2f)
+            assertArrayEquals(expected, adjusted)
             assertArrayEquals(saved, data)
         }
     }
@@ -292,6 +301,8 @@ class HearingSettingsTest {
                 val data = report(true)
                 ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).putFloat(offset, invalid)
                 assertNull("offset=$offset value=$invalid", parseHearingAidSettingsResponse(data))
+                assertFalse(hearingAidSettingsCompatibleWithEdits(data))
+                assertFalse(hearingAidSettingsWritable(data))
             }
         }
         for (offset in listOf(44, 92)) for (invalid in listOf(-0.001f, 0.25f, 0.75f, 1.001f)) {
@@ -305,8 +316,10 @@ class HearingSettingsTest {
         val data = report(true)
         val current = parseHearingAidSettingsResponse(data)!!
         val invalid = listOf(
-            current.copy(leftEQ = current.leftEQ.copyOf().also { it[0] = -0.001f }),
-            current.copy(rightEQ = current.rightEQ.copyOf().also { it[7] = 90.001f }),
+            current.copy(leftEQ = current.leftEQ.copyOf().also { it[0] = Math.nextDown(-10f) }),
+            current.copy(rightEQ = current.rightEQ.copyOf().also { it[7] = Math.nextUp(90f) }),
+            current.copy(leftEQ = current.leftEQ.copyOf().also { it[2] = Float.NaN }),
+            current.copy(rightEQ = current.rightEQ.copyOf().also { it[4] = Float.NEGATIVE_INFINITY }),
             current.copy(leftAmplification = -1.501f), current.copy(rightAmplification = 1.501f),
             current.copy(leftTone = -1.001f), current.copy(rightTone = 1.001f),
             current.copy(leftAmbientNoiseReduction = -0.001f),

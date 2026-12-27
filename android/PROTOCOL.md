@@ -84,6 +84,14 @@ sources. Keep peer addresses and names out of routine routing logs.
 Only the recognized `Hijackv2` and `ReverseBannerTapped` dictionaries can
 request that LibrePods relinquish ownership.
 
+On Pro 3 build 9B47 a phone can report activity `02` for both a short
+alert and music. This describes an A2DP stream. The idle response to
+`0x000D` can carry the requesting host's address without granting audio.
+Smart Routing information (`0x0044`) has no verified notification code.
+LibrePods checks Android player usage before rearming stems, ducking for
+speech or pausing a selected player. An alert alone cannot establish
+media playback. This check does not change Android's notification output.
+
 For the nearby banner, the declared length includes the leading `01` byte.
 The OPACK dictionary must consume the remainder. `E0+n` introduces a dictionary,
 `40+n` a short string, `01` true, `30`/`31` an int8/int16 and `A0+n` a back
@@ -229,11 +237,36 @@ and Fast Connect are unnecessary. Off-ear firmware behavior is a
 
 - Require a bonded, connected, registered device, a live service, a positive
   session and the same connected control socket, past the pending state.
-  A fresh `OWNS_CONNECTION = false` blocks dispatch. Ringing, calls and audio
-  modes other than `MODE_NORMAL` suspend host actions.
+  A fresh `OWNS_CONNECTION` (`09/06`) of 0 or 2 blocks dispatch. Only 1
+  permits it again. Reject other values and nonzero padding. Ringing, calls
+  and audio modes other than `MODE_NORMAL` suspend host actions.
+- With exactly two [listed hosts](#host-list-and-audio-ownership), identify
+  the peer by a real, listed local Bluetooth address or by a validated
+  routing request and matching MEDIA report in either order. Android's
+  redacted address cannot identify this phone. A host joining, a banner or
+  an unidentified MEDIA report alone cannot switch the stem destination.
+- Once identified, keep the last listed MEDIA host through NONE and calls.
+  Yield delegation on peer playback. On local playback, reapply the current
+  mapping once, subject to the live ownership and call checks. A handoff
+  retires old actions even between observer updates. Reordering the same
+  pair preserves the decision. A changed pair or session clears it.
+  This affects delegated stems only and sends no audio takeover request.
+  Native AVRCP routing and multipoint delivery still need a device check.
+- With two unidentified hosts, a peer can clear this phone's gesture-owner
+  flag while its stored mask stays unchanged. On the phone's A2DP start edge,
+  check once after 150 ms for active local music on these AirPods and a listed
+  MEDIA source. If the pair, session and permissions still match, refresh a
+  supported, active nonzero mask. This does not identify a peer or change the
+  audio route. The `settings_stems` dump shows the latest request for this
+  generation and a count of received presses in the bounded packet history.
+  Neither indicates acknowledgement of the mask by the buds.
 - Check settings, foreground app and ownership at configuration and execution.
   On a primary change or `0x47`/`0x48`, retire prior events. A fresh role or
   `0x49`/`0x4A` allows reconfiguration. Ignore events until ready.
+- **Toggle Hearing Aid** uses the [hearing mode transaction](core/src/main/kotlin/me/kavishdevar/librepods/core/devices/HearingModes.kt).
+  It requires a known state, skips busy or unconfirmed requests and rechecks the
+  binding before the first write. The transaction handles the shared assistance
+  switch, Media Assist preservation and confirmation across a control reconnect.
 - On supported Pro 3 scrolling sessions, clear Button Send when rearming.
   Enter scrolling by clearing the delegation mask, then sending `09/05 = 1`.
   Restore `09/05 = 0` before the ordinary mask on exit. Compose native defaults
@@ -251,7 +284,7 @@ settings, ownership and the assistant selection. Respect None. An activity
 assistant gets explicit `ACTION_ASSIST`. For a selected voice service the
 bridge waits until it is visible and on top, then calls `Activity.showAssist()`.
 An accepted handoff gives no guarantee of visible UI or original-screen
-context. See [Digital assistant](../docs/stem-controls.md#digital-assistant).
+context. See [assistant dispatch and scroll handling](../docs/protocol/stems.md).
 
 ## Conversation Awareness
 
@@ -260,12 +293,22 @@ The preference is `09/28`. The **activity** frame is exactly
 captures matched. A stage cannot set the preference. A valid report received
 during a setting write takes precedence over local intent.
 
-| Stage `ss` | Android action |
+| Stage `ss` (hex) | Android action |
 | --- | --- |
 | `01` | Begin reduction for active media on this pair, or pause if Pause Music is selected. |
-| `02` / `03` | Lower further / return to the initial reduction in an existing speech session. Keep the same baseline. |
+| `0C` | Remember a possible start during active media. Leave volume, playback and speech status alone. |
+| `02` | Use the second level during speech. After a recent `0C` on this route, start directly at this level or pause once. |
+| `03` | Return to the initial reduction during speech. Keep the original baseline. |
 | `04` or `06–09` | Start one 300 ms hold. Further terminal reports cannot extend it. A new phrase reuses the pending pause or volume baseline. |
+| `0A` | Cancel on a source change. Release owned volume without sending Play. |
 | Other, including `05` | Leave the speech session unchanged. |
+
+Pro 3 firmware 9B47 can produce `0C 02` instead of `01 02` and can also cancel
+with `0C 06`. LibrePods accepts a confirming `02` for less than two seconds
+after the first `0C`. This is a local freshness limit. A repeated `0C` cannot
+extend it. Android also ignores a queued `01` start once it is two seconds old.
+This limit never expires ongoing speech. A stop, handoff, mic capture or
+test reservation discards the start.
 
 Deliver events in order from the live socket independently of the UI snapshot.
 A recorded stage 2 lasted 26.5 s, so a short gap is insufficient to end speech.
@@ -369,7 +412,7 @@ Audiogram and Brightness / Strong on 48 kHz, 256 kb/s AAC-ELD. CT was
 off at baseline and restoration. Both stock and Apple-vendor sessions
 returned complete records, while other stock sessions received ATT `0x0E`
 (Unlikely Error). Those captures isolate neither the permission rule nor
-the processing path. [Readback and listening evidence](../docs/protocol/hearing.md#what-the-checks-established)
+the processing path. [Readback and listening evidence](../docs/research/hearing.md#what-the-checks-established)
 describes the other hosts.
 
 ## Hearing profile backup
@@ -390,7 +433,7 @@ measurement nor the internal playback indicator calibrates per-ear output.
 
 `A4120002` reads [saved hardware diagnostics](../docs/protocol/hearing.md#saved-diagnostics).
 Only Pro 3 on 9B47 uses local history for the calibration estimate.
-Pixel230 adds parsers for Pro 2 component flags and AirPods 4
+LibrePods can parse Pro 2 component flags and AirPods 4
 ANC values. Tests used simulated ATT replies for those models. Availability
 on the devices remains unverified. Reading these records starts no
 self-check and leaves the fitting unchanged.

@@ -317,7 +317,7 @@ and either network setting. Both skipped it when the record was missing.
 A Bluetooth bond alone takes the case to `PAIR_BONDED`. Completing the
 accessory session is a separate step. An FD44 setup beacon or an encrypted
 Bluetooth connection can therefore exist without the sound service.
-[Standalone case pairing](find-my.md#standalone-case-pairing) can avoid
+[Standalone case pairing](../research/find-my.md#standalone-case-pairing) can avoid
 the ordinary Find My group lookup. The case still sends the finalization
 data to its coprocessor and checks the result. An error can also
 produce a reply. Whether a Pixel can complete setup and establish the
@@ -364,26 +364,5 @@ change at `0x2ff7c` leads to tone 6 at `0x406ba`. The playback check at
 `0xec20` uses the mute bit saved by `0xdeb4`. Tones 1, 2 and 10 bypass
 that check, so a locator sound is a poor test of the charging preference.
 
-## Charging-case sound research
-
-The production locator experiment was removed. Its Windows tests produced
-no audible playback. The normal case sound preference is independent.
-Retained fixtures identify vendor `004C`, source 1, product `2029`,
-version 1. This alone cannot associate a nearby case with a bonded pair.
-
-| Route | Service / characteristic | Start / Stop |
-| --- | --- | --- |
-| DULT | `15190001-12F4-C226-88ED-2AC5579F2A85` / `8E0C0001-1D68-FB92-BF61-48377421680E` | `00 03` / `01 03` |
-| Hawkeye configuration | `FD44` / `4F860002-943B-49EF-BED4-2F730304427A` | `01 00 02` / `01 01 02` |
-| Hawkeye non-owner | `FD44` / `4F860003-943B-49EF-BED4-2F730304427A` | `01 00 03` / `01 01 03` |
-
-DULT Command Response is exactly six bytes, `02 03` + u16 LE request opcode
-+ u16 LE status. Completion is `03 03`. See
-[DULT draft 03, section 3.13.4](https://datatracker.ietf.org/doc/html/draft-ledvina-apple-google-unwanted-trackers-03#section-3.13.4).
-Hawkeye configuration uses seven bytes, `01 0B 02` plus the two words.
-Completion is `01 0D 02`. The non-owner reply format is unknown.
-
-The test helper bounds the entire Start window to two seconds, attempts
-Stop once on exit and restores and reads back the original CCCD. A timed-out
-or cancelled operation invalidates confirmation on that connection.
-A late Start callback cannot confirm Stop. The helper leaves bonds intact.
+See the [locator sound research](../research/find-my.md#charging-case-sound-research)
+for the separate Find My function. LibrePods does not offer a case locator sound.

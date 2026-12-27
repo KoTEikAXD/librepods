@@ -29,8 +29,13 @@ import androidx.health.connect.client.records.HeartRateRecord
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import me.kavishdevar.librepods.R
+import me.kavishdevar.librepods.core.devices.AirPodsModel
+import me.kavishdevar.librepods.core.devices.AppleMetadata
+import me.kavishdevar.librepods.core.devices.AppleState
 import me.kavishdevar.librepods.presentation.design.DesignSystem
 import me.kavishdevar.librepods.presentation.design.LibrePodsTheme
+import me.kavishdevar.librepods.presentation.screens.apple.HeartRateScreen
+import me.kavishdevar.librepods.presentation.viewmodel.AppleUiState
 import me.kavishdevar.librepods.shizuku.BridgeState
 import me.kavishdevar.librepods.shizuku.ShizukuAudioClient
 import org.junit.Assert.*
@@ -101,6 +106,7 @@ class PermissionsPageTest {
         assertTrue(settings.getBoolean("bypass_device_check.v2", false))
         compose.onNodeWithContentDescription(context.getString(R.string.back)).performScrollTo().performClick()
         compose.onNodeWithText(context.getString(R.string.privacy_policy)).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.privacy_healthconnect)).assertExists()
     }
 
     @Test
@@ -285,7 +291,8 @@ class PermissionsPageTest {
             Manifest.permission.RECORD_AUDIO).toTypedArray())
         ShadowSettings.setCanDrawOverlays(true)
         val permissionController = mock(PermissionController::class.java)
-        runBlocking { `when`(permissionController.getGrantedPermissions()).thenReturn(emptySet()) }
+        // A provider-cancelled check must not leave Grant all waiting indefinitely.
+        runBlocking { `when`(permissionController.getGrantedPermissions()).thenThrow(kotlinx.coroutines.CancellationException()) }
         val implementation = Class.forName("androidx.health.connect.client.impl.HealthConnectClientUpsideDownImpl")
             .asSubclass(HealthConnectClient::class.java)
         val requests = Requests()
@@ -308,6 +315,47 @@ class PermissionsPageTest {
                 assertEquals(1, requests.launched.size)
                 compose.onNodeWithContentDescription(context.getString(R.string.onboarding_continue)).assertIsEnabled()
             }
+        }
+    }
+
+    @Test @Config(sdk = [33, 34])
+    fun heartRateScreenOnlyOffersAnAvailableProviderAndRequestsWriteAccessOnTap() {
+        val requests = Requests()
+        val label = context.getString(R.string.permission_healthconnect)
+        fun showHeartRate() {
+            val ui = AppleUiState(state = AppleState(controlSession = 1),
+                metadata = AppleMetadata(model = AirPodsModel.AIRPODS_PRO_3))
+            compose.setContent {
+                CompositionLocalProvider(LocalActivityResultRegistryOwner provides requests) {
+                    LibrePodsTheme(designSystem = DesignSystem.Material) {
+                        HeartRateScreen(ui, null, {}, {}, {}, {})
+                    }
+                }
+            }
+        }
+        if (Build.VERSION.SDK_INT == 33) {
+            showHeartRate()
+            compose.onNodeWithText(label).assertDoesNotExist()
+            return
+        }
+        shadowOf(context).setSystemService("healthconnect", Any())
+        val permissions = mock(PermissionController::class.java)
+        runBlocking { `when`(permissions.getGrantedPermissions()).thenReturn(emptySet()) }
+        val implementation = Class.forName("androidx.health.connect.client.impl.HealthConnectClientUpsideDownImpl")
+            .asSubclass(HealthConnectClient::class.java)
+        mockConstruction(implementation) { client, _ ->
+            `when`(client.permissionController).thenReturn(permissions)
+        }.use {
+            showHeartRate()
+            compose.waitUntil(5_000) { compose.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty() }
+            assertTrue(requests.launched.isEmpty())
+            compose.onNodeWithText(label).performScrollTo().performClick()
+            val request = requests.launched.single()
+            assertTrue(request.contract.javaClass.name.startsWith("androidx.health.connect."))
+            val grant = setOf(HealthPermission.getWritePermission(HeartRateRecord::class))
+            assertEquals(grant, request.input)
+            compose.runOnIdle { assertTrue(requests.dispatchResult(request.code, grant)) }
+            compose.onNodeWithText(label).assertDoesNotExist()
         }
     }
 

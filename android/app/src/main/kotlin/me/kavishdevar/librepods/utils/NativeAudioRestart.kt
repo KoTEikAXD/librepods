@@ -3,8 +3,19 @@ package me.kavishdevar.librepods.utils
 
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withTimeoutOrNull
+import me.kavishdevar.librepods.core.devices.AppleState
 import me.kavishdevar.librepods.utils.NativeGameModeController.AudioRecoveryResult
+
+// A known PC can take the music and hand it back during the standby delay
+// without changing the phone's control socket or Game Mode session.
+internal fun captureRecoveryMediaOwner(state: StateFlow<AppleState>): (() -> Boolean)? {
+    val start = state.value
+    val session = start.controlSession.takeIf { it > 0 } ?: return null
+    val generation = start.wearMediaGeneration ?: return null
+    return { state.value.let { it.controlSession == session && it.wearMediaGeneration == generation } }
+}
 
 /** Verify Stop and Start on the same channel in the same Bluetooth process. */
 internal suspend fun restartVerifiedAudio(

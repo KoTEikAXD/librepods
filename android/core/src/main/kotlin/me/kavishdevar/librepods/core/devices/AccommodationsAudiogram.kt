@@ -46,6 +46,8 @@ class AccommodationsAudiogram private constructor(val session: Long, private val
             val normalized = FloatArray(8) { index ->
                 (if (index in 1..6 && common[index] == 0.0) common[7] else common[index]).toFloat()
             }
+            // Legacy PME curves have a separate range. Never clip signed fitting values to produce one.
+            if (normalized.any { it !in 0f..90f }) return null
             return AccommodationsAudiogram(session, snapshot, normalized)
         }
     }

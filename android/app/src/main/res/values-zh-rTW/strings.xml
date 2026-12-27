@@ -188,7 +188,7 @@
     <string name="permissions_required">需要以下權限才能使用此應用程式。請授權以繼續。</string>
     <string name="shake_your_head_or_nod">搖頭或點頭！</string>
     <string name="troubleshooting_steps">疑難排解步驟</string>
-    <string name="hearing_test_value_instruction">請輸入 dbHL 中的損失值</string>
+    <string name="hearing_test_value_instruction">請輸入 −10 至 90 dB HL 範圍內的聽閾。點一下「完成」或離開輸入欄位時，變更會傳送到你的 AirPods。</string>
     <string name="about">關於</string>
     <string name="model_name">型號名稱</string>
     <string name="model_number">型號號碼</string>

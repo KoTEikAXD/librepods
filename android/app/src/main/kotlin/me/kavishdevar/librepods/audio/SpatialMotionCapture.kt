@@ -7,9 +7,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -20,6 +19,8 @@ import me.kavishdevar.librepods.core.data.apple.MotionReport
 import me.kavishdevar.librepods.core.data.apple.motionCounterStep
 import me.kavishdevar.librepods.core.devices.AppleDevice
 import me.kavishdevar.librepods.core.utils.HeadTracking
+import me.kavishdevar.librepods.core.utils.MotionSample
+import me.kavishdevar.librepods.shizuku.HeadTrackerUhidProtocol
 import java.io.File
 import java.io.Writer
 import java.util.Locale
@@ -36,10 +37,28 @@ internal data class SpatialMotionCaptureRequest(val expectedMac: String, val pha
 
 internal data class SpatialMotionCaptureResult(val file: File?, val samples: Int, val reason: String)
 
+/** Keep the newest report per read, stamped at Bluetooth receipt. Never join two sensor runs. */
+internal fun Flow<MotionSample?>.captureReads(start: Long, now: () -> Long) = flow {
+    var previous = start
+    collect { sample ->
+        if (sample == null) {
+            check(previous == start) { "Motion stream changed." }
+            return@collect
+        }
+        val receipt = sample.arrivalNs
+        if (receipt <= start) return@collect
+        val age = now() - receipt
+        check(age >= 0 && receipt > previous) { "Host arrival clock changed." }
+        if (age > HeadTrackerUhidProtocol.FRESH_NANOS) return@collect
+        previous = receipt
+        emit(sample)
+    }
+}
+
 /** Explicit debug capture of uncalibrated fields; it never converts or submits a pose. */
 internal class SpatialMotionCapture(
     private val directory: File,
-    private val motion: Flow<MotionReport?> = HeadTracking.motion,
+    private val motion: Flow<MotionSample?> = HeadTracking.motionSamples,
     private val arrivalNs: () -> Long = SystemClock::elapsedRealtimeNanos,
 ) {
     suspend fun capture(
@@ -68,12 +87,13 @@ internal class SpatialMotionCapture(
         suspend fun execute(): SpatialMotionCaptureResult = try {
             check(device.macAddress.value.equals(request.expectedMac, ignoreCase = true)) { "The requested AirPods do not match." }
             check(isCurrent()) { "The expected AirPods are not connected." }
-            val leftIsPrimary = device.state.value.leftIsPrimary
+            val session = MotionSession(device.state.value)
+            check(session.matches(device.state.value)) { "Motion capture is unavailable." }
             check(device.startHeadTracking(owner)) { "Motion capture is unavailable." }
             check(directory.isDirectory || directory.mkdirs()) { "Cannot create the private capture directory." }
             val output = File.createTempFile("${request.phase}-", ".jsonl", directory)
             file = output
-            val reason = record(output, leftIsPrimary)
+            val reason = record(output, session)
             SpatialMotionCaptureResult(output, samples, reason)
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -85,7 +105,7 @@ internal class SpatialMotionCapture(
         }
 
         /** Writes the header and samples; returns why recording ended. */
-        private suspend fun record(output: File, leftIsPrimary: Boolean): String {
+        private suspend fun record(output: File, session: MotionSession): String {
             val metadata = device.metadata.value
             return output.bufferedWriter().use { writer ->
                 val startedArrival = arrivalNs()
@@ -97,42 +117,40 @@ internal class SpatialMotionCapture(
                     put("duration_seconds", request.durationSeconds)
                     put("model_number", metadata.modelNumber)
                     put("firmware", metadata.version1)
-                    put("left_is_primary", leftIsPrimary)
+                    put("left_is_primary", session.leftIsPrimary)
                     put("started_arrival_ns", startedArrival)
                 }.toString())
                 onFile(output)
                 val finished = withTimeoutOrNull(request.durationSeconds * 1_000L) {
-                    recordSamples(writer, leftIsPrimary, startedArrival)
+                    recordSamples(writer, session, startedArrival)
                     true
                 } ?: false
                 if (finished) "Sample limit reached." else "Capture duration complete."
             }
         }
 
-        private suspend fun recordSamples(writer: Writer, leftIsPrimary: Boolean, startedArrival: Long) {
-            var previousArrival = startedArrival
+        private suspend fun recordSamples(writer: Writer, session: MotionSession, startedArrival: Long) {
             coroutineScope {
                 val guard = launch {
-                    while (true) { requireCurrent(leftIsPrimary); delay(100) }
+                    while (true) { requireCurrent(session); delay(100) }
                 }
                 try {
-                    // StateFlow's first value may belong to an earlier stream.
-                    motion.drop(1).filterNotNull().filter { isNewReport(it) }.take(MAX_SAMPLES).collect { report ->
-                        requireCurrent(leftIsPrimary)
-                        val arrived = arrivalNs()
-                        check(arrived > previousArrival) { "Host arrival clock must be positive and increasing." }
-                        previousArrival = arrived
-                        writer.appendLine(motionCaptureSample(report, arrived).toString())
+                    motion.captureReads(startedArrival, arrivalNs).filter { sample ->
+                        requireCurrent(session)
+                        isNewReport(sample.report)
+                    }.take(MAX_SAMPLES).collect { sample ->
+                        writer.appendLine(motionCaptureSample(sample.report, sample.arrivalNs).toString())
                         samples++
                     }
                 } finally { guard.cancel() }
             }
         }
 
-        private fun requireCurrent(leftIsPrimary: Boolean) {
-            if (device.state.value.leftIsPrimary != leftIsPrimary)
+        private fun requireCurrent(session: MotionSession) {
+            val live = device.state.value
+            if (live.leftIsPrimary != session.leftIsPrimary)
                 throw CaptureStopped("Stopped: primary bud changed.")
-            if (!isCurrent() || device.state.value.headTrackingState == BuddyState.INACTIVE)
+            if (!isCurrent() || !session.matches(live) || live.headTrackingState == BuddyState.INACTIVE)
                 throw CaptureStopped("Stopped: connection or motion request ended.")
         }
 

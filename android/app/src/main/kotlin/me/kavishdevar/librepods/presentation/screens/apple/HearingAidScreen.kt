@@ -19,6 +19,10 @@
 package me.kavishdevar.librepods.presentation.screens.apple
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.key
+import androidx.compose.runtime.setValue
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -59,6 +63,19 @@ internal fun AppleState.currentFitting(): ByteArray? = hearingAidData.takeIf {
     controlSession > 0 && !hearingRestoreUnconfirmed && hearingAidReadStatus == SettingsReadStatus.AVAILABLE
 }
 
+// Keep the switches in place during reads and writes. A missing mode echo isn't a failed profile read.
+internal fun AppleState.hearingModeMessage(connected: Boolean, canReadProfile: Boolean): Int? = when {
+    hearingModes.uncertain != null -> R.string.hearing_mode_unconfirmed
+    !connected -> R.string.settings_connect_airpods
+    hearingAidReadStatus == SettingsReadStatus.UNAVAILABLE ||
+        transparencyReadStatus == SettingsReadStatus.UNAVAILABLE -> R.string.accommodations_unavailable
+    transparencyReadStatus == SettingsReadStatus.AVAILABLE &&
+        parseTransparencySettingsResponse(transparencyData)?.enabled == true -> R.string.hearing_transparency_off_required
+    !canReadProfile && hearingAidReadStatus == SettingsReadStatus.AVAILABLE &&
+        transparencyReadStatus == SettingsReadStatus.AVAILABLE -> R.string.accommodations_unavailable
+    else -> null
+}
+
 @Composable
 fun HearingAidScreen(
     viewModel: AppleViewModel,
@@ -82,18 +99,9 @@ fun HearingAidScreen(
             .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Spacer(Modifier.height(top))
-            val status = when {
-                modes.pending != null -> R.string.hearing_mode_pending
-                modes.uncertain != null -> R.string.hearing_mode_unconfirmed
-                !connected -> R.string.settings_connect_airpods
-                state.hearingAidReadStatus == SettingsReadStatus.UNAVAILABLE ||
-                    state.transparencyReadStatus == SettingsReadStatus.UNAVAILABLE -> R.string.accommodations_unavailable
-                modes.hearingAidEnabled == null || modes.mediaAssistEnabled == null -> R.string.hearing_modes_unknown
-                parseTransparencySettingsResponse(state.transparencyData)?.enabled == true -> R.string.hearing_transparency_off_required
-                !canReadProfile -> settingsReadMessage(state.hearingAidReadStatus, true)
-                else -> null
+            state.hearingModeMessage(connected, canReadProfile)?.let {
+                Text(stringResource(it), style = MaterialTheme.typography.bodySmall)
             }
-            status?.let { Text(stringResource(it), style = MaterialTheme.typography.bodySmall) }
             val canChange = connected && !state.hearingRestoreUnconfirmed && state.hearingModeRequestAllowed(false)
             val writable = canReadProfile && hearingAidSettingsWritable(state.hearingAidData)
             val canEnable = writable && state.hearingModeRequestAllowed(true)
@@ -106,10 +114,11 @@ fun HearingAidScreen(
                     onDisable = { mode -> viewModel.setHearingMode(mode, false) })
                 styledListItem(contentText = stringResource(R.string.adjustments), onClick = navigateToHearingAidAdjustments)
             }
+            var backupRevision by remember(state.controlSession) { mutableIntStateOf(0) }
             if (uiState.metadata.model == AirPodsModel.AIRPODS_PRO_3) {
-                HearingBackupSection(viewModel, state, connected)
+                key(backupRevision) { HearingBackupSection(viewModel, state, connected) }
             }
-            AudiogramImportRow(state.controlSession, fitting)
+            AudiogramImportRow(viewModel, state, fitting) { backupRevision++ }
             StyledListItem(contentText = stringResource(R.string.update_hearing_test), onClick = navigateToHearingTest)
             Spacer(Modifier.height(bottom))
         }
@@ -120,17 +129,17 @@ fun HearingAidScreen(
 internal fun StyledListScope.HearingModeRows(modes: HearingModes, connected: Boolean, canReadProfile: Boolean,
     onEnable: (HearingMode) -> Unit, onDisable: (HearingMode) -> Unit) {
     HearingMode.entries.forEach { mode ->
-        val reported = if (mode == HearingMode.HEARING_AID) modes.hearingAidEnabled else modes.mediaAssistEnabled
+        val selected = if (mode == HearingMode.HEARING_AID) modes.hearingAidSelected else modes.mediaAssistSelected
         val label = stringResource(if (mode == HearingMode.HEARING_AID) R.string.hearing_aid else R.string.media_assist)
         when {
             modes.uncertain == mode -> styledListItem(
                 contentText = stringResource(if (mode == HearingMode.HEARING_AID)
                     R.string.hearing_aid_recovery_off else R.string.media_assist_recovery_off),
                 enabled = connected && modes.canChange(mode, false), onClick = { onDisable(mode) })
-            reported == null -> styledListItem(contentText = label)
+            selected == null -> styledListItem(contentText = label)
             else -> styledToggle(label = label,
                 description = stringResource(if (mode == HearingMode.HEARING_AID) R.string.hearing_aid_description else R.string.media_assist_description),
-                checked = reported, enabled = connected && modes.canChange(mode, !reported) && (reported || canReadProfile),
+                checked = selected, enabled = connected && modes.canChange(mode, !selected) && (selected || canReadProfile),
                 onCheckedChange = { enabled -> if (enabled) onEnable(mode) else onDisable(mode) })
         }
     }

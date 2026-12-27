@@ -78,8 +78,7 @@ internal fun conversationPlaybackSection(
         }
         item(key = "speaking-volume", contentType = "conversation-volume-slider") { index, count ->
             ConversationVolumeSlider(label = stringResource(R.string.conversation_volume_first), relative = relative,
-                value = first, onValueChange = { value ->
-                    val selected = value.roundToInt().toFloat()
+                value = first, onValueChange = { selected ->
                     updateSettings { it.copy(conversationAwarenessVolume = selected,
                         conversationAwarenessReducedVolume = it.conversationAwarenessReducedVolume.coerceAtMost(selected)) }
                 },
@@ -89,9 +88,9 @@ internal fun conversationPlaybackSection(
             ConversationVolumeSlider(label = stringResource(R.string.conversation_volume_second), relative = relative,
                 value = second, onValueChange = { value ->
                     updateSettings { it.copy(conversationAwarenessReducedVolume =
-                        value.roundToInt().toFloat().coerceAtMost(it.conversationAwarenessVolume)) }
+                        value.coerceAtMost(it.conversationAwarenessVolume)) }
                 },
-                valueRange = 0f..first.coerceAtLeast(1f),
+                valueRange = 0f..(if (first > 0) first else 1f),
                 enabled = !pause && first > 0, index = index, count = count)
         }
     }
@@ -104,13 +103,20 @@ private fun ConversationVolumeSlider(label: String, relative: Boolean, value: Fl
     val percent = remember(locale) { NumberFormat.getPercentInstance(locale).apply { maximumFractionDigits = 2 } }
     val level = stringResource(if (relative) R.string.conversation_volume_relative else R.string.conversation_volume_absolute,
         percent.format(value.toDouble() / 100))
+    // Keep a fractional upper limit from a migrated setting reachable on both tracks.
+    fun selectedLevel(target: Float): Float = if (target >= valueRange.endInclusive) valueRange.endInclusive
+        else target.roundToInt().toFloat().coerceIn(valueRange)
     Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {
         contentDescription = label
         // The second slider's range ends at the first level. Announce the actual volume.
         stateDescription = level
         progressBarRangeInfo = ProgressBarRangeInfo(value, valueRange)
         if (enabled) setProgress {
-            if (!it.isFinite()) false else { onValueChange(it.coerceIn(valueRange)); true }
+            if (!it.isFinite() || it == value) return@setProgress false
+            val selected = selectedLevel(it)
+            if (selected == value) return@setProgress false
+            onValueChange(selected)
+            true
         } else disabled()
     }) {
         Text(stringResource(R.string.conversation_volume_summary, label, level),
@@ -120,7 +126,7 @@ private fun ConversationVolumeSlider(label: String, relative: Boolean, value: Fl
         // Expose one named progress action across both themes.
         Box(Modifier.clearAndSetSemantics {}) {
             // Both tracks use the same scale so the lower level also looks lower.
-            StyledSlider(value = value, onValueChange = { onValueChange(it.coerceIn(valueRange)) }, valueRange = 0f..100f,
+            StyledSlider(value = value, onValueChange = { onValueChange(selectedLevel(it)) }, valueRange = 0f..100f,
                 enabled = enabled, index = index, count = count)
         }
     }

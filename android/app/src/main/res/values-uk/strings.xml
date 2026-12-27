@@ -186,7 +186,7 @@
     <string name="permissions_required">Для використання додатку потрібні наступні дозволи. Будь ласка, надайте їх, щоб продовжити.</string>
     <string name="shake_your_head_or_nod">Похитайте головою або кивніть!</string>
     <string name="troubleshooting_steps">Кроки Усунення Несправностей</string>
-    <string name="hearing_test_value_instruction">Будь ласка, введіть значення втрат у дБНС</string>
+    <string name="hearing_test_value_instruction">Введіть поріг слуху від −10 до 90 дБ HL. Зміни буде надіслано на AirPods, коли ви натиснете «Готово» або вийдете з поля.</string>
     <string name="about">Про додаток</string>
     <string name="model_name">Назва Моделі</string>
     <string name="model_number">Номер Моделі</string>

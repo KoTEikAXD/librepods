@@ -62,7 +62,7 @@ fun TransparencySettingsScreen(viewModel: AppleViewModel, navigateBack: (() -> U
         }
         TransparencyControls(live.displayed, ui.state.controlSession, live.revision,
             writable = viewModel.transparencyTransportAvailable && ui.state.hearingEditorIdle(),
-            canEnable = ui.state.hearingModes.customTransparencyAllowed,
+            canEnable = ui.state.hearingModes.canEnableCustomTransparency(ui.metadata.model),
             transportAvailable = viewModel.transparencyTransportAvailable,
             onEdit = { editor.edit(live.revision, it) }, onFinished = { editor.flush() },
             onCanceled = { editor.cancel(live.revision) }, readStatus = ui.state.transparencyReadStatus,
@@ -86,7 +86,10 @@ internal fun TransparencyControls(data: ByteArray, session: Long, revision: Long
     onEdit: ((ByteArray) -> ByteArray?) -> Unit,
     onFinished: () -> Unit = {}, onCanceled: () -> Unit = {},
     readStatus: SettingsReadStatus? = null, connected: Boolean = true) {
-    val original = remember(data.toList()) { parseTransparencySettingsResponse(data)?.takeIf { data.size == 104 } }
+    // The editor and connection status can arrive in separate frames.
+    val available = readStatus == null || readStatus == SettingsReadStatus.AVAILABLE
+    val original = if (connected && available && data.size == 104)
+        remember(data.toList()) { parseTransparencySettingsResponse(data) } else null
     fun edit(transform: (me.kavishdevar.librepods.core.bluetooth.att.types.TransparencySettings) -> me.kavishdevar.librepods.core.bluetooth.att.types.TransparencySettings) {
         onEdit { current ->
             val parsed = parseTransparencySettingsResponse(current)?.takeIf { current.size == 104 }

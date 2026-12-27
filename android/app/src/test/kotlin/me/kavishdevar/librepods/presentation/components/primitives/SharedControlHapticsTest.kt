@@ -2,9 +2,13 @@
 package me.kavishdevar.librepods.presentation.components.primitives
 
 import android.app.Application
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
@@ -14,6 +18,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.SemanticsMatcher
@@ -24,6 +30,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import me.kavishdevar.librepods.presentation.design.DesignSystem
 import me.kavishdevar.librepods.presentation.design.LibrePodsTheme
@@ -49,6 +56,77 @@ class SharedControlHapticsTest {
         override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
             events += hapticFeedbackType
         }
+    }
+
+    @Test fun verticalSwipeStartingOnASwitchScrollsWithoutWritingOrBuzzing() {
+        val scroll = ScrollState(0)
+        val feedback = Feedback()
+        var writes = 0
+        compose.setContent {
+            CompositionLocalProvider(LocalHapticFeedback provides feedback) {
+                LibrePodsTheme(designSystem = DesignSystem.Apple) {
+                    Column(Modifier.requiredSize(260.dp, 200.dp).verticalScroll(scroll)) {
+                        Spacer(Modifier.height(100.dp))
+                        StyledList { styledToggle(label = "Toggle", onCheckedChange = { writes++ }) }
+                        Spacer(Modifier.height(400.dp))
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("styled-switch-thumb", useUnmergedTree = true).performTouchInput {
+            swipe(center, center - Offset(0f, 90f), 300)
+        }
+        compose.waitForIdle()
+        assertTrue("The list must receive vertical motion over a thumb", scroll.value > 0)
+        assertEquals(0, writes)
+        assertTrue(feedback.events.isEmpty())
+    }
+
+    @Test fun shortDragFollowsTheThumbTravel() = shortDrag(LayoutDirection.Ltr)
+    @Test fun shortDragMirrorsTheThumbTravelInRtl() = shortDrag(LayoutDirection.Rtl)
+
+    private fun shortDrag(direction: LayoutDirection) {
+        val checked = mutableStateOf(false)
+        val feedback = Feedback()
+        val writes = mutableListOf<Boolean>()
+        var slop = 0f
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Apple) {
+                CompositionLocalProvider(LocalLayoutDirection provides direction, LocalHapticFeedback provides feedback) {
+                    slop = LocalViewConfiguration.current.touchSlop
+                    Box(Modifier.requiredSize(180.dp, 96.dp), contentAlignment = Alignment.Center) {
+                        StyledSwitch(checked.value, { writes += it; checked.value = it })
+                    }
+                }
+            }
+        }
+        val thumb = compose.onNodeWithTag("styled-switch-thumb", useUnmergedTree = true)
+        val before = thumb.fetchSemanticsNode().boundsInRoot
+        val sign = if (direction == LayoutDirection.Rtl) -1f else 1f
+        // 15 dp crosses half the actual 21 dp of travel but not half the 64 dp track.
+        thumb.performTouchInput { down(center); moveBy(Offset(sign * (slop + 15.dp.toPx()), 0f)) }
+        compose.waitForIdle()
+        thumb.performTouchInput { up() }
+        compose.waitForIdle()
+        assertEquals(listOf(true), writes)
+        assertEquals(listOf(HapticFeedbackType.ToggleOn), feedback.events)
+        val after = thumb.fetchSemanticsNode().boundsInRoot
+        assertTrue("The thumb must follow the drag", sign * (after.left - before.left) > 0f)
+    }
+
+    @Test fun appleToggleRespondsOnceWhenTappingTheRowPadding() {
+        var writes = 0
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Apple) {
+                StyledList {
+                    styledToggle(modifier = Modifier.testTag("toggle-row"), label = "Toggle",
+                        onCheckedChange = { writes++ })
+                }
+            }
+        }
+        compose.onNodeWithTag("toggle-row").performTouchInput { click(Offset(3f, center.y)) }
+        compose.waitForIdle()
+        assertEquals(1, writes)
     }
 
     @Test fun remoteSwitchUpdatesAreSilentButSemanticActivationEmitsOnce() {

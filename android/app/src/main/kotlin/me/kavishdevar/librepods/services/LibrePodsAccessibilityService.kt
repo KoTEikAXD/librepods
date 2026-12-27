@@ -41,6 +41,11 @@ import me.kavishdevar.librepods.R
 /** Last inspection of a supported camera, independent of the current foreground app. */
 internal data class CameraShutterCheck(val packageName: String, val available: Boolean)
 
+// Scrolling our own settings changes their content on every frame. A window
+// change still goes through the active-window check, including in split screen.
+internal fun isOwnContentUpdate(eventType: Int, source: CharSequence?, active: String?, own: String): Boolean =
+    eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && active == own && own.contentEquals(source)
+
 @SuppressLint("AccessibilityPolicy")
 class LibrePodsAccessibilityService: AccessibilityService() {
     companion object {
@@ -104,6 +109,7 @@ class LibrePodsAccessibilityService: AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val observed = event ?: return
+        if (isOwnContentUpdate(observed.eventType, observed.packageName, foregroundPackage.value, packageName)) return
         lastDiagnosticEvent = CameraDiagnosticEvent(observed.eventType, observed.windowId,
             observed.packageName?.toString()?.take(256), SystemClock.elapsedRealtime())
         runCatching {
@@ -121,7 +127,9 @@ class LibrePodsAccessibilityService: AccessibilityService() {
 
     private fun refreshForeground(eventPackage: String? = null) {
         if (instance.value !== this) return
-        val root = rootInActiveWindow
+        // Only the package is needed here. Leave descendant lookup to the
+        // camera and scroll adapters when they need to find an actual control.
+        val root = getRootInActiveWindow(0)
         val rootPackage = try { root?.packageName?.toString() } finally { recycleNode(root) }
         val current = rootPackage?.takeIf { eventPackage == null || eventPackage == it }
         _foregroundPackage.value = current

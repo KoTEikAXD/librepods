@@ -57,12 +57,13 @@ class BluetoothVolumeSyncTest {
         var afterWrite: (Int) -> Unit = { volume = it }
         var afterAbsolute: () -> Unit = { behavior = 3 }
         var beforeConfig: () -> Unit = {}
+        var afterSnapshot: () -> Unit = {}
         val configChecks = mutableListOf<String>()
         val writes = mutableListOf<String>()
         override fun syncEnabled(address: String): Boolean { configChecks += address; beforeConfig(); return enabled }
         override fun snapshot() = BluetoothVolumeSync.Snapshot(mode, volume, maximum, List(routeCount) {
             BluetoothVolumeSync.Route(routeAddress, role, type, behavior, this)
-        })
+        }).also { afterSnapshot() }
         override fun setVolume(index: Int) { writes += "volume:$index"; afterWrite(index) }
         override fun setAbsolute(route: BluetoothVolumeSync.Route) { writes += "absolute"; afterAbsolute() }
     }
@@ -582,6 +583,34 @@ class BluetoothVolumeSyncTest {
         assertEquals(listOf("volume:0"), audio.writes)
     }
 
+    @Test fun aSwipeToMuteWhileCheckingTheOwnerStopsTheRamp() {
+        loseSync()
+        var sampled = false
+        onPause = { if (audio.volume == 1) audio.afterSnapshot = { sampled = true } }
+        assertFalse(sync.check(address, owner) {
+            if (sampled) {
+                sampled = false
+                audio.afterSnapshot = {}
+                audio.volume = 0
+            }
+            true
+        })
+        assertEquals(0, audio.volume)
+        assertFalse(check())
+        assertEquals(listOf("volume:0", "absolute", "volume:1"), audio.writes)
+    }
+
+    @Test fun aSlowOwnerCheckCannotStartAWriteAfterTheDeadline() {
+        loseSync()
+        var checkingRamp = false
+        onPause = { audio.afterSnapshot = { checkingRamp = true } }
+        assertFalse(sync.check(address, owner) {
+            if (checkingRamp) elapsed += 1_000
+            true
+        })
+        assertEquals(listOf("volume:0", "absolute"), audio.writes)
+    }
+
     @Test fun userChangesAndOwnerRevocationStopTheRampImmediately() {
         loseSync()
         onPause = { if (audio.volume == 2) audio.volume = 9 }
@@ -653,6 +682,7 @@ class BluetoothVolumeSyncTest {
                 val adapter = ShizukuVolumeSyncAudio(context)
                 val result = adapter.snapshot()
                 assertEquals(13, result.volume)
+                assertEquals(13, adapter.currentVolume())
                 assertEquals(address, result.routes.single().address)
                 assertEquals(2, result.routes.single().role)
                 assertEquals(8, result.routes.single().type)

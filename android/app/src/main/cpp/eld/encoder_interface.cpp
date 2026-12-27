@@ -67,8 +67,8 @@ struct State {
     // regular slot fences further blocking reads even across duplicate callbacks,
     // recovery cancellation and finite media-clock changes.
     uint64_t pcm_next_read_us = 0;
-    // A full read can claim an early input slot during a clock change.
-    // Keep this limit separate from the phase used by shortage recovery.
+    // An early read owns its slot even when expiry or a clock adjustment
+    // requires keeping the original input phase for recovery accounting.
     uint64_t pcm_blocking_due_us = 0;
     uint64_t pcm_catch_up_deferred_us = 0;
     uint64_t last_send_us = 0;
@@ -573,10 +573,26 @@ bool owns_early_input_slot(uint64_t now_us, uint64_t served_us) {
     return due_this_tick(next, now_us) && next > served_us && !clock_pending() &&
         (next - served_us) % kPeriodUs == 0;
 }
-void remember_short_read_locked(uint64_t now_us, uint64_t missed_slot, uint64_t callback_gap_us, bool bounded) {
-    // Two callbacks can each be up to 2 ms off phase. A single ordinary
-    // interval is then at most 14 ms and two intervals are at least 16 ms.
-    const bool missed_tick = callback_gap_us >= 2 * (kPeriodUs - kEarlyToleranceUs);
+uint64_t adjusted_short_read_slot(uint64_t now_us, uint64_t next_ordinary, bool missed_tick) {
+    // A deliberate wait inside a paced drain isn't an early callback.
+    if (!state.pace_drain) {
+        // A late read already advanced the input phase past skipped ticks.
+        // Recover from the first slot that could serve media, preserving
+        // any slot deliberately skipped by 11 ms pacing.
+        if (missed_tick) {
+            const auto first = due_this_tick(state.due_us, next_ordinary)
+                ? next_ordinary : following_period(next_ordinary);
+            if (first && first <= now_us && now_us - first < kPcmRecoveryWindowUs) {
+                state.due_us = first;
+                return first;
+            }
+        }
+        if (due_this_tick(state.pcm_next_read_us, now_us))
+            state.pcm_next_read_us = following_period(state.pcm_next_read_us);
+    }
+    return state.pcm_next_read_us - kPeriodUs;
+}
+void remember_short_read_locked(uint64_t now_us, uint64_t missed_slot, bool missed_tick, bool bounded) {
     const auto& continuity = state.status.continuity;
     if (now_us < missed_slot ? bounded : now_us - missed_slot <= kPeriodUs) {
         state.pcm_stall_due_us = state.due_us = missed_slot;
@@ -601,11 +617,11 @@ void resume_pcm_stall_locked(uint64_t now_us, bool recover_pcm_stall) {
     const bool startup = !state.status.continuity.last_media_us;
     if (now_us - first > kPcmRecoveryWindowUs) {
         if (bounded) {
-            // This read pays its admitted ordinary slot. Retire older slots
-            // without retrying them when the read itself crossed the cutoff.
+            // Retire only slots older than the admitted read. A long wait
+            // cannot pay the later deadlines that passed while it blocked.
             const auto admitted = state.pcm_next_read_us - kPeriodUs;
             if (!startup) record_shortage_expiry(first, admitted);
-            state.due_us = next_pcm_slot(admitted, now_us) - kPeriodUs;
+            state.due_us = std::max(state.due_us, admitted);
         }
         return;
     }
@@ -769,11 +785,9 @@ void send_frames(uint64_t now_us) {
                 // It must not get a fresh blocking read just because attempt is zero.
                 const bool nonblocking = bounded_reads && (ordinary_read || normal_read_early);
                 bool read_admitted = true;
-                if (nonblocking) {
-                    // Bound additional work even when lateness did not originate
-                    // in an incomplete read. Never start another ordinary wait to
-                    // repay media debt. The native timer can dispatch queued AUs
-                    // once this callback returns.
+                // Fallback reads can wait. Check the same work budget before
+                // starting another one so the host can dispatch queued packets.
+                if (nonblocking || (ordinary_read && state.host.monotonic_us)) {
                     const auto recovery_now = real_us();
                     if (extra_slot && (recovery_now < late_due || recovery_now - late_due > kPcmRecoveryWindowUs))
                         break;
@@ -783,7 +797,7 @@ void send_frames(uint64_t now_us) {
                     } else if (!callback_timing.started || recovery_now < callback_timing.started ||
                         recovery_now - callback_timing.started >= kPeriodUs) {
                         ++state.status.pcm_budget_deferrals;
-                        if (!extra_slot) defer_catch_up_locked(now_us);
+                        if (nonblocking && !extra_slot) defer_catch_up_locked(now_us);
                         opportunity_blocked = true;
                         read_admitted = false;
                     }
@@ -828,7 +842,22 @@ void send_frames(uint64_t now_us) {
                         else if (count < remaining) ++state.status.pcm_short_reads;
                         state.filled += count;
                         auto& continuity = state.status.continuity;
-                        if (state.filled < kFrameSamples * kChannels * state.config.pcm_sample_bytes) {
+                        const bool complete = count == remaining;
+                        if (!nonblocking && bounded_reads) {
+                            const auto first_miss = state.pcm_stall_due_us;
+                            const auto next = state.pcm_next_read_us;
+                            const bool expired = first_miss && read_finished_us - first_miss > kPcmRecoveryWindowUs;
+                            // After cancellation the media phase may differ from
+                            // the input slot that already spent its ordinary wait.
+                            // A pending adjustment handles its own short reads below.
+                            const bool fence_read = expired || complete || !clock_pending();
+                            state.pcm_blocking_due_us = fence_read && due_this_tick(next, now_us)
+                                ? following_period(next) : 0;
+                            if (!expired && (complete || first_miss || state.pcm_recovery_due_us) &&
+                                owns_early_input_slot(now_us, state.due_us))
+                                state.pcm_next_read_us = following_period(next);
+                        }
+                        if (!complete) {
                             opportunity_blocked = true;
                             if (nonblocking) {
                                 // This did not consume another ordinary-read slot. Keep
@@ -845,23 +874,19 @@ void send_frames(uint64_t now_us) {
                                 ++state.status.underflows;
                                 continuity.last_underflow_due_lag_us = state.due_us && now_us >= state.due_us
                                     ? now_us - state.due_us : 0;
-                                // Cancelling a 9/11 ms adjustment must repay the missed
-                                // native read, without undoing previous pacing or charging
-                                // a future media deadline. The ordinary read advanced this
-                                // independent 10 ms phase immediately before calling out.
-                                const bool adjusted = bounded_reads && state.clock.phase == EncoderClockPhase::Active;
-                                // An 11 ms deadline may have skipped a native callback. An
-                                // early callback still consumes the current slot. A deliberate
-                                // wait inside a paced drain isn't an early callback.
-                                if (adjusted && !state.pace_drain && due_this_tick(state.pcm_next_read_us, now_us))
-                                    state.pcm_next_read_us = following_period(state.pcm_next_read_us);
-                                const auto missed_slot = adjusted ? state.pcm_next_read_us - kPeriodUs : state.due_us;
+                                // With 2 ms jitter a single interval is at most 14 ms and two are at least 16 ms.
+                                const bool missed_tick = recover_pcm_stall && callback_gap_us >= 2 * (kPeriodUs - kEarlyToleranceUs);
+                                const auto missed_slot = bounded_reads && state.clock.phase == EncoderClockPhase::Active
+                                    ? adjusted_short_read_slot(now_us, next_ordinary, missed_tick) : state.due_us;
                                 // A late first read can increment the streak without admitting a
                                 // shortage. Start the bounded window on the first eligible miss.
                                 if (!attempt && !state.pcm_stall_due_us && (bounded_reads || !continuity.underflow_run) &&
                                     recover_pcm_stall && (continuity.last_media_us || bounded_reads) &&
                                     !state.pcm_recovery_due_us && (bounded_reads || !clock_pending()) && !state.staged.size) {
-                                    remember_short_read_locked(now_us, missed_slot, callback_gap_us, bounded_reads);
+                                    // Claim early input and recover skipped slots at the ordinary rate.
+                                    if (bounded_reads && clock_pending())
+                                        stop_clock(EncoderClockPhase::Cancelled, read_finished_us, EncoderClockStopReason::Underflow);
+                                    remember_short_read_locked(now_us, missed_slot, missed_tick, bounded_reads);
                                 }
                                 continuity.last_underflow_us = real_us();
                                 continuity.last_underflow_read_us = read_started_us && continuity.last_underflow_us >= read_started_us
@@ -881,16 +906,6 @@ void send_frames(uint64_t now_us) {
                             drain_staged();
                             stop_after_packet = true;
                         } else {
-                            // During 9/11 ms pacing only restrict the next blocking read.
-                            // Moving the input phase as well would change the correction.
-                            if (!nonblocking && bounded_reads) {
-                                const auto next = state.pcm_next_read_us;
-                                state.pcm_blocking_due_us = clock_pending() && due_this_tick(next, now_us)
-                                    ? following_period(next) : 0;
-                                if (!state.pcm_stall_due_us && !state.pcm_recovery_due_us &&
-                                    owns_early_input_slot(now_us, state.due_us))
-                                    state.pcm_next_read_us = following_period(next);
-                            }
                             if (state.pcm_stall_due_us)
                                 resume_pcm_stall_locked(bounded_reads ? read_finished_us : now_us, recover_pcm_stall);
                             continuity.underflow_run = 0;

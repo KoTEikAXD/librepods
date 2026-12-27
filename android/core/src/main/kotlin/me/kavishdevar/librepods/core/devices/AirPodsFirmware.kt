@@ -21,7 +21,7 @@ object AirPodsFirmware {
     }
 
     private fun packedRelease(value: String): String? {
-        if (value.isEmpty() || value.any { it !in '0'..'9' }) return null
+        if (value.startsWith('0') || value.any { it !in '0'..'9' }) return null
         val packed = value.toLongOrNull()?.takeIf { it in 0..0xffff_ffffL } ?: return null
         val major = packed ushr 20
         if (major !in 1..99 || packed and 0xf != 0L) return null

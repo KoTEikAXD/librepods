@@ -2,7 +2,7 @@
 
 #include <QObject>
 #include <QByteArray>
-#include <QPair>
+#include "airpods_packets.h"
 #include "logger.h"
 
 class EarDetection : public QObject
@@ -33,15 +33,19 @@ public:
 
     bool parseData(const QByteArray &data)
     {
-        if (data.size() < 2)
-        {
+        if (data.size() != 8 || !data.startsWith(AirPodsPackets::Parse::EAR_DETECTION))
             return false;
-        }
 
-        auto [newprimaryStatus, newsecondaryStatus] = parseStatusBytes(data);
+        const auto first = static_cast<quint8>(data[6]);
+        const auto second = static_cast<quint8>(data[7]);
+        if (first > 4 || second > 4) return false;
 
-        primaryStatus = newprimaryStatus;
-        secondaryStatus = newsecondaryStatus;
+        // 04 means in motion. Keep each bud's last stable state.
+        const auto primary = first == 4 ? primaryStatus : static_cast<EarDetectionStatus>(first);
+        const auto secondary = second == 4 ? secondaryStatus : static_cast<EarDetectionStatus>(second);
+        if (primary == primaryStatus && secondary == secondaryStatus) return false;
+        primaryStatus = primary;
+        secondaryStatus = secondary;
         LOG_DEBUG("Parsed Ear Detection Status: Primary - " << primaryStatus
                   << ", Secondary - " << secondaryStatus);
         emit statusChanged();
@@ -59,6 +63,10 @@ public:
     bool isSecondaryInEar() const { return secondaryStatus == EarDetectionStatus::InEar; }
     bool oneOrMorePodsInCase() const { return primaryStatus == EarDetectionStatus::InCase || secondaryStatus == EarDetectionStatus::InCase; }
     bool oneOrMorePodsInEar() const { return isPrimaryInEar() || isSecondaryInEar(); }
+    bool allUncasedPodsInEar() const
+    {
+        return (isPrimaryInEar() && isSecondaryInEar()) || (oneOrMorePodsInEar() && oneOrMorePodsInCase());
+    }
 
     EarDetectionStatus getprimaryStatus() const { return primaryStatus; }
     EarDetectionStatus getsecondaryStatus() const { return secondaryStatus; }
@@ -67,28 +75,6 @@ signals:
     void statusChanged();
 
 private:
-    QPair<EarDetectionStatus, EarDetectionStatus> parseStatusBytes(const QByteArray &data) const
-    {
-        quint8 primaryByte = static_cast<quint8>(data[6]);
-        quint8 secondaryByte = static_cast<quint8>(data[7]);
-
-        auto primaryStatus = parseStatusByte(primaryByte);
-        auto secondaryStatus = parseStatusByte(secondaryByte);
-
-        return qMakePair(primaryStatus, secondaryStatus);
-    }
-
-    EarDetectionStatus parseStatusByte(quint8 byte) const
-    {
-        if (byte == 0x00)
-            return EarDetectionStatus::InEar;
-        if (byte == 0x01)
-            return EarDetectionStatus::NotInEar;
-        if (byte == 0x02)
-            return EarDetectionStatus::InCase;
-        return EarDetectionStatus::Disconnected;
-    }
-
     EarDetectionStatus primaryStatus = EarDetectionStatus::Disconnected;
     EarDetectionStatus secondaryStatus = EarDetectionStatus::Disconnected;
 };

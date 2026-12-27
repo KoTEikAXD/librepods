@@ -17,6 +17,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -54,8 +55,6 @@ internal class NearbyConnector(
     private val captureBusy: () -> Boolean,
     private val settingsRefreshActive: () -> Boolean,
     private val isAudioConnected: (AppleDevice) -> Boolean,
-    /** Attaches passive control once the native output is up. */
-    private val attachControl: suspend (BluetoothDevice) -> Unit,
 ) {
     private val connections = ConcurrentHashMap<MacAddress, Any>()
 
@@ -211,8 +210,11 @@ internal class NearbyConnector(
             deferral.observeMedia(device, BluetoothProfile.STATE_CONNECTED)
             scope.launch(Dispatchers.IO) {
                 earlyControl?.join()
-                if (devices.value[device.macAddress] === device && isAudioConnected(device))
-                    attachControl(device.bluetoothDevice)
+                // Android can still list this output after a newer Disconnect or device choice.
+                // Keep the original intent guard through socket publication, even after the tap returns.
+                fun retryCurrent() = isActive && ownerFailure() == null && isAudioConnected(device)
+                if (device.connectionState.value in setOf(ConnectionState.DISCONNECTED, ConnectionState.AVAILABLE) &&
+                    retryCurrent()) device.connect(::retryCurrent)
             }
             return true
         } catch (error: Exception) {

@@ -187,7 +187,7 @@
         <string name="permissions_required">Sono richieste le seguenti autorizzazioni per utilizzare l'app. Si prega di concederle per continuare.</string>
         <string name="shake_your_head_or_nod">Scuoti la testa o annuisci!</string>
         <string name="troubleshooting_steps">Passaggi per la Risoluzione dei Problemi</string>
-        <string name="hearing_test_value_instruction">Si prega di inserire i valori di perdita in dbHL</string>
+        <string name="hearing_test_value_instruction">Inserisci una soglia tra −10 e 90 dB HL. Tocca Fine o esci dal campo per inviare la modifica agli AirPods.</string>
         <string name="about">Informazioni</string>
         <string name="model_name">Nome Modello</string>
         <string name="model_number">Numero Modello</string>

@@ -21,9 +21,11 @@ package me.kavishdevar.librepods.presentation.components.apple
 import android.os.Build
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
+import me.kavishdevar.librepods.BuildConfig
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.devices.AirPodsModel
-import me.kavishdevar.librepods.presentation.components.primitives.StyledList
+import me.kavishdevar.librepods.presentation.components.primitives.StyledListSection
+import me.kavishdevar.librepods.presentation.components.primitives.styledListSection
 import me.kavishdevar.librepods.presentation.components.primitives.StyledListItemOrientation
 import me.kavishdevar.librepods.presentation.components.primitives.styledListItem
 
@@ -32,40 +34,46 @@ internal fun supportsEarTipFit(model: AirPodsModel, sdk: Int = Build.VERSION.SDK
     model == AirPodsModel.AIRPODS_PRO_3 && sdk >= 36
 
 @Composable
-fun HearingHealthSettings(
+internal fun hearingHealthSection(
     hasPPECapability: Boolean,
     hasHearingAidCapability: Boolean,
     navigateToHearingProtection: () -> Unit,
     navigateToHearingAid: () -> Unit,
-    navigateToSeal: (() -> Unit)? = null,
+    navigateToSeal: ((guided: Boolean) -> Unit)? = null,
     navigateToDiagnostics: (() -> Unit)? = null,
     hasSpeakerCheck: Boolean = false,
-) {
-    val rows = listOf(hasPPECapability, hasHearingAidCapability, navigateToSeal != null, navigateToDiagnostics != null)
-    if (rows.any { it }) {
-        StyledList(title = stringResource(R.string.hearing_health), key = rows) {
-            if (navigateToSeal != null) styledListItem(
+): StyledListSection = styledListSection("hearing_health", stringResource(R.string.hearing_health)) {
+    if (navigateToSeal != null) {
+        if (BuildConfig.HEARING_BENCH) KeyedRow("hearing-test", "navigation") {
+            styledListItem(
+                contentText = "Hearing Test",
+                supportingText = "Compare tones in each ear",
+                orientation = StyledListItemOrientation.Vertical,
+                onClick = { navigateToSeal(true) }
+            )
+        }
+        KeyedRow("ear-tip-fit", "navigation") {
+            styledListItem(
                 contentText = stringResource(R.string.acoustic_seal_test),
                 supportingText = stringResource(R.string.seal_menu_detail),
                 orientation = StyledListItemOrientation.Vertical,
-                onClick = navigateToSeal
-            )
-            if (navigateToDiagnostics != null) styledListItem(
-                contentText = stringResource(R.string.vent_title),
-                supportingText = stringResource(if (hasSpeakerCheck) R.string.diagnostics_menu_detail
-                    else R.string.diagnostics_menu_saved),
-                orientation = StyledListItemOrientation.Vertical,
-                onClick = navigateToDiagnostics
-            )
-            if (hasPPECapability) styledListItem(
-                contentText = stringResource(R.string.hearing_protection),
-                onClick = navigateToHearingProtection
-            )
-
-            if (hasHearingAidCapability) styledListItem(
-                contentText = stringResource(R.string.hearing_aid),
-                onClick = navigateToHearingAid
+                onClick = { navigateToSeal(false) }
             )
         }
+    }
+    if (navigateToDiagnostics != null) KeyedRow("diagnostics", "navigation") {
+        styledListItem(
+            contentText = stringResource(R.string.vent_title),
+            supportingText = stringResource(if (hasSpeakerCheck) R.string.diagnostics_menu_detail
+                else R.string.diagnostics_menu_saved),
+            orientation = StyledListItemOrientation.Vertical,
+            onClick = navigateToDiagnostics
+        )
+    }
+    if (hasPPECapability) KeyedRow("hearing-protection", "navigation") {
+        styledListItem(contentText = stringResource(R.string.hearing_protection), onClick = navigateToHearingProtection)
+    }
+    if (hasHearingAidCapability) KeyedRow("hearing-aid", "navigation") {
+        styledListItem(contentText = stringResource(R.string.hearing_aid), onClick = navigateToHearingAid)
     }
 }

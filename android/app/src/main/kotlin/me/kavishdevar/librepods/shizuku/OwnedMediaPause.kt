@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
@@ -14,6 +15,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Process
+import me.kavishdevar.librepods.core.devices.hasActiveMedia
 import java.io.Closeable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -29,13 +31,20 @@ internal class OwnedMediaPause private constructor(private val context: Context,
         override fun onPlaybackStateChanged(state: PlaybackState?) {
             claim.observe(state?.state == PlaybackState.STATE_PAUSED)
         }
+        override fun onAudioInfoChanged(playbackInfo: MediaController.PlaybackInfo) {
+            checkPlayback(playbackInfo)
+        }
         override fun onSessionDestroyed() { close() }
         override fun onMetadataChanged(value: MediaMetadata?) {
             claim.observe(false)
         }
     }
 
-    private fun current() = !closed.get() && runCatching { owner.isCurrent && selectedRoute(context, address) }.getOrDefault(false)
+    private fun checkPlayback(info: MediaController.PlaybackInfo?) = claim.checkLocalPlayback(info?.playbackType)
+
+    private fun current() = !closed.get() && runCatching {
+        selectedRoute(context, address) && checkPlayback(player.playbackInfo) && owner.isCurrent
+    }.getOrDefault(false)
 
     private fun pause(): Boolean {
         owner.asBinder().linkToDeath(this, 0)
@@ -80,17 +89,21 @@ internal class OwnedMediaPause private constructor(private val context: Context,
         private fun selectedPlayer(context: Context, address: String, player: MediaController): Boolean {
             val uid = context.packageManager.getApplicationInfo(player.packageName, 0).uid
             val configurations = context.getSystemService(AudioManager::class.java).activePlaybackConfigurations
-            val uidGetter = android.media.AudioPlaybackConfiguration::class.java.getDeclaredMethod("getClientUid")
+            val uidGetter = AudioPlaybackConfiguration::class.java.getDeclaredMethod("getClientUid")
                 .apply { isAccessible = true }
-            val activeGetter = android.media.AudioPlaybackConfiguration::class.java.getDeclaredMethod("isActive")
+            val activeGetter = AudioPlaybackConfiguration::class.java.getDeclaredMethod("isActive")
                 .apply { isAccessible = true }
             val active = configurations.filter { activeGetter.invoke(it) == true && uidGetter.invoke(it) == uid }
-            return active.isNotEmpty() && active.all { configuration ->
+            return hasMediaOnRoute(active, address)
+        }
+
+        // A stale PLAYING session can share a UID with a notification on either output.
+        internal fun hasMediaOnRoute(active: List<AudioPlaybackConfiguration>, address: String): Boolean =
+            hasActiveMedia(active) { configuration ->
                 configuration.audioDeviceInfo?.let {
                     it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP && it.address.equals(address, true)
                 } == true
             }
-        }
 
         fun acquire(context: Context, address: String, owner: IPlaybackRecoveryOwner): OwnedMediaPause? {
             check(context.checkPermission("android.permission.MEDIA_CONTENT_CONTROL", Process.myPid(), Process.myUid()) ==
@@ -115,6 +128,13 @@ internal class OwnedMediaPause private constructor(private val context: Context,
 internal class PauseClaim {
     private var changes = 0
     private val firstChange = CountDownLatch(1)
+
+    // Casting can keep both the session token and the phone's default A2DP route.
+    fun checkLocalPlayback(type: Int?): Boolean {
+        if (type == MediaController.PlaybackInfo.PLAYBACK_TYPE_LOCAL) return true
+        observe(false)
+        return false
+    }
 
     fun request(mayPause: () -> Boolean, send: () -> Unit): Boolean {
         if (!mayPause() || firstChange.count == 0L) return false

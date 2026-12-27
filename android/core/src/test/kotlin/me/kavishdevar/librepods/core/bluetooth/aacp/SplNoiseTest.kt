@@ -64,6 +64,107 @@ class SplNoiseTest {
             putFloat(49, steady)
         }.array()
 
+    @Test fun listeningHistoryIsBoundedFreshAndIndependentOfRoomAnalysis() {
+        val history = ListeningNoiseHistory()
+        val reader = SplReports().apply { listening = history }
+        fun feed(sequence: Int, elapsed: Long, tone: Float = 19f, instant: Float = 18f) {
+            reader.input(sample(sequence, instant = instant, tone = tone), 0, 57, elapsed)
+        }
+        repeat(130) { feed(it, 10_000L + it * 100) }
+        val saved = history.snapshot(0, 22_900)
+        assertEquals(128, saved.size)
+        assertEquals(10_200L, saved.first().elapsedMs)
+        assertEquals(saved.takeLast(2), history.snapshot(22_800, 23_400))
+        assertTrue(history.snapshot(0, 23_401).isEmpty())
+        assertTrue(history.snapshot(0, 22_899).isEmpty())
+        feed(130, 23_900)
+        assertEquals(1, history.snapshot(0, 23_900).size)
+        feed(131, 24_000, Float.NaN)
+        assertTrue(history.snapshot(0, 24_000).isEmpty())
+        assertEquals(18.0, reader.snapshot(owner, 24_000).instantaneousDbA)
+        feed(132, 24_100)
+        feed(133, 24_200, instant = -128f)
+        assertTrue(history.snapshot(0, 24_200).isEmpty())
+        feed(134, 24_300)
+        reader.resetAnalysis()
+        assertTrue(history.snapshot(0, 24_300).isEmpty())
+        assertEquals(128, saved.size)
+    }
+
+    @Test fun guidedRoomAndHistoryRejectLateReportsAcrossWrapUntilTheProviderChanges() {
+        val history = ListeningNoiseHistory()
+        val reader = SplReports().apply { listening = history }
+        val descriptor = SensorDescriptorLayout.Service("SPL0", hid, 57, null, true)
+        reader.announce(31, descriptor)
+        repeat(50) { reader.input(sample(65_500 + it), 0, 57, 1_000L + it * 100) }
+        assertEquals(RoomLevel.LOW, reader.snapshot(owner, 5_900).room)
+        assertEquals(50, history.snapshot(0, 5_900).size)
+
+        // The last sequence was 13. Neither a changed duplicate nor an older packet is new.
+        reader.input(sample(13, tone = 23f), 0, 57, 6_200)
+        reader.input(sample(12), 0, 57, 6_401)
+        assertEquals(501L, reader.snapshot(owner, 6_401).ageMs)
+        assertTrue(history.snapshot(0, 6_401).isEmpty())
+        reader.input(sample(11), 0, 57, 6_900)
+        assertNull(reader.snapshot(owner, 6_900).room)
+        assertEquals(53L, reader.snapshot(owner, 6_900).received)
+
+        reader.announce(31, descriptor)
+        reader.input(sample(1), 0, 57, 7_000)
+        assertEquals(1, history.snapshot(0, 7_000).size)
+        assertNull(reader.snapshot(owner, 7_000).room)
+        reader.input(sample(2), 0, 57, 0)
+        assertTrue(history.snapshot(0, 7_000).isEmpty())
+        assertTrue(reader.snapshot(owner, 7_000).bandsDb.isEmpty())
+    }
+
+    @Test fun lateHighReportInsideTheGroupSurvivesRecoveryInTheSameBatch() {
+        val history = ListeningNoiseHistory()
+        val reader = SplReports().apply { listening = history }
+        var sequence = 65_450
+        fun feed(time: Long, instant: Float) = reader.input(sample(sequence++, instant), 0, 57, time)
+        repeat(80) { feed(100L + it * 100, 18f) }
+        repeat(25) { feed(8_100L + it * 100, 41f) }
+        assertTrue(history.roomValid(8_401, 10_601, 10_601))
+
+        // The socket read preceded the cutoff even though the player had polled for the last time.
+        feed(10_600, 41f)
+        assertEquals(RoomLevel.HIGH, reader.snapshot(owner, 10_701).room)
+        assertFalse(history.roomValid(8_401, 10_601, 10_701))
+        repeat(34) { feed(10_600, 18f) }
+        assertEquals(RoomLevel.LOW, reader.snapshot(owner, 10_701).room)
+        assertFalse(history.roomValid(8_401, 10_600, 10_701))
+        assertFalse(history.roomValid(10_600, 10_701, 10_701))
+        assertTrue(history.roomValid(10_601, 10_701, 10_701))
+        feed(10_702, -128f)
+        assertFalse(history.roomValid(10_601, 10_702, 10_702))
+    }
+
+    @Test fun roomCoverageRequiresFreshUnbrokenReadingsAndIgnoresLaterNoiseAndMissingMasking() {
+        val history = ListeningNoiseHistory()
+        fun add(time: Long, room: RoomLevel? = RoomLevel.LOW, auditory: Float = 12f) =
+            history.add(ListeningNoise(time, auditory, 18f, 20f), room)
+        add(1_000)
+        add(1_500, RoomLevel.MODERATE, Float.NaN)
+        assertTrue(history.snapshot(0, 1_500).isEmpty())
+        assertTrue(history.roomValid(1_100, 2_000, 2_000))
+        assertFalse(history.roomValid(1_100, 2_000, 2_001))
+        add(2_001)
+        assertFalse(history.roomValid(1_100, 2_001, 2_001))
+        add(2_101, RoomLevel.HIGH)
+        assertTrue(history.roomValid(2_001, 2_100, 2_101))
+        assertFalse(history.roomValid(2_001, 2_101, 2_101))
+        add(2_201, null)
+        add(2_301)
+        assertFalse(history.roomValid(2_201, 2_301, 2_301))
+        assertFalse(history.roomValid(2_301, 2_300, 2_301))
+        assertFalse(history.roomValid(2_301, 2_302, 2_301))
+        assertTrue(history.roomValid(2_301, 2_301, 2_301))
+        repeat(128) { add(2_400L + it) }
+        assertFalse(history.roomValid(2_301, 2_527, 2_527))
+        assertTrue(history.roomValid(2_401, 2_527, 2_527))
+    }
+
     @Test fun maskingEstimateCanChangeIndependentlyOfAllEightBands() {
         val reader = SplReports()
         fun read(sequence: Int, estimate: Float): SplNoise {
@@ -168,9 +269,108 @@ class SplNoiseTest {
             .build().toByteArray())
     }
 
+    @Test fun silentRoomCheckNeedsDistinctTimedReportsEvenWithoutListeningHistory() = runBlocking {
+        var clock = 1_000L
+        val manager = RTBuddyManager({ error("Unexpected write") }, { error("Unexpected write") },
+            { true }, { 9 }, { _, _ -> }, {}, {}, {}, stemAllowed = { true },
+            sourceClockNanos = { clock * 1_000_000L })
+        fun report(sequence: Int, instant: Float = 18f) = frame(SensorDataWX.newBuilder().setLogType(3)
+            .addAnotherSensorStream(ByteString.copyFrom(byteArrayOf(31, 0) + sample(sequence, instant)))
+            .build().toByteArray())
+        fun snapshot() = synchronized(manager) { checkNotNull(manager.currentSplNoise()) }
+        manager.use {
+            manager.setStemRole(2)
+            manager.feed(catalog(31))
+            val ready = CompletableDeferred<SplNoise>()
+            val viewer = launch { manager.observeSplNoise().collect { ready.complete(it) } }
+            try {
+                val before = withTimeout(3_000) { ready.await() }
+                manager.measureNoise(before, { false }, { error("Unexpected heartbeat") }) { state ->
+                    if (state.phase != NoisePhase.STARTING) return@measureNoise
+                    repeat(50) { i ->
+                        clock = 1_000L + i * 100
+                        manager.feed(report(65_500 + i), clock * 1_000_000L)
+                    }
+                    assertEquals(RoomLevel.LOW, snapshot().room)
+                    // The last sequence is 13 after wrap. A changed duplicate or late packet cannot refresh it.
+                    clock += 300
+                    manager.feed(report(13, 23f), clock * 1_000_000L)
+                    assertEquals(300L, snapshot().ageMs)
+                    clock += 700
+                    manager.feed(report(12), clock * 1_000_000L)
+                    assertEquals(1_000L, snapshot().ageMs)
+                    assertNull(snapshot().room)
+                    manager.feed(report(14))
+                    assertNull(snapshot().ageMs)
+                }
+                assertEquals(52L, snapshot().received)
+                assertEquals(1L, snapshot().rejected)
+                manager.feed(report(1))
+                assertEquals(0L, snapshot().ageMs)
+            } finally {
+                viewer.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test fun guidedSessionUsesSocketArrivalForDistinctPackedAndRepeatedFramesOnly() = runBlocking {
+        var clock = 50_200L
+        val manager = RTBuddyManager({ error("Unexpected write") }, { error("Unexpected write") },
+            { true }, { 9 }, { _, _ -> }, {}, {}, {}, stemAllowed = { true },
+            sourceClockNanos = { clock * 1_000_000L })
+        fun command(sequence: Int, tone: Float) = SensorDataWX.newBuilder().setCommand(SensorCommand.newBuilder()
+            .setServiceValue(31).setPayload(ByteString.copyFrom(sample(sequence, 23.5f, 20.25f, tone))))
+            .build().toByteArray()
+        val burst = frame(byteArrayOf(16, 3) + command(65535, -128f) + command(65535, -128f) + command(0, 0f))
+        val packed = frame(SensorDataWX.newBuilder().setLogType(3)
+            .addAnotherSensorStream(ByteString.copyFrom(byteArrayOf(31, 0) + sample(1, 21f, 19.5f, -4.25f)))
+            .build().toByteArray())
+        lateinit var previous: SplNoise
+        manager.use {
+            manager.setStemRole(2)
+            manager.feed(catalog(31))
+            assertTrue(manager.withListeningNoise { owner ->
+                previous = owner
+                manager.feed(burst, 50_000_999_999L)
+                assertEquals(200L, synchronized(manager) { manager.currentSplNoise()?.ageMs })
+                manager.feed(packed, 50_100_000_000L)
+                manager.feed(burst, 50_200_000_000L)
+                assertEquals(100L, synchronized(manager) { manager.currentSplNoise()?.ageMs })
+                val frames = listOf(ListeningNoise(50_000, -128f, 23.5f, 20.25f),
+                    ListeningNoise(50_000, 0f, 23.5f, 20.25f), ListeningNoise(50_100, -4.25f, 21f, 19.5f))
+                assertEquals(frames, manager.listeningNoise(owner, 50_000))
+                assertEquals(frames.takeLast(1), manager.listeningNoise(owner, 50_001))
+                assertTrue(manager.listeningNoise(owner, 50_101).isEmpty())
+                clock = 50_601L
+                assertTrue(manager.listeningNoise(owner, 0).isEmpty())
+                assertEquals(501L, synchronized(manager) { manager.currentSplNoise()?.ageMs })
+                true
+            })
+            assertTrue(manager.listeningNoise(previous, 0).isEmpty())
+            assertTrue(manager.withListeningNoise { owner ->
+                assertTrue(manager.listeningNoise(owner, 0).isEmpty())
+                manager.feed(packed, 50_600_000_000L)
+                assertEquals(1, manager.listeningNoise(owner, 0).size)
+                assertTrue(manager.listeningNoise(previous, 0).isEmpty())
+                repeat(75) { i ->
+                    clock = 50_700L + i * 100
+                    manager.feed(frame(byteArrayOf(16, 3) + command(2 + i, 0f)), clock * 1_000_000L)
+                }
+                assertTrue(manager.listeningRoomValid(owner, 55_800, 58_000))
+                assertFalse(manager.listeningRoomValid(previous, 55_800, 58_000))
+                manager.feed(catalog(31))
+                manager.feed(packed, clock * 1_000_000L)
+                assertFalse(manager.listeningRoomValid(owner, 55_800, 58_000))
+                assertTrue(manager.listeningNoise(owner, 0).isEmpty())
+                true
+            })
+        }
+    }
+
     @Test fun viewerObservesRepeatedAndPackedInputsWithoutWritesAndFencesRoleAndCatalogChanges() = runBlocking {
         var sends = 0
-        val manager = RTBuddyManager({ sends++; true }, { sends++; true }, { true }, { 9 }, { _, _ -> }, {}, {}, {})
+        val manager = RTBuddyManager({ sends++; true }, { sends++; true }, { true }, { 9 }, { _, _ -> }, {}, {}, {},
+            sourceClockNanos = { 50_200_000_000L })
         fun snapshot() = synchronized(manager) { manager.currentSplNoise() }
         fun owns(generation: Long) = synchronized(manager) { manager.matchingSplProvider(31, generation) }
         fun command(service: Int) = SensorDataWX.newBuilder().setCommand(SensorCommand.newBuilder()
@@ -188,6 +388,7 @@ class SplNoiseTest {
                 manager.feed(repeated.copyOf(20))
                 manager.feed(repeated.copyOfRange(20, repeated.size))
                 assertEquals(2L, snapshot()?.received)
+                assertEquals(0L, snapshot()?.ageMs)
                 val packed = SensorDataWX.newBuilder().setLogType(3)
                     .addAnotherSensorStream(ByteString.copyFrom(byteArrayOf(31, 0) + report())).build()
                 manager.feed(frame(packed.toByteArray()))

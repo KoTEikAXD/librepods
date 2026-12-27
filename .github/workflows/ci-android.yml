@@ -149,6 +149,7 @@ jobs:
           ctest --test-dir "$build" --output-on-failure --timeout 60
           HEARING_CHECK_BUILD="$build" python3 -B android/tools/hearing-audio-check/test_check.py
           python3 -B android/tools/hearing-audio-check/test_verify_sweep.py
+          python3 -B android/tools/hearing-audio-check/relative/test_compare.py
       - name: Prepare existing fork signing
         if: >-
           github.repository == 'Ripthulhu/librepods' &&

@@ -110,6 +110,7 @@ class StemAppRulesTest {
     @Test fun transientCameraActionsAndNonClickGesturesCannotBecomeAppClickOverrides() {
         val rule = StemAppRule(leftSinglePressAction = StemAction.CAMERA_SHUTTER)
         val settings = AppleSettings(leftSinglePressAction = StemAction.DO_NOTHING, stemAppRules = mapOf(reader to rule))
+        assertNull(rule.clickAction(StemPressType.SINGLE_PRESS, StemPressBud.LEFT))
         assertEquals(StemAction.DO_NOTHING, settings.stemClickAction(StemPressType.SINGLE_PRESS, StemPressBud.LEFT, reader))
         for (type in listOf(StemPressType.LONG_PRESS, StemPressType.SWIPE_UP, StemPressType.SWIPE_DOWN)) {
             assertNull(rule.clickAction(type, StemPressBud.LEFT))

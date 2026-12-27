@@ -14,6 +14,19 @@ class SpatialPoseConverterTest {
     private val mount = axis(0.0, 1.0, 0.0, 90.0)
     private val tick = 20_000_000L
 
+    @Test fun shortReportsWithoutCountersStillRequireAnAdvancingOuterClock() {
+        val (neutralHold, up, returned) = phases()
+        fun short(reports: List<MotionReport>) = reports.map { it.copy(counter = null) }
+        val profile = SpatialPoseProfile.calibrate(short(neutralHold), short(up), short(returned))
+        val converter = SpatialPoseConverter(checkNotNull(profile), 1)
+        val first = report(neutral * mount.inverse(), 1_000_000_000L).copy(counter = null)
+        val second = first.copy(timestampNs = 1_000_000_000L + tick)
+        assertNull(converter.accept(first))
+        assertEquals(tick, checkNotNull(converter.accept(second)).intervalNs)
+        assertNull(converter.accept(second))
+        assertEquals("sensor_time_changed", converter.invalidReason)
+    }
+
     @Test fun knownUpCalibratesRightFrontUpWithoutUsingDelayedGravityOrRawGyroScale() {
         val profile = checkNotNull(calibrate())
         val expected = listOf(listOf(0.0, 0.0, -1.0), listOf(0.0, 1.0, 0.0), listOf(1.0, 0.0, 0.0))

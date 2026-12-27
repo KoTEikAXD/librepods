@@ -29,12 +29,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.data.StemAction
+import me.kavishdevar.librepods.core.data.StemPressBud
 import me.kavishdevar.librepods.core.data.StemPressType
-import me.kavishdevar.librepods.core.devices.AirPodsSpecs
 import me.kavishdevar.librepods.core.devices.AppleDevice
 import me.kavishdevar.librepods.core.devices.AppleSettings
 import me.kavishdevar.librepods.core.devices.BaseCapability
 import me.kavishdevar.librepods.core.devices.ConnectionState
+import me.kavishdevar.librepods.core.devices.stemCapabilities
+import me.kavishdevar.librepods.core.devices.supportedBy
 import me.kavishdevar.librepods.presentation.components.primitives.StyledList
 import me.kavishdevar.librepods.presentation.components.primitives.StyledScaffold
 import me.kavishdevar.librepods.presentation.components.primitives.styledListItem
@@ -103,13 +105,12 @@ private fun StemPressActionSession(
         settings = settings, bud = bud, press = press, connected = connected, writing = writing,
         error = error, navigateBack = navigateBack, onAction = { submit(it) },
         noiseModeCycle = { StemPressNoiseModeCycle(viewModel, connected && !writing) },
-        supportsConversationAwareness = BaseCapability.CONVERSATION_AWARENESS in
-            AirPodsSpecs.getSpec(metadata.model).baseCapabilities,
+        capabilities = metadata.model.stemCapabilities,
         packageName = packageName, appName = appName, onUseDefault = { submit(null) },
     )
 }
 
-internal fun resolveStemSide(route: String): String? = route.takeIf { it == "left" || it == "right" }
+internal fun resolveStemSide(route: String): String? = route.takeIf { StemPressBud.fromSide(it) != null }
 
 internal fun resolveStemPressType(route: String): StemPressType? = stemClickTypes.firstOrNull { it.name == route }
 
@@ -129,7 +130,7 @@ internal fun StemPressActionContent(
     navigateBack: (() -> Unit)?,
     onAction: (StemAction) -> Unit,
     noiseModeCycle: @Composable () -> Unit = {},
-    supportsConversationAwareness: Boolean = false,
+    capabilities: Set<BaseCapability> = emptySet(),
     packageName: String? = null,
     appName: String? = null,
     onUseDefault: () -> Unit = {},
@@ -165,13 +166,13 @@ internal fun StemPressActionContent(
                 val selected = saved?.let { displayedStemAction(it, type) }
                 // This list's composable builder must rebuild when a choice appears or changes selection.
                 StyledList(key = listOf(side, type, packageName, global, saved,
-                    supportsConversationAwareness, connected, writing)) {
+                    capabilities, connected, writing)) {
                     if (packageName != null) styledListItem(modifier = Modifier.testTag("stem-action-INHERIT"),
                         contentText = stringResource(R.string.stem_app_rule_default),
-                        supportingText = stringResource(displayedStemAction(global, type).stemActionLabel()),
+                        supportingText = global.stemActionSummary(type, capabilities),
                         selected = saved == null, enabled = connected && !writing, onClick = onUseDefault)
                     for (choice in stemActionChoices(type)) {
-                        val unavailable = choice == StemAction.TOGGLE_CONVERSATION_AWARENESS && !supportsConversationAwareness
+                        val unavailable = !choice.supportedBy(capabilities)
                         if (!unavailable || saved == choice) {
                             val label = displayedStemAction(choice, type)
                             styledListItem(
@@ -190,8 +191,14 @@ internal fun StemPressActionContent(
                         }
                     }
                 }
-                if ((saved ?: global) == StemAction.CYCLE_NOISE_CONTROL_MODES) noiseModeCycle()
-                if ((saved ?: global) == StemAction.DIGITAL_ASSISTANT) AssistantShortcutSetup()
+                when (val action = saved ?: global) {
+                    StemAction.CYCLE_NOISE_CONTROL_MODES -> noiseModeCycle()
+                    StemAction.DIGITAL_ASSISTANT -> AssistantShortcutSetup()
+                    StemAction.TOGGLE_HEARING_AID -> if (action.supportedBy(capabilities)) {
+                        StemControlNote(R.string.stem_ui_hearing_aid_description)
+                    }
+                    else -> Unit
+                }
             }
         }
     }

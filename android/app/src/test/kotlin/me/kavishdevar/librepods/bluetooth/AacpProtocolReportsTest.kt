@@ -178,6 +178,17 @@ class AacpProtocolReportsTest {
             assertEquals("01:02:03:04:05:06", event.sender)
             assertNull(event.deviceName)
 
+            val phone = "00:11:22:33:44:55"
+            val self = byteArrayOf(0, 0x11, 0x22, 0x33, 0x44, 0x55)
+            AACPManager::class.java.getDeclaredField("localStemAddress").apply { isAccessible = true }
+                .set(device.aacp, phone)
+            device.aacp.processPacket(hostHeader + byteArrayOf(2) + host + self + byteArrayOf(2, 6), socket)
+            val local = device.state.value
+            device.aacp.processPacket(relay.copyOf().also { self.reversedArray().copyInto(it, 6) }, socket)
+            device.aacp.processPacket(device.aacp.createHijackRequestPacket(phone).rawPacket.copyOf().also { it[4] = 0x11 }, socket)
+            assertSame("A self relay cannot claim remote media", local, device.state.value)
+            assertEquals("Only a peer can request a handoff banner", 1, events.size)
+
             device.aacp.processPacket(hostHeader + byteArrayOf(0), socket)
             device.aacp.processPacket(relay, socket)
             assertEquals("A sender absent from the current peer report stays passive", 1, events.size)
@@ -312,13 +323,41 @@ class AacpProtocolReportsTest {
             val requested = if (enabled == 1) 2 else 1
             device.loadInitialState(AppleState(controlStates = mapOf(id to byteArrayOf(enabled.toByte())),
                 requestedControls = mapOf(id to byteArrayOf(requested.toByte()))), AppleSettings(), AppleMetadata())
-            for (stage in listOf(1, 2, 3, 4, 6, 7, 8, 9)) {
+            for (stage in listOf(1, 2, 3, 4, 6, 7, 8, 9, 10)) {
                 device.aacp.processPacket(byteArrayOf(4, 0, 4, 0, 0x4b, 0, 2, 0, 1, stage.toByte()), socket)
                 assertEquals(stage, device.state.value.conversationAwarenessState)
                 assertArrayEquals(byteArrayOf(enabled.toByte()), device.state.value.controlStates[id])
                 assertArrayEquals(byteArrayOf(requested.toByte()), device.state.value.requestedControls[id])
             }
         }
+    }
+
+    @Test fun deferredSpeechReachesTheCurrentObserverWithoutChangingTheSpeechGuard() = withTransport { device, socket ->
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        AACPManager::class.java.getDeclaredField("connectionScope").apply { isAccessible = true }
+            .set(device.aacp, scope)
+        val reports = mutableListOf<Int>()
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            device.events.collect { if (it is AppleEvent.ConversationAwareness) reports += it.stage }
+        }
+        try {
+            val prefix = byteArrayOf(4, 0, 4, 0, 0x4b, 0, 2, 0, 1)
+            fun send(stage: Int) = device.aacp.processPacket(prefix + stage.toByte(), socket)
+            val idle = device.state.value
+            send(12)
+            assertSame(idle, device.state.value)
+            send(2)
+            val speaking = device.state.value
+            assertEquals(2, speaking.conversationAwarenessState)
+            assertEquals(idle.conversationAwarenessSequence + 1, speaking.conversationAwarenessSequence)
+            send(12)
+            for (other in listOf(5, 11, 13, 14, 15)) send(other)
+            device.aacp.processPacket(prefix + byteArrayOf(12, 0), socket)
+            device.aacp.processPacket(prefix.copyOf(8) + byteArrayOf(0, 12), socket)
+            assertSame(speaking, device.state.value)
+            send(4)
+            assertEquals(listOf(12, 2, 12, 4), reports)
+        } finally { scope.cancel() }
     }
 
     @Test fun invalidConversationSettingsPreserveTheLastReportAndPendingChoice() = withTransport { device, socket ->
@@ -448,6 +487,130 @@ class AacpProtocolReportsTest {
             assertTrue(manager.connect())
             assertTrue(device.state.value.capabilities.isEmpty())
         } finally { manager.disconnect(); first.close(); replacement.close() }
+    }
+
+    @Test fun twoHostsFollowTheLastPlayerAndRearmTheSameShortcutOnceAfterEveryHandoff() = withTransport { device, socket ->
+        prepareGestures(device, socket)
+        assertTrue(device.setStemAction("left", StemPressType.TRIPLE_PRESS, StemAction.PLAY_PAUSE))
+        val bytes = Shadow.extract<ProtocolReportSocketShadow>(socket).output.bytes
+        bytes.reset()
+        val phone = byteArrayOf(11, 12, 13, 14, 15, 16, 2, 6)
+        val both = hostHeader + byteArrayOf(2) + host + phone
+        fun report(packet: ByteArray) = device.aacp.processPacket(packet, socket)
+        fun media(address: ByteArray) =
+            report(byteArrayOf(4, 0, 4, 0, 0x0e, 0) + address.copyOf(6).reversedArray() + byteArrayOf(2))
+        fun refresh() = assertTrue(device.updateStemGestureContext(true, false, null))
+        fun press() = stemEvent(device, socket, StemPressType.TRIPLE_PRESS, StemPressBud.LEFT)
+        val old = press()
+        media(phone)
+        report(both)
+        refresh()
+        assertEquals(StemAction.PLAY_PAUSE, device.hostStemAction(old))
+        assertEquals(0, bytes.size())
+        report(device.aacp.createHijackRequestPacket("01:02:03:04:05:06").rawPacket.copyOf().also { it[4] = 0x11 })
+        assertTrue(device.state.value.stemControlPermitted)
+        media(host)
+        assertNull(device.hostStemAction(old))
+        refresh()
+        report(byteArrayOf(4, 0, 4, 0, 0x0e, 0) + ByteArray(7))
+        assertTrue(device.state.value.localControlPermitted)
+        assertFalse(device.state.value.stemControlPermitted)
+        refresh()
+        assertNull(device.hostStemAction(press()))
+        media(phone)
+        repeat(2) { refresh() }
+        val returned = press()
+        assertEquals(StemAction.PLAY_PAUSE, device.hostStemAction(returned))
+        // The entire next PC visit happens between Android observer updates, with no second relay.
+        val wearOwner = checkNotNull(device.state.value.wearMediaGeneration)
+        repeat(2) { media(host) }
+        assertNull(device.state.value.wearMediaGeneration)
+        media(phone)
+        assertEquals(wearOwner + 1, device.state.value.wearMediaGeneration)
+        assertNull(device.hostStemAction(returned))
+        repeat(2) { refresh() }
+        assertEquals(StemAction.PLAY_PAUSE, device.hostStemAction(press()))
+        val mask = byteArrayOf(4, 0, 4, 0, 9, 0, 0x39, 4, 0, 0, 0)
+        assertArrayEquals(mask.copyOf().also { it[7] = 0 } + mask + mask, bytes.toByteArray())
+    }
+
+    @Test fun unresolvedPairCanRearmLostTripleOwnerOnConfirmedLocalStartWithoutTakingAudio() = withTransport { device, socket ->
+        device.loadInitialState(AppleState(), AppleSettings(leftTriplePressAction = StemAction.TOGGLE_HEARING_AID,
+            rightTriplePressAction = StemAction.TOGGLE_CONVERSATION_AWARENESS), AppleMetadata(model = AirPodsModel.AIRPODS_PRO_3))
+        prepareGestures(device, socket)
+        val bytes = Shadow.extract<ProtocolReportSocketShadow>(socket).output.bytes
+        val phone = byteArrayOf(11, 12, 13, 14, 15, 16, 2, 6)
+        fun report(packet: ByteArray) = device.aacp.processPacket(packet, socket)
+        fun media(address: ByteArray) =
+            report(byteArrayOf(4, 0, 4, 0, 0x0e, 0) + address.copyOf(6).reversedArray() + byteArrayOf(2))
+        fun refresh() = assertTrue(device.updateStemGestureContext(true, false, null))
+        fun press(bud: StemPressBud) = stemEvent(device, socket, StemPressType.TRIPLE_PRESS, bud)
+        val old = press(StemPressBud.LEFT)
+        report(hostHeader + byteArrayOf(2) + host + phone)
+        // A redacted adapter address and no relay. A nonzero PC mask can retire the
+        // phone's owner flag without changing either host's locally requested mask.
+        media(host)
+        refresh()
+        val start = device.state.value
+        media(phone)
+        refresh()
+        assertTrue(start.unresolvedStemPair)
+        assertEquals(0, bytes.size())
+        device.rearmStemsForLocalPlayback(socket, start)
+        assertNull(device.hostStemAction(old))
+        repeat(2) {
+            refresh()
+            device.rearmStemsForLocalPlayback(socket, start)
+        }
+        assertEquals(StemAction.TOGGLE_HEARING_AID, device.hostStemAction(press(StemPressBud.LEFT)))
+        assertEquals(StemAction.TOGGLE_CONVERSATION_AWARENESS, device.hostStemAction(press(StemPressBud.RIGHT)))
+        assertEquals(0L, device.state.value.stemOwnerGeneration)
+        assertEquals(0L, device.state.value.remoteMediaGeneration)
+        assertEquals(0L, device.state.value.wearMediaGeneration)
+        val buttonsOff = byteArrayOf(4, 0, 4, 0, 9, 0, 5, 0, 0, 0, 0)
+        val triple = byteArrayOf(4, 0, 4, 0, 9, 0, 0x39, 4, 0, 0, 0)
+        assertArrayEquals(buttonsOff + triple, bytes.toByteArray())
+    }
+
+    @Test fun aPlaybackCheckCannotOverrideAChangedPairMissingReportUnsupportedModelOrConfirmedPeer() {
+        for (model in listOf(AirPodsModel.AIRPODS_PRO_3, AirPodsModel.AIRPODS_PRO_1, AirPodsModel.UNKNOWN)) withTransport { device, socket ->
+            prepareConversationAwarenessStem(device, socket, model = model)
+            val phone = byteArrayOf(11, 12, 13, 14, 15, 16, 2, 6)
+            fun report(packet: ByteArray) = device.aacp.processPacket(packet, socket)
+            report(hostHeader + byteArrayOf(2) + host + phone)
+            val start = device.state.value
+            fun unchanged() {
+                val before = device.state.value
+                device.rearmStemsForLocalPlayback(socket, start)
+                assertEquals(before.stemActionGeneration, device.state.value.stemActionGeneration)
+            }
+            unchanged()
+            report(hostHeader + byteArrayOf(2) + host + phone.copyOf().also { it[0] = 12 })
+            report(byteArrayOf(4, 0, 4, 0, 0x0e, 0, 6, 5, 4, 3, 2, 1, 2))
+            unchanged()
+            report(hostHeader + byteArrayOf(2) + host + phone)
+            if (model != AirPodsModel.AIRPODS_PRO_3) unchanged()
+            report(device.aacp.createHijackRequestPacket("01:02:03:04:05:06").rawPacket.copyOf().also { it[4] = 0x11 })
+            assertFalse(device.state.value.stemControlPermitted)
+            unchanged()
+            assertEquals(0, Shadow.extract<ProtocolReportSocketShadow>(socket).output.bytes.size())
+        }
+    }
+
+    @Test fun malformedOwnershipReportsCannotReclaimOrRevokeStems() = withTransport { device, socket ->
+        prepareGestures(device, socket)
+        fun report(value: Byte, padding: Byte = 0) =
+            device.aacp.processPacket(byteArrayOf(4, 0, 4, 0, 9, 0, 6, value, padding, 0, 0), socket)
+        report(3)
+        assertTrue(device.state.value.stemControlPermitted)
+        for (off in listOf<Byte>(0, 2)) {
+            report(off)
+            assertFalse(device.state.value.stemControlPermitted)
+            report(1, 1)
+            assertFalse(device.state.value.stemControlPermitted)
+            report(1)
+            assertTrue(device.state.value.stemControlPermitted)
+        }
     }
 
     @Test fun aCallBetweenContextUpdatesRetiresQueuedActionsAndRearmsTheSameMaskOnce() = withTransport { device, socket ->
@@ -888,6 +1051,19 @@ class AacpProtocolReportsTest {
         assertEquals(saved, device.settings.value)
         assertSame(before, device.state.value)
         assertEquals(0, Shadow.extract<ProtocolReportSocketShadow>(socket).output.bytes.size())
+    }
+
+    @Test fun unsupportedOrUnknownModelsRejectBothHearingAidAssignments() {
+        for (model in listOf(AirPodsModel.UNKNOWN, AirPodsModel.AIRPODS_4_ANC)) withTransport { device, socket ->
+            device.loadInitialState(AppleState(), AppleSettings(), AppleMetadata(model = model))
+            prepareGestures(device, socket)
+            val saved = device.settings.value
+            val action = StemAction.TOGGLE_HEARING_AID
+            assertFalse(device.setStemAction("left", StemPressType.SINGLE_PRESS, action))
+            assertFalse(device.setStemAppAction("example.reader", "right", StemPressType.TRIPLE_PRESS, action))
+            assertEquals(saved, device.settings.value)
+            assertEquals(0, Shadow.extract<ProtocolReportSocketShadow>(socket).output.bytes.size())
+        }
     }
 
     @Test fun failedOrRetiredConversationAwarenessStemCannotPublishARequest() = withTransport { device, socket ->

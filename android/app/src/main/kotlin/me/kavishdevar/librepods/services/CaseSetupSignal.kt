@@ -7,6 +7,7 @@ import android.bluetooth.le.ScanRecord
 import android.os.ParcelUuid
 
 internal const val SIGNAL_LIFETIME_NANOS = 15_000_000_000L
+private const val METER_INTERVAL_NANOS = 200_000_000L
 
 // Pro 3 case firmware 9B47, NERF 0x3a94c and 0x3cdb0. This is a setup
 // advertisement, not an authenticated report from a particular pair.
@@ -24,29 +25,38 @@ internal object Pro3SetupAdvertisement {
 /** One Find session only. Distinguish simultaneous cases without exposing or saving addresses. */
 internal class CaseSetupWindow(private val opened: Long) {
     private var latest: BluetoothDevice? = null
-    private var latestTime = opened - 1
+    private var latestSignal: NearbySignal? = null
     private var otherTime = Long.MIN_VALUE
     private var lastShown: NearbySignal? = null
 
     fun observe(source: BluetoothDevice, signal: NearbySignal, now: Long, identified: Boolean = false): NearbySignal? {
         val time = signal.observedNanos
         if (time < opened || time > now || now - time >= SIGNAL_LIFETIME_NANOS) return null
-        if (time < latestTime) {
-            if (source == latest) return null
+        val prior = latestSignal
+        val newest = if (prior != null && time < prior.observedNanos) {
+            if (source == latest || identified) return null
             otherTime = maxOf(otherTime, time)
+            prior // A delayed conflict must not replace the newer case's signal strength.
         } else {
-            if (source != latest && latest != null) otherTime = latestTime
+            if (source != latest && prior != null) otherTime = prior.observedNanos
             latest = source
-            latestTime = time
+            latestSignal = signal
+            signal
         }
         val kind = when {
             identified -> SignalKind.IDENTIFIED_CASE
             otherTime > now - SIGNAL_LIFETIME_NANOS -> SignalKind.MULTIPLE_CASES
             else -> SignalKind.SETUP_CASE
         }
-        // A setup case can send 25 reports per second. Publish a new conflict immediately.
-        val previous = lastShown
-        if (previous?.kind == kind && latestTime - previous.observedNanos < 200_000_000L) return null
-        return signal.copy(kind = kind, observedNanos = latestTime).also { lastShown = it }
+        if (!shouldPublish(newest, kind)) return null
+        return newest.copy(kind = kind, otherCaseNanos = otherTime.takeIf { kind == SignalKind.MULTIPLE_CASES })
+            .also { lastShown = it }
+    }
+
+    // A setup case can send 25 reports per second. Publish a new conflict immediately.
+    private fun shouldPublish(newest: NearbySignal, kind: SignalKind): Boolean {
+        val previous = lastShown ?: return true
+        return previous.kind != kind || newest.observedNanos - previous.observedNanos >= METER_INTERVAL_NANOS ||
+            otherTime - (previous.otherCaseNanos ?: otherTime) >= METER_INTERVAL_NANOS
     }
 }

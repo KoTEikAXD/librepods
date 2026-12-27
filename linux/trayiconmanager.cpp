@@ -19,6 +19,7 @@ TrayIconManager::TrayIconManager(QObject *parent) : QObject(parent)
 
     // Setup basic menu actions
     setupMenuActions();
+    updateListeningOptions({});
 
     // Connect signals
     trayIcon->setContextMenu(trayMenu);
@@ -48,6 +49,13 @@ void TrayIconManager::updateBatteryStatus(const QString &status, std::optional<q
     painter.end();
 
     trayIcon->setIcon(QIcon(pixmap));
+}
+
+void TrayIconManager::updateListeningOptions(const QList<int> &modes)
+{
+    caToggleAction->setVisible(modes.contains(int(NoiseControlMode::Adaptive)));
+    for (auto *action : noiseControlGroup->actions())
+        action->setVisible(modes.contains(action->data().toInt()));
 }
 
 void TrayIconManager::updateNoiseControlState(NoiseControlMode mode)

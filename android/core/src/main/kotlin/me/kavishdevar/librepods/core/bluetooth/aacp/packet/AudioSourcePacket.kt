@@ -29,7 +29,11 @@ data class AudioSourcePacket(
 
             val typeByte = payload[6]
             val type = AudioSourceType.fromByte(typeByte)
-            require(type != AudioSourceType.UNKNOWN && (type == AudioSourceType.NONE || validRoutingAddress(address))) { "Invalid audio-source identity or type" }
+            // 9B47 ORs six activity bits, potentially across hosts. Keep the
+            // exact mask in the packet and leave unfamiliar combinations unclassified.
+            require(typeByte.toInt() in 0..0x3f && (type == AudioSourceType.NONE || validRoutingAddress(address))) {
+                "Invalid audio-source identity or mask"
+            }
 
             val audioSource = AudioSource(macAddress, type)
 

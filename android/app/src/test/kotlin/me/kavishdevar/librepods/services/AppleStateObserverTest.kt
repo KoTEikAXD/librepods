@@ -3,9 +3,13 @@ package me.kavishdevar.librepods.services
 import android.app.Application
 import android.app.Notification
 import android.app.NotificationManager
+import android.app.PendingIntent
+import android.appwidget.AppWidgetManager
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
 import android.content.Context
+import android.content.ComponentName
+import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -26,6 +30,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import me.kavishdevar.librepods.LibrePodsApplication
+import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.bluetooth.MacAddress
 import me.kavishdevar.librepods.core.bluetooth.aacp.AACPManager
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifier
@@ -38,6 +43,7 @@ import me.kavishdevar.librepods.core.data.heartrate.HeartRateSample
 import me.kavishdevar.librepods.core.devices.*
 import me.kavishdevar.librepods.database.app.AppSettingsEntity
 import me.kavishdevar.librepods.presentation.overlays.IslandWindow
+import me.kavishdevar.librepods.presentation.widgets.BatteryWidget
 import me.kavishdevar.librepods.repository.AppDataRepository
 import me.kavishdevar.librepods.repository.AppleRepository
 import me.kavishdevar.librepods.utils.MediaController
@@ -51,6 +57,7 @@ import org.mockito.ArgumentMatchers.eq
 import org.mockito.Mockito.*
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowContextImpl
@@ -126,6 +133,17 @@ class AppleStateObserverTest {
         foreground.value = previousForeground
         LibrePodsAccessibilityService.instance.value = previousAccessibility
         Dispatchers.resetMain()
+    }
+
+    @Test fun initialReadingReplacesThePreviousPairOnTheWidget() = runBlocking<Unit> {
+        val host = shadowOf(AppWidgetManager.getInstance(service))
+        host.bindAppWidgetId(10, ComponentName(service, BatteryWidget::class.java))
+        val battery = Battery(BatteryComponent.LEFT, 81, BatteryStatus.NOT_CHARGING)
+        BatteryWidget.publish(service, setOf(battery.copy(level = 23)))
+        states.value = states.value.copy(battery = setOf(battery))
+        observe()
+        await { host.getViewFor(10)?.findViewById<android.widget.TextView>(R.id.left_battery_widget)?.text == "81%" }
+        assertEquals(0, calls(notifications, "notify"))
     }
 
     @Test fun batteryTimestampRefreshesReachAgeTrackingWithoutRepostingTheNotification() = runBlocking<Unit> {
@@ -299,7 +317,9 @@ class AppleStateObserverTest {
             controlStates = mapOf(ControlCommandIdentifier.EAR_DETECTION_CONFIG to byteArrayOf(2)),
             currentHeartRate = sample, hrmState = BuddyState.ACTIVE)
         states.value = combined
-        await { calls(notifications, "notify") >= 4 }
+        await { calls(notifications, "notify") == 2 }
+        assertEquals("Combined updates post one device notification alongside the alert", 1,
+            calls(notifications, "notify") - alerts())
         verify(apple).saveCacheFromState(address, combined)
         verify(audio, never()).dispatchMediaKeyEvent(any(KeyEvent::class.java))
         assertEquals(1, alerts())
@@ -310,6 +330,37 @@ class AppleStateObserverTest {
         val posted = org.mockito.ArgumentCaptor.forClass(Notification::class.java)
         verify(notifications).notify(eq(address.toNotificationId()), posted.capture())
         assertTrue(posted.value.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0)
+    }
+
+    @Test fun pendingModeChangesAndExpiryRefreshTheNotificationWithoutAnotherReport() = runBlocking {
+        val id = ControlCommandIdentifier.LISTENING_MODE
+        states.value = states.value.copy(controlStates = mapOf(id to byteArrayOf(2)))
+        observe()
+        states.value = states.value.copy(requestedControls = mapOf(id to byteArrayOf(3)))
+        await { calls(notifications, "notify") == 1 }
+        states.value = states.value.copy(requestedControls = emptyMap())
+        await { calls(notifications, "notify") == 2 }
+        assertEquals(0, calls(island, "show"))
+    }
+
+    @Test fun adjacentDeviceAddressesCannotReplaceEachOthersNotificationButtons() {
+        val other = MacAddress("00:11:22:33:44:56")
+        `when`(device.metadata).thenReturn(MutableStateFlow(AppleMetadata(model = AirPodsModel.AIRPODS_PRO_1)))
+        states.value = states.value.copy(controlStates = mapOf(ControlCommandIdentifier.LISTENING_MODE to byteArrayOf(2)))
+        for (pair in listOf(address, other)) {
+            `when`(device.macAddress).thenReturn(pair)
+            service.updateDeviceNotification(device)
+        }
+        // Address + mode used to collide for the first pair's 3 and the second pair's 2.
+        for ((pair, mode) in listOf(address to 3, other to 2)) {
+            val intent = Intent(service, LibrePodsService::class.java).setAction("ACTION_SET_ANC_MODE")
+                .setIdentifier(pair.value)
+            val action = PendingIntent.getService(service, mode, intent, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)
+            val saved = shadowOf(requireNotNull(action)).savedIntent
+            assertEquals(pair.value, saved.getStringExtra("MAC_ADDRESS"))
+            assertEquals(mode, saved.getIntExtra("ANC_MODE", -1))
+            assertNull(PendingIntent.getService(service, 4, intent, PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE))
+        }
     }
 
     @Test fun savedDisabledEarDetectionWithoutAReportDoesNotPauseWhenOneBudIsRemoved() = runBlocking {
@@ -346,6 +397,33 @@ class AppleStateObserverTest {
         states.value = states.value.copy(hrmState = BuddyState.INACTIVE)
         await { calls(notifications, "cancel") == 2 }
         assertEquals(2, alerts())
+    }
+
+    @Test fun alertExpiresWithoutUpdatesAndCanBeClearedAfterLosingItsOwner() = runBlocking {
+        LibrePodsService::class.java.getDeclaredMethod("clearHeartRateAlert", AppleDevice::class.java)
+            .apply { isAccessible = true }.invoke(service, null)
+        verify(notifications).cancel(999)
+        states.value = states.value.copy(currentHeartRate = sample, hrmState = BuddyState.ACTIVE)
+        settings.value = settings.value.copy(hrmAlertEnabled = true)
+        jobs += service.observeAppleSettings(device)
+        await { alerts() == 1 }
+        val posted = org.mockito.ArgumentCaptor.captor<Notification>()
+        verify(notifications).notify(eq(999), posted.capture())
+        assertEquals(12_000L, posted.value.timeoutAfter)
+        assertTrue(posted.value.flags and Notification.FLAG_ONLY_ALERT_ONCE != 0)
+    }
+
+    @Test fun revokingNotificationsDoesNotStopSavingSettingsOrPreventLaterAlerts() = runBlocking {
+        doThrow(SecurityException()).doNothing().`when`(notifications).notify(eq(999), any(Notification::class.java))
+        states.value = states.value.copy(currentHeartRate = sample, hrmState = BuddyState.ACTIVE)
+        settings.value = settings.value.copy(hrmAlertEnabled = true)
+        jobs += service.observeAppleSettings(device)
+        await { calls(apple, "saveSettings") == 1 }
+        assertNull(field("heartRateAlertOwner").get(service))
+        settings.value = settings.value.copy(hrmAlertThreshold = 120)
+        await { calls(apple, "saveSettings") == 2 }
+        assertEquals(2, alerts())
+        assertSame(device, field("heartRateAlertOwner").get(service))
     }
 
     @Test fun disconnectCancelsTheActiveAlertAndAnOldOwnerCannotRecreateIt() = runBlocking {
@@ -500,14 +578,13 @@ class AppleStateObserverTest {
         states.value = states.value.copy(controlStates = mapOf(mode to echo),
             requestedControls = emptyMap(), lastListeningModeRequest = byteArrayOf(4), quietListeningModeReport = quiet,
             battery = setOf(Battery(BatteryComponent.LEFT, 81, BatteryStatus.NOT_CHARGING)))
-        // Battery and controls each refresh the notification in this combined emission.
-        await { calls(notifications, "notify") >= 3 }
+        await { calls(notifications, "notify") == 2 }
         assertEquals(0, calls(island, "show"))
         assertTrue("A visible island must still receive the updated controls", calls(island, "updateAdaptiveStrength") >= 2)
         for ((index, physical) in listOf(2, 4).withIndex()) {
             // Even a retained old marker cannot classify a fresh same-value physical report as quiet.
             states.value = states.value.copy(controlStates = mapOf(mode to byteArrayOf(physical.toByte())))
-            await { calls(notifications, "notify") >= index + 4 }
+            await { calls(notifications, "notify") == index + 3 }
             assertEquals(index + 1, calls(island, "show"))
         }
     }

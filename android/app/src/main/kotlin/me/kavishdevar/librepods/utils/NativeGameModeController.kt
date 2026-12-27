@@ -63,6 +63,8 @@ class NativeGameModeController(
     private val microphoneBlocked = AtomicBoolean()
     // Changing the selected target cancels a buffer write, but should not strand a paused player.
     private val audioInterruptions = AtomicLong()
+    // Every target uses the same prefill. Only an interruption or an On/Off change cancels it.
+    private val prefillEpoch = AtomicLong()
     private val cancellationEpoch = AtomicLong()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val engineMutex = Mutex()
@@ -106,11 +108,15 @@ class NativeGameModeController(
         if (closed.get()) return
         val target = NativeGameModePolicy.configuredTargetMs(targetMs)
         val wanted = Request(enabled, target, adaptiveBuffer && !BuildConfig.GAME_RECEIVER_TARGET_LOCKED)
-        if (request.value != wanted) cancellationEpoch.incrementAndGet()
+        val previous = request.value
+        if (previous.enabled != enabled) prefillEpoch.incrementAndGet()
+        if (previous != wanted) cancellationEpoch.incrementAndGet()
         request.value = wanted
         mutableState.update { it.copy(desiredOn = enabled, active = it.active && enabled) }
         wakeup.trySend(Unit)
     }
+
+    internal fun targetEpoch(prefill: Boolean) = if (prefill) prefillEpoch.get() else cancellationEpoch.get()
 
     /** A user-requested restart uses normal media controls and leaves Game Mode selection alone. */
     suspend fun recoverAudio(): AudioRecoveryResult = scope.async { recoverOwnedAudio() }.await()
@@ -133,6 +139,7 @@ class NativeGameModeController(
     private suspend fun recoverCurrentAudio(): AudioRecoveryResult {
         val interruption = audioInterruptions.get()
         val owner = captureControl() ?: return AudioRecoveryResult.NOT_AVAILABLE
+        val sameMediaOwner = captureRecoveryMediaOwner(device.state) ?: return AudioRecoveryResult.NOT_AVAILABLE
         if (!controlRouteReady() || !engineMutex.withLock { engine.canRequestRestart(owner) })
             return AudioRecoveryResult.NOT_AVAILABLE
         val peer = owner.peer.map(Int::toByte).toByteArray()
@@ -141,7 +148,7 @@ class NativeGameModeController(
             restartPlayback, preflight = { sample, server ->
                 engineMutex.withLock { engine.canRequestRestart(owner, sample.receipt(server)) }
             }) {
-            controlRouteReady() && ports.owns(owner) && audioInterruptions.get() == interruption
+            controlRouteReady() && ports.owns(owner) && audioInterruptions.get() == interruption && sameMediaOwner()
         }
     }
 
@@ -149,6 +156,7 @@ class NativeGameModeController(
     private fun blockAudioControl() {
         microphoneBlocked.set(true)
         audioInterruptions.incrementAndGet()
+        prefillEpoch.incrementAndGet()
         cancellationEpoch.incrementAndGet()
         val archive = device.audioDiagnostics
         synchronized(ports) {
@@ -218,10 +226,12 @@ class NativeGameModeController(
         val socket = device.aacp.captureAudioSocket() ?: return null
         if (session <= 0 || !device.aacp.ownsAudioSocket(socket)) return null
         val state = device.state.value
-        if (state.controlSession != session || !state.localControlPermitted) return null
+        if (state.controlSession != session) return null
+        // A known peer can take playback without a routing request or a new Bluetooth Start.
+        val generation = state.wearMediaGeneration ?: return null
         val peer = device.macAddress.value.split(':').map { it.toIntOrNull(16) ?: return null }
         if (peer.size != 6 || peer.any { it !in 0..255 } || peer.all { it == 0 } || peer.all { it == 255 }) return null
-        return GameControlOwner(peer, session, socket, state.remoteMediaGeneration, state.stemOwnerGeneration)
+        return GameControlOwner(peer, session, socket, state.remoteMediaGeneration, generation)
     }
 
     private inner class AndroidPorts : NativeGameModePorts {
@@ -295,7 +305,7 @@ class NativeGameModeController(
             if (!request.value.allowsTarget(targetMs) && targetMs != NativeGameModePolicy.RESTORE_TARGET_MS)
                 return rejected("invalid-target")
             if (!owns(owner)) return rejected("owner-changed")
-            val epoch = cancellationEpoch.get()
+            val epoch = targetEpoch(prefill)
             // Wait outside effectMutex so microphone clock cancellation can still proceed.
             val current = client().targetObservation(serial, route.server) ?: return rejected("no-current-native-proof")
             if (targetMs != NativeGameModePolicy.RESTORE_TARGET_MS && !route.sameReceiverRoute(current))
@@ -327,7 +337,7 @@ class NativeGameModeController(
                     // A cross-process route proof cannot make this app-owned socket write atomic.
                     val wanted = request.value
                     NativeGameTargetGuard.finalWrite(owns(owner) && client().ownsServer(route.server), targetMs, nowMs(), provenAt,
-                        epoch, cancellationEpoch.get(), !closed.get() && wanted.enabled &&
+                        epoch, targetEpoch(prefill), !closed.get() && wanted.enabled &&
                             (prefill || wanted.allowsTarget(targetMs)) && !blocked() && eligible(),
                         current.leaseDeadlineMs, targetMs, prefill)
                 }

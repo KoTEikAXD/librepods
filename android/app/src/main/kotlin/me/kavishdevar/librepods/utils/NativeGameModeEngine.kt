@@ -318,7 +318,10 @@ internal class NativeGameModeEngine(private val ports: NativeGameModePorts,
             beginRestore(control, value, forced = true)
         }
         if (stage != Stage.IDLE && stage != Stage.UNRESOLVED && stage !in RESTORING) {
-            val settingChanged = !desired || (!activeHold && minimumChanged)
+            // All targets share the same 150 ms refill. SETTLING checks the latest
+            // selection before writing it, so a slider edit needn't restart the refill.
+            val refilling = stage in REBUILDING || (stage == Stage.HOLD && normalFirst)
+            val settingChanged = !desired || (minimumChanged && !activeHold && !refilling)
             val sameOwner = sameGameControl(owner, control)
             val routeReady = value != null && route?.sameReceiverRoute(value) == true &&
                 value.host.streaming && !value.host.scoOrMicrophone
@@ -539,14 +542,19 @@ internal class NativeGameModeEngine(private val ports: NativeGameModePorts,
         }
     }
 
-    private suspend fun sendGameTarget(control: GameControlOwner?, value: GameNativeReceipt) {
+    private suspend fun writeEntryTarget(targetMs: Int, prefill: Boolean): GameTargetWrite {
         // A failed write can still have reached the remote. Own it before attempting IO.
         val pending = remoteRestorePending
         remoteRestorePending = true
-        val write = ports.target(owner!!, route!!, holdSerial, gameTargetMs)
+        val write = ports.target(owner!!, route!!, holdSerial, targetMs, prefill)
         if (!write.sent && !write.mayHaveReachedRemote && !pending) settleReceiverRestore()
         targetWrite = write
         phaseDeadline = write.observedAfterMs + NativeGameModePolicy.REPORT_WINDOW_MS
+        return write
+    }
+
+    private suspend fun sendGameTarget(control: GameControlOwner?, value: GameNativeReceipt) {
+        val write = writeEntryTarget(gameTargetMs, prefill = false)
         if (write.sent) stage = Stage.REPORT_ON
         else {
             recordFailure(NativeGameModeController.Issue.REQUEST_FAILED)
@@ -556,11 +564,8 @@ internal class NativeGameModeEngine(private val ports: NativeGameModePorts,
 
     private suspend fun sendNormal() {
         provisional = false
-        remoteRestorePending = true
-        val write = ports.target(owner!!, route!!, holdSerial, NativeGameModePolicy.RESTORE_TARGET_MS, prefill = true)
-        targetWrite = write
+        val write = writeEntryTarget(NativeGameModePolicy.RESTORE_TARGET_MS, prefill = true)
         lastRestoreRoute = write.preflight ?: route
-        phaseDeadline = write.observedAfterMs + NativeGameModePolicy.REPORT_WINDOW_MS
         if (write.sent) stage = Stage.PREFILL
         else failRefill(NativeGameModeController.Issue.REQUEST_FAILED)
     }

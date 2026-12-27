@@ -8,16 +8,21 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import me.kavishdevar.librepods.R
+import me.kavishdevar.librepods.core.devices.AppleState
 import me.kavishdevar.librepods.core.devices.HearingMode
 import me.kavishdevar.librepods.core.devices.HearingModes
+import me.kavishdevar.librepods.core.devices.SettingsReadStatus
 import me.kavishdevar.librepods.presentation.components.primitives.StyledList
 import me.kavishdevar.librepods.presentation.design.DesignSystem
 import me.kavishdevar.librepods.presentation.design.LibrePodsTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -36,6 +41,42 @@ class HearingModeRowsTest {
     private val connected = mutableStateOf(true)
     private val disabled = mutableListOf<HearingMode>()
     private val enabled = mutableListOf<HearingMode>()
+
+    @Test fun sentHearingAidChoiceStaysVisibleAndCanBeReversedWithoutAnEcho() {
+        val sent = reports().withRequestState(null, null, hearingAidRequested = false)
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Apple) {
+                StyledList(key = sent) {
+                    HearingModeRows(sent, true, true, enabled::add, disabled::add)
+                }
+            }
+        }
+        val switches = compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.ToggleableState))
+        switches.assertCountEquals(2)
+        switches[0].assertIsOff().assertIsEnabled()
+        switches[1].assertIsOff().assertIsNotEnabled()
+        compose.onNodeWithText("Hearing Aid").performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(HearingMode.HEARING_AID), enabled)
+            assertEquals(emptyList<HearingMode>(), disabled)
+        }
+    }
+
+    @Test fun onlyActionableHearingModeMessagesInterruptTheControls() {
+        val reading = AppleState(hearingAidReadStatus = SettingsReadStatus.READING)
+        assertNull(reading.hearingModeMessage(true, false))
+        val fitted = reading.copy(hearingAidReadStatus = SettingsReadStatus.AVAILABLE,
+            transparencyReadStatus = SettingsReadStatus.AVAILABLE, transparencyData = ByteArray(104))
+        val busy = fitted.copy(hearingModes = reports().withRequestState(HearingMode.HEARING_AID, null))
+        val sent = fitted.copy(hearingModes = reports().withRequestState(null, null, hearingAidRequested = false))
+        assertNull(busy.hearingModeMessage(true, true))
+        assertNull(sent.hearingModeMessage(true, true))
+        assertEquals(R.string.settings_connect_airpods, sent.hearingModeMessage(false, false))
+        assertEquals(R.string.accommodations_unavailable,
+            sent.copy(hearingAidReadStatus = SettingsReadStatus.UNAVAILABLE).hearingModeMessage(true, false))
+        assertEquals(R.string.hearing_mode_unconfirmed,
+            fitted.copy(hearingModes = reports().withRequestState(null, HearingMode.HEARING_AID)).hearingModeMessage(true, true))
+    }
 
     @Test fun uncertainModeOffersOneGuardedOffActionWithoutRenderingUnknownAsOff() {
         compose.setContent {

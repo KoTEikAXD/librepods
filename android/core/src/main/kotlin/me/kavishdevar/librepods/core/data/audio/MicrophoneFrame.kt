@@ -28,7 +28,8 @@ data class MicrophoneFrame(
             while (endOfRecords < packet.size) {
                 require(packet.size - endOfRecords >= 5) { "Truncated microphone record" }
                 val size = packet[endOfRecords + 4].toInt() and 0xff
-                require(size > 0 && size <= packet.size - endOfRecords - 5) { "Invalid microphone record length" }
+                // Mono AAC-ELD needs 8 bits of global_gain and 6 of max_sfb before spectral data.
+                require(size >= 2 && size <= packet.size - endOfRecords - 5) { "Invalid microphone record length" }
                 endOfRecords += 5 + size
             }
 

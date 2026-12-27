@@ -48,6 +48,24 @@ class SettingsReadMessageTest {
         assertEquals(0, edits)
     }
 
+    @Test fun aCachedTransparencyRecordCannotOutliveItsConnectionOrAMissingRead() {
+        val connected = mutableStateOf(true)
+        val status = mutableStateOf(SettingsReadStatus.AVAILABLE)
+        val cached = ByteArray(104)
+        compose.setContent { LibrePodsTheme(designSystem = DesignSystem.Apple) {
+            Column { TransparencyControls(cached, 1, writable = true, canEnable = true,
+                transportAvailable = true, onEdit = { error("No edit during connection changes") },
+                readStatus = status.value, connected = connected.value) }
+        } }
+        compose.onNodeWithText("Amplification").assertExists()
+        compose.runOnIdle { connected.value = false }
+        compose.onNodeWithText("Connect your AirPods to use these settings.").assertExists()
+        compose.onNodeWithText("Amplification").assertDoesNotExist()
+        compose.runOnIdle { connected.value = true; status.value = SettingsReadStatus.READING }
+        compose.onNodeWithText("Reading settings…").assertExists()
+        compose.onNodeWithText("Amplification").assertDoesNotExist()
+    }
+
     @Test fun missingHearingProfileStopsWaitingAfterFailedReadAndNeverOffersEditableDefaults() {
         val status = mutableStateOf(SettingsReadStatus.READING)
         var edits = 0
@@ -55,6 +73,8 @@ class SettingsReadMessageTest {
             Column { HearingAidAdjustmentControls(byteArrayOf(), 2, enabled = true, gainSwipe = false,
                 onGainSwipe = { edits++ }, onEdit = { edits++ }, readStatus = status.value) }
         } }
+        compose.onNodeWithText("Reading settings…").assertDoesNotExist()
+        compose.mainClock.advanceTimeBy(600)
         compose.onNodeWithText("Reading settings…").assertExists()
         compose.runOnIdle { status.value = SettingsReadStatus.UNAVAILABLE }
         compose.onNodeWithText("These settings are unavailable on this connection.").assertExists()

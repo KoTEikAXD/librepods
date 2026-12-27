@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Application
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import android.bluetooth.le.ScanRecord
@@ -23,6 +24,8 @@ import me.kavishdevar.librepods.LibrePodsApplication
 import me.kavishdevar.librepods.bluetooth.NearbyPairingController
 import me.kavishdevar.librepods.core.bluetooth.MacAddress
 import me.kavishdevar.librepods.core.bluetooth.aacp.AACPManager
+import me.kavishdevar.librepods.core.bluetooth.aacp.FirmwareOperation
+import me.kavishdevar.librepods.core.bluetooth.aacp.FirmwareUpdateController
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.MagicKeyType
 import me.kavishdevar.librepods.core.bluetooth.ble.CaseBatteryReport
 import me.kavishdevar.librepods.core.devices.*
@@ -215,6 +218,58 @@ class CaseBatteryScanTest {
         }
     }
 
+    @Test fun visibleFindKeepsReadingsButDefersLinksDuringAnAcousticCheck() =
+        checkCaseLinkDeferral(background = false)
+
+    @Test fun backgroundCaseDefersLinksWhileAnotherPairRunsAnAcousticCheck() =
+        checkCaseLinkDeferral(background = true)
+
+    @Test fun backgroundCaseDefersLinksDuringAnotherPairsFirmwareTransfer() =
+        checkCaseLinkDeferral(background = true) { device, busy ->
+            val controller = ReflectionHelpers.getField<Lazy<FirmwareUpdateController>>(device.aacp, "updateController").value
+            ReflectionHelpers.getField<MutableStateFlow<FirmwareOperation>>(controller, "state").value =
+                if (busy) FirmwareOperation.SERVING else FirmwareOperation.IDLE
+        }
+
+    @Suppress("DEPRECATION")
+    private fun checkCaseLinkDeferral(background: Boolean, setBusy: (AppleDevice, Boolean) -> Unit = { device, busy ->
+        ReflectionHelpers.setField(device, "attOperationPending", busy)
+    }) {
+        val search = CaseSearch()
+        val checking = if (background) device("00:11:22:33:44:66", connected = true).also {
+            install(search.selected, it)
+        } else search.selected
+        val scanner = field("bleScan").get(service) as BleScanController
+        ReflectionHelpers.getField<MutableStateFlow<NearbyScanStatus>>(scanner, "scanStatus").value =
+            NearbyScanStatus.ACTIVE
+        val readings = if (background) {
+            LibrePodsService::class.java.getDeclaredMethod("observeCaseSearch", AppleDevice::class.java)
+                .apply { isAccessible = true }.invoke(service, search.selected)
+            search.background(true)
+            null
+        } else collectSignals(search.selected)
+        val source = mock(BluetoothDevice::class.java)
+        `when`(source.address).thenReturn(CaseSignalFixture.address)
+        `when`(source.bondState).thenReturn(BluetoothDevice.BOND_NONE)
+        fun verifyLinks(count: Int) {
+            verify(source, times(count)).connectGatt(eq(service), eq(false), any(BluetoothGattCallback::class.java),
+                eq(BluetoothDevice.TRANSPORT_LE))
+        }
+
+        setBusy(checking, true)
+        search.deliver(300, advertiser = source)
+        verifyLinks(0)
+        if (background) assertTrue(search.selected.settings.value.caseSearchUntilMs > 0L)
+        else assertEquals(SignalKind.IDENTIFIED_CASE, readings?.single()?.kind)
+
+        setBusy(checking, false)
+        search.deliver(1_999, advertiser = source)
+        verifyLinks(0)
+        search.deliver(1, advertiser = source)
+        verifyLinks(1)
+        assertFalse(scanner.requested)
+    }
+
     @Test fun backgroundSearchStartsItsDayOnlyOnAFreshConnectableMatchWithoutFindOpen() {
         val search = CaseSearch()
         search.monitor()
@@ -223,6 +278,12 @@ class CaseBatteryScanTest {
         assertEquals(0L, search.selected.settings.value.caseSearchUntilMs)
         search.background(true)
         search.deliver(300, ageMs = 400) // Captured before enabling.
+        val closed = proximity.copyOf().apply { this[5] = 0x24; this[8] = 8 }
+        val beforeOptIn = SystemClock.elapsedRealtimeNanos() - 400_000_000L
+        val report = search.tracker.acceptOwnedReport(search.selected, budAddress, closed,
+            beforeOptIn, System.currentTimeMillis() - 400, -52) {}
+        assertEquals(false, report?.lidOpen)
+        assertNull(search.selected.settings.value.caseSearchLidOpen)
         search.deliver(4_000, ageMs = 3_000)
         search.deliver(300, advertiser = search.selected.bluetoothAdapter.getRemoteDevice("02:10:20:30:40:43"))
         search.deliver(300, connectable = false)
@@ -710,6 +771,23 @@ class CaseBatteryScanTest {
         verify(source).fetchUuidsWithSdp()
     }
 
+    @Test fun lateSetupConflictKeepsTheNewerStrengthAndRefreshesBothExpiryTimes() {
+        val selected = device()
+        val first = selected.bluetoothAdapter.getRemoteDevice("C1:02:03:04:05:06")
+        val second = selected.bluetoothAdapter.getRemoteDevice("C2:02:03:04:05:06")
+        val window = CaseSetupWindow(0)
+        val newest = NearbySignal(SignalKind.SETUP_CASE, -79, 14_000_000_000L)
+        assertEquals(newest, window.observe(first, newest, newest.observedNanos))
+        val delayed = NearbySignal(SignalKind.SETUP_CASE, -41, 0)
+        assertNull(window.observe(second, delayed, newest.observedNanos, identified = true))
+        assertEquals(newest.copy(kind = SignalKind.MULTIPLE_CASES, otherCaseNanos = 0L),
+            window.observe(second, delayed, newest.observedNanos))
+        // A second report from the other case advances the conflict even within the meter throttle.
+        val refreshed = delayed.copy(observedNanos = newest.observedNanos - 1)
+        assertEquals(newest.copy(kind = SignalKind.MULTIPLE_CASES, otherCaseNanos = refreshed.observedNanos),
+            window.observe(second, refreshed, newest.observedNanos))
+    }
+
     @Test fun setupIsTransientAndNeverUpdatesPairOrBattery() {
         val selected = device()
         selected.loadInitialState(AppleState(), AppleSettings(), AppleMetadata(model = AirPodsModel.AIRPODS_PRO_3))
@@ -1058,6 +1136,30 @@ class CaseBatteryScanTest {
             Battery(BatteryComponent.LEFT, 0, BatteryStatus.DISCONNECTED),
             Battery(BatteryComponent.CASE, 10, BatteryStatus.CHARGING, now - 1000)), now - 1000)
         assertEquals(latest + right, device.state.value.battery)
+    }
+
+    @Test fun delayedReportsCannotReviveChargingAfterANewerAbsenceFromTheOtherSource() {
+        val now = System.currentTimeMillis()
+        val original = Battery(BatteryComponent.LEFT, 30, BatteryStatus.CHARGING, now - 3_000)
+        val absent = Battery(BatteryComponent.LEFT, 0, BatteryStatus.DISCONNECTED)
+        val delayed = original.copy(level = 31, observedAt = now - 2_000)
+        val other = delayed.copy(component = BatteryComponent.RIGHT)
+        for (caseFirst in listOf(true, false)) {
+            val device = device()
+            device.receiveNearbyBattery(setOf(original))
+            if (caseFirst) {
+                device.receiveCaseBattery(setOf(absent), now - 1_000)
+                device.receiveNearbyBattery(setOf(delayed, other), now - 2_000)
+            } else {
+                device.receiveNearbyBattery(setOf(absent), now - 1_000)
+                device.receiveCaseBattery(setOf(delayed, other), now - 2_000)
+            }
+            val cached = original.copy(status = BatteryStatus.DISCONNECTED, present = false)
+            assertEquals(setOf(cached, other), device.state.value.battery)
+            val fresh = original.copy(level = 32, observedAt = now)
+            device.receiveNearbyBattery(setOf(fresh), now)
+            assertEquals(setOf(fresh, other), device.state.value.battery)
+        }
     }
 
     @Test fun delayedCaseSnapshotCannotReplaceNewerComponentOrMarkItAbsent() {

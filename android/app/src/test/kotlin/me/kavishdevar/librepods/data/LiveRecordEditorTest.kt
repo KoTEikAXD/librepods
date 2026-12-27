@@ -135,6 +135,26 @@ class LiveRecordEditorTest {
         }
     }
 
+    @Test fun reversingAnEditOnlyWritesIfTheFirstRequestWasAlreadySent() = runBlocking {
+        fixture { rig ->
+            rig.edit(0, 1)
+            rig.edit(0, 0)
+            assertNull(rig.editor.state.value.requested)
+            delay(200)
+            assertTrue(rig.calls.tryReceive().isFailure)
+
+            rig.edit(0, 1)
+            val first = rig.next()
+            rig.edit(0, 0)
+            rig.finish(first)
+            val reverse = rig.next()
+            assertArrayEquals(record(1), reverse.expected)
+            assertArrayEquals(record(), reverse.value)
+            rig.finish(reverse)
+            rig.settled()
+        }
+    }
+
     @Test fun canceledQueuedOrPendingChangesNeverSendTheirFinalStaleValue() = runBlocking {
         fixture { rig ->
             rig.edit(0, 1)

@@ -74,23 +74,31 @@ class HearingThresholdEntryTest {
 
     @Test fun onlyCompleteFiniteInRangeValuesCommit() {
         show()
-        for (invalid in listOf("", "-", ".", "12.", "NaN", "Infinity", "-1", "91")) {
+        for (invalid in listOf("", "-", ".", "12.", "-,", "--1", "NaN", "Infinity", "-11", "91",
+            "-10.0000001", "90.0000001")) {
             field().performClick().performTextReplacement(invalid)
             field().performImeAction()
+            field().assertTextEquals("5.0")
         }
         compose.runOnIdle { assertTrue(edits.isEmpty()) }
-        for (valid in listOf("0", "90")) {
+        for (valid in listOf("-10", "−7,5", "-.5", "0", "90")) {
             field().performClick().performTextReplacement(valid)
             field().performImeAction()
         }
-        compose.runOnIdle { assertEquals(listOf(0f, 90f), edits) }
+        compose.runOnIdle { assertEquals(listOf(-10f, -7.5f, -.5f, 0f, 90f), edits) }
     }
 
     @Test fun focusLossSettlesAValidValueOnceWithoutAnApplyButton() {
         show()
-        field().performClick().performTextReplacement("25")
+        field().performClick().performTextReplacement("-2.5")
         compose.onNodeWithText("Other control").performClick()
-        compose.runOnIdle { assertEquals(listOf(25f), edits) }
+        compose.runOnIdle { assertEquals(listOf(-2.5f), edits) }
+        for (unchanged in listOf("-2,50", "", "-")) {
+            field().performClick().performTextReplacement(unchanged)
+            compose.onNodeWithText("Other control").performClick()
+            field().assertTextEquals("-2.5")
+        }
+        compose.runOnIdle { assertEquals(listOf(-2.5f), edits) }
         compose.onNodeWithText("Apply").assertDoesNotExist()
     }
 
@@ -128,6 +136,31 @@ class HearingThresholdEntryTest {
             assertNull(state.copy(hearingAidReadStatus = status).currentFitting())
     }
 
+    @Test fun thresholdEditorFollowsReadStatusAndHidesUnavailableOrDisconnectedData() {
+        val status = mutableStateOf(SettingsReadStatus.WAITING)
+        val connected = mutableStateOf(true)
+        val data = mutableStateOf(byteArrayOf())
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Apple) {
+                UpdateHearingTestScreen(data.value, session = 1, enabled = true, readStatus = status.value,
+                    connected = connected.value, navigateBack = null, onEdit = { fail("Unexpected edit") })
+            }
+        }
+        fun message(id: Int) = compose.onNodeWithText(RuntimeEnvironment.getApplication().getString(id)).assertExists()
+        message(R.string.settings_waiting)
+        field().assertDoesNotExist()
+        compose.runOnIdle { status.value = SettingsReadStatus.READING }
+        message(R.string.hearing_modes_unknown)
+        compose.runOnIdle { status.value = SettingsReadStatus.UNAVAILABLE }
+        message(R.string.accommodations_unavailable)
+        field().assertDoesNotExist()
+        compose.runOnIdle { status.value = SettingsReadStatus.AVAILABLE; data.value = record() }
+        field().assertExists()
+        compose.runOnIdle { connected.value = false }
+        message(R.string.settings_connect_airpods)
+        field().assertDoesNotExist()
+    }
+
     @Test fun partialRestoreHidesStaleThresholdsAndExplainsHowToRecover() {
         val partial = mutableStateOf(true)
         val application = RuntimeEnvironment.getApplication()
@@ -149,8 +182,37 @@ class HearingThresholdEntryTest {
         field().assertExists()
     }
 
-    @Test fun aNegativeReadingIsVisibleButCannotAuthorizeAnEditToEitherEar() {
+    @Test fun enrolledSignedProfileAcceptsAnEditWithoutChangingTheOtherEar() {
         val signed = record().also { ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN).putFloat(4, -7.5f) }
+        val writes = mutableListOf<ByteArray>()
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Material) {
+                UpdateHearingTestScreen(data = signed, session = 1, enabled = true, navigateBack = null,
+                    onEdit = { edit -> writes += checkNotNull(edit(signed)) })
+            }
+        }
+        field().assertTextEquals("-7.5")
+        val application = RuntimeEnvironment.getApplication()
+        compose.onNodeWithText(application.getString(R.string.hearing_test_value_instruction)).assertExists()
+        compose.onNodeWithText(application.getString(R.string.hearing_settings_read_only)).assertDoesNotExist()
+        compose.runOnIdle { assertTrue(writes.isEmpty()) }
+        val right = compose.onNodeWithContentDescription("Right 250Hz")
+        right.performClick().performTextReplacement("-10")
+        right.performImeAction()
+        compose.runOnIdle {
+            val expected = signed.copyOf().also {
+                it[2] = 0x64
+                ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN).putFloat(52, -10f)
+            }
+            assertArrayEquals(expected, writes.single())
+        }
+    }
+
+    @Test fun anUnenrolledSignedProfileRemainsReadOnlyForBothEars() {
+        val signed = record().also {
+            it[1] = 0
+            ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN).putFloat(4, -7.5f)
+        }
         compose.setContent {
             LibrePodsTheme(designSystem = DesignSystem.Material) {
                 UpdateHearingTestScreen(data = signed, session = 1, enabled = true, navigateBack = null,
@@ -168,9 +230,9 @@ class HearingThresholdEntryTest {
     @Test fun aBandEditPreservesEveryOtherBandAndAdjustmentByte() {
         val baseline = record()
         for (left in listOf(true, false)) for (band in 0..7) {
-            val updated = updateHearingThreshold(baseline, band, left, 27.5f)!!
+            val updated = updateHearingThreshold(baseline, band, left, -7.5f)!!
             val offset = (if (left) 4 else 52) + band * 4
-            assertEquals(27.5f, ByteBuffer.wrap(updated).order(ByteOrder.LITTLE_ENDIAN).getFloat(offset), 0f)
+            assertEquals(-7.5f, ByteBuffer.wrap(updated).order(ByteOrder.LITTLE_ENDIAN).getFloat(offset), 0f)
             for (index in baseline.indices) if (index != 2 && index !in offset until offset + 4)
                 assertEquals("Untouched byte $index", baseline[index], updated[index])
             assertEquals(0x64.toByte(), updated[2])
@@ -178,7 +240,11 @@ class HearingThresholdEntryTest {
         assertArrayEquals(record(), baseline)
         assertNull(updateHearingThreshold(baseline, -1, true, 2f))
         assertNull(updateHearingThreshold(baseline, 8, true, 2f))
+        assertNull(updateHearingThreshold(baseline, 0, true, 0f))
+        assertNull(updateHearingThreshold(baseline, 0, false, 10f))
         assertNull(updateHearingThreshold(baseline, 0, true, Float.NaN))
+        assertNull(updateHearingThreshold(baseline, 0, true, Float.NEGATIVE_INFINITY))
+        assertNull(updateHearingThreshold(baseline, 0, true, -10.01f))
         assertNull(updateHearingThreshold(baseline, 0, true, 91f))
         assertNull(updateHearingThreshold(baseline.copyOf(103), 0, true, 2f))
     }

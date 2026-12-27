@@ -192,7 +192,7 @@
     <string name="permissions_required">アプリを使用するには以下の権限が必要です。続行するには権限を許可してください。</string>
     <string name="shake_your_head_or_nod">首を横に振るか、うなずいてください！</string>
     <string name="troubleshooting_steps">トラブルシューティングの手順</string>
-    <string name="hearing_test_value_instruction">聴力レベル（dBHL）の数値を入力してください</string>
+    <string name="hearing_test_value_instruction">聴力レベルを−10～90 dB HLの範囲で入力してください。「完了」をタップするか入力欄から移動すると、変更がAirPodsに送信されます。</string>
     <string name="about">情報</string>
     <string name="model_name">モデル名</string>
     <string name="model_number">モデル番号</string>

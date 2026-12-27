@@ -96,7 +96,6 @@
     <ID>ComplexCondition:ShizukuAudioClient.kt:ShizukuAudioClient$closed || requireRoot || bridge != null || connecting</ID>
     <ID>ComplexCondition:SpatialPoseProfileStore.kt:SpatialPoseProfileStore$key.formatVersion != 1 || key.rawRole.size !in 1..64 || key.rawRole.first() !in 1..2 || key.rawRole.any { it !in 0..255 } || key.modelNumber.isBlank() || key.firmware.isBlank() || key.modelNumber.length &gt; 256 || key.firmware.length &gt; 256</ID>
     <ID>ComplexCondition:StyledSlider.kt:currentEnabled &amp;&amp; !dragCanceled &amp;&amp; userChangeStarted &amp;&amp; (currentValue == lastUserValue || currentValue == dragObservedValue)</ID>
-    <ID>ComplexCondition:UpdateHearingTestScreen.kt:index !in 0..7 || !value.isFinite() || value !in 0f..90f || !hearingAidSettingsWritable(data)</ID>
     <ID>CyclomaticComplexMethod:A2dpPlaybackRecovery.kt:A2dpPlaybackRecovery$@SuppressLint("MissingPermission") internal fun connectProfile: Boolean</ID>
     <ID>CyclomaticComplexMethod:A2dpPlaybackRecovery.kt:A2dpPlaybackRecovery$@SuppressLint("MissingPermission", "SoonBlockedPrivateApi") fun run: Boolean</ID>
     <ID>CyclomaticComplexMethod:AirPodsMicrophone.kt:AirPodsMicrophone$private fun capture</ID>
@@ -488,7 +487,6 @@
     <ID>UnsafeCallOnNullableType:HfpBatteryNegotiation.kt:HfpBatteryHookMethods.Companion$Boolean::class.javaPrimitiveType!!</ID>
     <ID>UnsafeCallOnNullableType:HfpCallSuppression.kt:HfpCallHookMethods.Companion$Boolean::class.javaPrimitiveType!!</ID>
     <ID>UnsafeCallOnNullableType:IslandContent.kt:it.level!!</ID>
-    <ID>UnsafeCallOnNullableType:IslandWindow.kt:IslandWindow$autoCloseRunnable!!</ID>
     <ID>UnsafeCallOnNullableType:LibrePodsService.kt:LibrePodsService$healthConnectClient!!</ID>
     <ID>UnsafeCallOnNullableType:MaterialIcons.kt:MaterialIcons$_arrow_back!!</ID>
     <ID>UnsafeCallOnNullableType:MaterialIcons.kt:MaterialIcons$_bluetooth!!</ID>

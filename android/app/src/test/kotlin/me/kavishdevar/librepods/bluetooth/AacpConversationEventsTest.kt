@@ -24,6 +24,7 @@ import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifi
 import me.kavishdevar.librepods.core.devices.AppleDevice
 import me.kavishdevar.librepods.core.devices.AirPodsModel
 import me.kavishdevar.librepods.core.devices.ConnectionState
+import me.kavishdevar.librepods.core.devices.listeningMode
 import me.kavishdevar.librepods.database.app.AppSettingsEntity
 import me.kavishdevar.librepods.database.app.AppStateEntity
 import me.kavishdevar.librepods.presentation.viewmodel.AppleViewModel
@@ -161,6 +162,7 @@ class AacpConversationEventsTest {
         assertTrue(device.setListeningModeFromUi(4))
         for (mode in listOf(3, 4)) {
             device.aacp.processPacket(modeReport(mode), socket)
+            assertEquals("The delayed Transparency echo must not replace Adaptive", 4, device.state.value.listeningMode)
             val quiet = requireNotNull(device.state.value.quietListeningModeReport)
             assertSame(device.state.value.controlStates[id], quiet.value)
             assertTrue(runBlocking { quiet.written.await() })
@@ -174,6 +176,55 @@ class AacpConversationEventsTest {
             assertNull("A later physical report must not inherit a completed slider's origin",
                 device.state.value.quietListeningModeReport)
         }
+    }
+
+    @Test fun independentModeChangeReplacesAnUnacknowledgedAdaptiveChoiceImmediately() = withTransport { device, socket ->
+        val mode = ControlCommandIdentifier.LISTENING_MODE
+        device.aacp.processPacket(modeReport(2), socket)
+        assertTrue(device.setListeningModeFromUi(4))
+        val pending = device.state.value
+        assertEquals(4, pending.listeningMode)
+        for (invalid in listOf(modeReport(0), modeReport(5), modeReport(3).also { it[8] = 1 })) {
+            device.aacp.processPacket(invalid, socket)
+            assertSame("An invalid report cannot retire the slider choice", pending, device.state.value)
+        }
+        device.aacp.processPacket(modeReport(3), socket)
+        val physical = device.state.value
+        assertEquals(3, physical.listeningMode)
+        assertFalse(mode in physical.requestedControls)
+        assertNull(physical.lastListeningModeRequest)
+        assertNull(physical.quietListeningModeReport)
+        device.aacp.processPacket(modeReport(4), socket)
+        assertNull("A later physical return to Adaptive is no longer an echo", device.state.value.quietListeningModeReport)
+    }
+
+    @Test fun duringAWriteAnOlderEchoPreservesTheNewChoiceButAPhysicalChangeRetiresIt() = withTransport { device, socket ->
+        val output = Shadow.extract<ProtocolReportSocketShadow>(socket).output
+        device.aacp.processPacket(modeReport(2), socket)
+        assertTrue(device.setListeningModeFromUi(3))
+        output.beforeWrite = { device.aacp.processPacket(modeReport(3), socket) }
+        assertTrue(device.setListeningModeFromUi(4))
+        assertEquals(4, device.state.value.listeningMode)
+        output.beforeWrite = { device.aacp.processPacket(modeReport(2), socket) }
+        assertTrue(device.setListeningModeFromUi(3))
+        assertEquals(2, device.state.value.listeningMode)
+        assertNull(device.state.value.lastListeningModeRequest)
+        assertNull(device.state.value.quietListeningModeReport)
+    }
+
+    @Test fun repeatedCrossingsKeepTheLatestChoiceUntilItsOwnEcho() = withTransport { device, socket ->
+        val id = ControlCommandIdentifier.LISTENING_MODE
+        device.aacp.processPacket(modeReport(2), socket)
+        for (mode in listOf(4, 3, 4)) assertTrue(device.setListeningModeFromUi(mode))
+        val pending = requireNotNull(device.state.value.requestedControls[id])
+        for (mode in listOf(4, 3)) {
+            device.aacp.processPacket(modeReport(mode), socket)
+            assertSame(pending, device.state.value.requestedControls[id])
+            assertEquals(4, device.state.value.listeningMode)
+        }
+        device.aacp.processPacket(modeReport(4), socket)
+        assertFalse(id in device.state.value.requestedControls)
+        assertEquals(4, device.state.value.listeningMode)
     }
 
     @Test fun concurrentlyDispatchedUiWritesClassifyEchoesInActualWireOrder() = withTransport { device, socket ->
@@ -192,11 +243,38 @@ class AacpConversationEventsTest {
         assertEquals(listOf(true, true), results)
         val bytes = Shadow.extract<ProtocolReportSocketShadow>(socket).output.bytes.toByteArray()
         assertEquals(22, bytes.size)
+        val lastMode = bytes[18].toInt()
+        assertEquals(lastMode, device.state.value.listeningMode)
         for (packet in bytes.toList().chunked(11)) {
             val mode = packet[7].toInt()
             device.aacp.processPacket(modeReport(mode), socket)
             assertTrue(runBlocking { requireNotNull(device.state.value.quietListeningModeReport).written.await() })
+            assertEquals(lastMode, device.state.value.listeningMode)
         }
+    }
+
+    @Test fun delayedPublicationCannotReplaceANewerWireWriteOrCancelItsTimeout() = withTransport { device, socket ->
+        val id = ControlCommandIdentifier.LISTENING_MODE
+        val output = Shadow.extract<ProtocolReportSocketShadow>(socket).output
+        device.aacp.processPacket(modeReport(2), socket)
+        // The first reply can arrive inline. Its completion wakes the next writer before
+        // the first caller gets to publish, reproducing the race without thread timing.
+        output.beforeWrite = {
+            device.aacp.processPacket(modeReport(3), socket)
+            requireNotNull(device.state.value.quietListeningModeReport).written.invokeOnCompletion {
+                assertTrue(device.setListeningModeFromUi(4))
+            }
+        }
+        assertTrue(device.setListeningModeFromUi(3))
+        assertEquals(listOf(3, 4), output.bytes.toByteArray().toList().chunked(11).map { it[7].toInt() })
+        assertEquals(4, device.state.value.listeningMode)
+        assertArrayEquals(byteArrayOf(4), device.state.value.lastListeningModeRequest)
+        val timeouts = AACPManager::class.java.getDeclaredField("controlTimeouts").apply { isAccessible = true }
+            .get(device.aacp) as Map<*, *>
+        assertTrue((timeouts[id] as Job).isActive)
+        device.aacp.processPacket(modeReport(4), socket)
+        assertFalse(id in device.state.value.requestedControls)
+        assertFalse(id in timeouts)
     }
 
     @Test fun aSameModeUiWriteDoesNotReserveSilenceForAFuturePhysicalReturn() = withTransport { device, socket ->
@@ -215,18 +293,22 @@ class AacpConversationEventsTest {
         for (mode in listOf(3, 2)) {
             device.aacp.processPacket(modeReport(mode), socket)
             assertTrue(runBlocking { requireNotNull(device.state.value.quietListeningModeReport).written.await() })
+            assertEquals("The intermediate echo cannot move the slider", 2, device.state.value.listeningMode)
         }
+        assertFalse(ControlCommandIdentifier.LISTENING_MODE in device.state.value.requestedControls)
         device.aacp.processPacket(modeReport(3), socket)
         assertNull(device.state.value.quietListeningModeReport)
     }
 
-    @Test fun aSliderReturnWithoutAPendingControlEntryStillExpiresItsUnacknowledgedOrigins() = withTransport { device, socket ->
+    @Test fun aSliderReturnExpiresItsUnacknowledgedOrigins() = withTransport { device, socket ->
         device.aacp.processPacket(modeReport(2), socket)
         assertTrue(device.setListeningModeFromUi(3))
         assertTrue(device.setListeningModeFromUi(2))
-        assertTrue(device.state.value.requestedControls.isEmpty())
+        assertArrayEquals(byteArrayOf(2), device.state.value.requestedControls[ControlCommandIdentifier.LISTENING_MODE])
         org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(11))
         device.aacp.processPacket(modeReport(3), socket)
+        assertEquals(3, device.state.value.listeningMode)
+        assertTrue(device.state.value.requestedControls.isEmpty())
         assertNull(device.state.value.quietListeningModeReport)
         device.aacp.processPacket(modeReport(2), socket)
         assertNull(device.state.value.quietListeningModeReport)
@@ -308,7 +390,37 @@ class AacpConversationEventsTest {
             assertEquals(stages, events.map { it.stage })
             assertTrue(events.all { it.sourceSocket === socket })
             assertTrue(events.all { it.sourceSession == device.state.value.controlSession &&
-                it.ownerGeneration == device.state.value.stemOwnerGeneration })
+                it.ownerGeneration == device.state.value.wearMediaGeneration })
+        } finally { subscriber.cancel() }
+    }
+
+    @Test fun speechEventsUseTheMediaOwnerEvenWithoutASecondRoutingRequest() = withTransport { device, socket ->
+        val subscriber = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val owners = mutableListOf<Long>()
+        subscriber.launch(start = CoroutineStart.UNDISPATCHED) {
+            device.events.collect { if (it is AppleEvent.ConversationAwareness) owners += it.ownerGeneration }
+        }
+        try {
+            fun send(packet: ByteArray) = device.aacp.processPacket(packet, socket)
+            val host = byteArrayOf(1, 2, 3, 4, 5, 6, 2, 6)
+            val phone = byteArrayOf(11, 12, 13, 14, 15, 16, 2, 6)
+            fun media(address: ByteArray) =
+                send(byteArrayOf(4, 0, 4, 0, 0x0e, 0) + address.copyOf(6).reversedArray() + byteArrayOf(2))
+            send(byteArrayOf(4, 0, 4, 0, 9, 0, 0x0d, 2, 0, 0, 0))
+            send(byteArrayOf(4, 0, 4, 0, 0x2e, 0, 1, 0, 2) + host + phone)
+            send(device.aacp.createHijackRequestPacket("01:02:03:04:05:06").rawPacket.copyOf().also { it[4] = 0x11 })
+            media(host)
+            media(phone)
+            val first = checkNotNull(device.state.value.wearMediaGeneration)
+            send(report(1))
+            media(host)
+            assertTrue(device.state.value.localControlPermitted)
+            assertNull(device.state.value.wearMediaGeneration)
+            send(report(4))
+            assertEquals(4, device.state.value.conversationAwarenessState)
+            media(phone)
+            send(report(1))
+            assertEquals(listOf(first, first + 1), owners)
         } finally { subscriber.cancel() }
     }
 
@@ -357,7 +469,7 @@ class AacpConversationEventsTest {
             device.aacp.processPacket(report(1).also { it[5] = 1 }, socket)
             for (index in 6..8) device.aacp.processPacket(report(1).also { it[index] = -1 }, socket)
             device.aacp.processPacket(report(1) + 0, socket)
-            for (stage in listOf(0, 5, 10, 255)) device.aacp.processPacket(report(stage), socket)
+            for (stage in listOf(0, 5, 11, 255)) device.aacp.processPacket(report(stage), socket)
             assertSame(beforeMalformed, device.state.value)
             assertTrue(events.isEmpty())
             assertTrue(device.aacp.disconnect(socket))
@@ -394,7 +506,7 @@ class AacpConversationEventsTest {
         device.aacp.processPacket(report(4).also { it[8] = 0 }, socket)
         device.aacp.processPacket(report(5), socket)
         assertSame("Unrecognized packets cannot end a live conversation", active, device.state.value)
-        for (stage in listOf(4, 6, 7, 8, 9)) {
+        for (stage in listOf(4, 6, 7, 8, 9, 10)) {
             device.aacp.processPacket(report(stage), socket)
             assertEquals(stage, device.state.value.conversationAwarenessState)
             assertEquals("A coalesced terminal must retain evidence of the active speech", 4L,
@@ -499,6 +611,27 @@ class AacpConversationEventsTest {
             assertFalse(device.aacp.sendControlCommand(id.value, byteArrayOf(3)))
             assertSame(disconnected, device.state.value)
         } finally { replacement.close() }
+    }
+
+    @Test fun singleBudAncRechecksSupportWhenAQueuedWriteGetsTheSocket() = withTransport { device, socket ->
+        val id = ControlCommandIdentifier.ONE_BUD_ANC_MODE
+        val next = ControlCommandIdentifier.EAR_DETECTION_CONFIG
+        val output = Shadow.extract<ProtocolReportSocketShadow>(socket).output
+        fun select(model: AirPodsModel) = device.loadInitialState(device.state.value, device.settings.value,
+            device.metadata.value.copy(model = model))
+        select(AirPodsModel.AIRPODS_4)
+        assertFalse(device.aacp.queueUiControl(id, byteArrayOf(1)))
+        select(AirPodsModel.AIRPODS_PRO_3)
+        synchronized(socket) {
+            assertTrue(device.aacp.queueUiControl(id, byteArrayOf(1)))
+            select(AirPodsModel.AIRPODS_MAX_USBC)
+            assertTrue(device.aacp.queueUiControl(next, byteArrayOf(1)))
+        }
+        runBlocking { withTimeout(3_000) {
+            while (output.bytes.size() < 11) kotlinx.coroutines.delay(10)
+        } }
+        assertEquals(next.value, output.bytes.toByteArray()[6])
+        assertFalse(id in device.state.value.requestedControls)
     }
 
     private fun report(stage: Int) = byteArrayOf(4, 0, 4, 0, 0x4b, 0, 2, 0, 1, stage.toByte())

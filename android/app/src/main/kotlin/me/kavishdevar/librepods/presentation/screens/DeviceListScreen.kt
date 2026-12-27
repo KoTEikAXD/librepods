@@ -13,7 +13,10 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,7 +48,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -53,11 +55,10 @@ import androidx.compose.ui.geometry.center
 import androidx.compose.ui.graphics.Matrix
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.graphics.shapes.Morph
@@ -182,7 +183,7 @@ fun DeviceListScreen(
                 }
             }
 
-            devices.forEach { (macAddress, device) ->
+            for ((macAddress, device) in devices) key(device) {
                 val connectionState by device.connectionState.collectAsState()
                 val displayState = remember(device) {
                     device.state.distinctUntilChanged { previous, current ->
@@ -222,7 +223,6 @@ fun DeviceListScreen(
                     ConnectionState.CONNECTED -> null
                 }
                 val canUseConnectionAction = canConnect || connectionState == ConnectionState.CONNECTED
-                val currentConnectionAction by rememberUpdatedState(connectionAction)
 
                 fun ConnectionState.shape() = when (this) {
                     ConnectionState.DISCONNECTED -> MaterialShapes.Circle.normalized()
@@ -256,9 +256,10 @@ fun DeviceListScreen(
 
                 var previousState by remember { mutableStateOf(connectionState) }
 
-                var pressed by remember { mutableStateOf(false) }
+                val connectionInteractions = remember { MutableInteractionSource() }
+                val pressed by connectionInteractions.collectIsPressedAsState()
 
-                val touchMorph = remember {
+                val touchMorph = remember(connectionState) {
                     Morph(
                         if (connectionState == ConnectionState.CONNECTED) MaterialShapes.SoftBurst.normalized() else MaterialShapes.Circle.normalized(),
                         MaterialShapes.Cookie4Sided.normalized()
@@ -286,7 +287,6 @@ fun DeviceListScreen(
 
                 LaunchedEffect(connectionState) {
                     if (connectionState == ConnectionState.CONNECTING) {
-                        pressed = false
                         currentMorphIndex = 0
                         morphRotationTarget = 90f
 
@@ -411,25 +411,19 @@ fun DeviceListScreen(
                             else -> null
                         },
                         contentText = deviceMetadata.name,
-                        leadingContent = {
+                        leadingContent = { key(connectionState) {
                             Box(
                                 modifier = Modifier
                                     .size(56.dp)
+                                    .clickable(
+                                        interactionSource = connectionInteractions,
+                                        indication = LocalIndication.current,
+                                        enabled = canUseConnectionAction,
+                                        role = Role.Button,
+                                        onClick = connectionAction,
+                                    )
                                     .semantics {
-                                        if (canUseConnectionAction) {
-                                            contentDescription = connectionDescription
-                                            onClick { connectionAction(); true }
-                                        }
-                                    }
-                                    .pointerInput(Unit) {
-                                        detectTapGestures(
-                                            onPress = {
-                                                pressed = true
-                                                tryAwaitRelease()
-                                                pressed = false
-                                            },
-                                            onTap = { currentConnectionAction() }
-                                        )
+                                        if (canUseConnectionAction) contentDescription = connectionDescription
                                     }
                                     .drawBehind {
                                         val activeMorph: Morph
@@ -490,7 +484,7 @@ fun DeviceListScreen(
                                     tint = iconColor
                                 )
                             }
-                        },
+                        } },
                         supportingContent = {
                             if (connectionStatus != null) {
                                 Text(

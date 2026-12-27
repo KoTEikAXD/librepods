@@ -57,13 +57,15 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.bluetooth.att.ATTHandle
+import me.kavishdevar.librepods.core.bluetooth.att.types.hearingAidSettingsWritable
+import me.kavishdevar.librepods.core.bluetooth.att.types.hearingAidThresholdRange
 import me.kavishdevar.librepods.core.bluetooth.att.types.parseHearingAidSettingsResponse
 import me.kavishdevar.librepods.core.bluetooth.att.types.sendHearingAidSettings
-import me.kavishdevar.librepods.core.bluetooth.att.types.hearingAidSettingsWritable
 import me.kavishdevar.librepods.presentation.components.primitives.StyledScaffold
 import me.kavishdevar.librepods.presentation.design.DesignSystem
 import me.kavishdevar.librepods.presentation.design.LibrePodsTheme
 import me.kavishdevar.librepods.core.devices.ConnectionState
+import me.kavishdevar.librepods.core.devices.SettingsReadStatus
 import me.kavishdevar.librepods.presentation.viewmodel.AppleViewModel
 import me.kavishdevar.librepods.presentation.viewmodel.hearingEditorIdle
 
@@ -80,6 +82,7 @@ fun UpdateHearingTestRoute(
 
     UpdateHearingTestScreen(
         data = live.displayed, session = state.controlSession, revision = live.revision,
+        readStatus = state.hearingAidReadStatus, connected = connection == ConnectionState.CONNECTED,
         enabled = connection == ConnectionState.CONNECTED && state.hearingEditorIdle() &&
             state.hearingModes.enrolled == true && state.hearingModes.clinicalReportsKnown,
         restoreUnconfirmed = state.hearingRestoreUnconfirmed,
@@ -95,6 +98,8 @@ fun UpdateHearingTestScreen(
     revision: Long = 0,
     enabled: Boolean = false,
     restoreUnconfirmed: Boolean = false,
+    readStatus: SettingsReadStatus = SettingsReadStatus.AVAILABLE,
+    connected: Boolean = session > 0,
     navigateBack: (() -> Unit)?,
     onEdit: ((ByteArray) -> ByteArray?) -> Unit
 ) {
@@ -118,13 +123,15 @@ fun UpdateHearingTestScreen(
                 return@Column
             }
             val settings = remember(data.toList()) { parseHearingAidSettingsResponse(data) }
+            if (!connected || readStatus != SettingsReadStatus.AVAILABLE || settings == null) {
+                Text(stringResource(settingsReadMessage(readStatus, connected)), style = MaterialTheme.typography.bodySmall)
+                return@Column
+            }
             val supported = hearingAidSettingsWritable(data)
             val writable = session > 0 && enabled && supported
             val instruction = when {
-                session <= 0 -> R.string.settings_connect_airpods
-                settings == null -> R.string.accommodations_waiting
                 !supported -> R.string.hearing_settings_read_only
-                !enabled -> R.string.accommodations_read_only
+                !writable -> R.string.accommodations_read_only
                 else -> R.string.hearing_test_value_instruction
             }
             Text(stringResource(instruction), style = MaterialTheme.typography.bodySmall, textAlign = TextAlign.Center)
@@ -163,11 +170,11 @@ fun UpdateHearingTestScreen(
                         textAlign = TextAlign.End,
                         style = MaterialTheme.typography.labelSmall
                     )
-                    HearingThresholdField(settings?.leftEQ?.get(index), session, revision, writable,
+                    HearingThresholdField(settings.leftEQ[index], session, revision, writable,
                         "${stringResource(R.string.left)} $freq", Modifier.weight(1f)) { value ->
                         onEdit { current -> updateHearingThreshold(current, index, true, value) }
                     }
-                    HearingThresholdField(settings?.rightEQ?.get(index), session, revision, writable,
+                    HearingThresholdField(settings.rightEQ[index], session, revision, writable,
                         "${stringResource(R.string.right)} $freq", Modifier.weight(1f)) { value ->
                         onEdit { current -> updateHearingThreshold(current, index, false, value) }
                     }
@@ -179,16 +186,15 @@ fun UpdateHearingTestScreen(
 }
 
 internal fun updateHearingThreshold(data: ByteArray, index: Int, left: Boolean, value: Float): ByteArray? {
-    if (index !in 0..7 || !value.isFinite() || value !in 0f..90f || !hearingAidSettingsWritable(data)) return null
+    if (index !in 0..7 || value !in hearingAidThresholdRange || !hearingAidSettingsWritable(data)) return null
     val current = parseHearingAidSettingsResponse(data) ?: return null
+    if ((if (left) current.leftEQ else current.rightEQ)[index] == value) return null
     val updated = if (left) current.copy(leftEQ = current.leftEQ.copyOf().also { it[index] = value })
         else current.copy(rightEQ = current.rightEQ.copyOf().also { it[index] = value })
     var result: ByteArray? = null
     sendHearingAidSettings(data, updated) { _, requested, _ -> result = requested }
     return result
 }
-
-private val thresholdText = Regex("(?:\\d+(?:[.,]\\d+)?|[.,]\\d+)")
 
 @Composable
 internal fun HearingThresholdField(value: Float?, session: Long, revision: Long, enabled: Boolean,
@@ -203,15 +209,16 @@ internal fun HearingThresholdField(value: Float?, session: Long, revision: Long,
     }
     fun settle() {
         if (!dirty) return
-        val parsed = text.trim().takeIf { thresholdText.matches(it) }?.replace(',', '.')
-            ?.toFloatOrNull()?.takeIf { it.isFinite() && it in 0f..90f }
+        val parsed = manualThreshold(text)
         dirty = false
         if (enabled && parsed != null && parsed != value) onCommit(parsed)
         else text = value?.toString().orEmpty()
     }
     OutlinedTextField(value = text, readOnly = !enabled, singleLine = true,
         onValueChange = { if (enabled) { text = it; dirty = true } },
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal, imeAction = ImeAction.Done),
+        // Decimal keyboards can omit the minus key.
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, autoCorrectEnabled = false,
+            imeAction = ImeAction.Done),
         keyboardActions = KeyboardActions(onDone = { settle(); focus.clearFocus() }),
         textStyle = MaterialTheme.typography.labelSmall,
         modifier = modifier.semantics { contentDescription = label }.onFocusChanged {

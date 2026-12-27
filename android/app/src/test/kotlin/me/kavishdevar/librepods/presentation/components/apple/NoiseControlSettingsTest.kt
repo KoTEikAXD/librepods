@@ -12,9 +12,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -29,6 +29,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import me.kavishdevar.librepods.presentation.design.DesignSystem
 import me.kavishdevar.librepods.presentation.design.LibrePodsTheme
@@ -135,6 +136,74 @@ class NoiseControlSettingsTest {
         compose.onNodeWithTag("noise-control-thumb").performTouchInput { moveBy(Offset(10f, 0f)); up() }
         settle()
         assertEquals("A report arriving during the drag cannot rearm its feedback", 2, feedback.size)
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.LEGACY)
+    @Test fun thumbAndDragFollowTheModeIconsInBothLayoutDirections() {
+        val layout = mutableStateOf(LayoutDirection.Ltr)
+        val mode = mutableStateOf(2)
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Apple) {
+                CompositionLocalProvider(LocalLayoutDirection provides layout.value) {
+                    NoiseControlSettings(Modifier.width(400.dp).height(64.dp),
+                        showOffListeningMode = true, showAdaptiveMode = false, noiseControlModeValue = mode.value,
+                        onNoiseControlModeChanged = { mode.value = it }, onAdaptiveStrengthChanged = {}, showLabels = false)
+                }
+            }
+        }
+        val thumb = compose.onNodeWithTag("noise-control-thumb")
+        fun checkMode(expected: Int) {
+            settle()
+            assertEquals(expected, mode.value)
+            val icon = compose.onNodeWithTag("noise-control-icon-$expected", useUnmergedTree = true)
+            assertEquals(icon.fetchSemanticsNode().boundsInRoot.center.x,
+                thumb.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.center.x, 1.5f)
+        }
+        for (dir in listOf(LayoutDirection.Ltr, LayoutDirection.Rtl)) {
+            compose.runOnIdle { layout.value = dir }
+            val towardAnc = Offset(if (dir == LayoutDirection.Rtl) -118f else 118f, 0f)
+            checkMode(2)
+            thumb.performTouchInput { swipe(center, center - towardAnc, durationMillis = 320) }
+            checkMode(3)
+            thumb.performTouchInput { swipe(center, center + towardAnc, durationMillis = 320) }
+            checkMode(2)
+        }
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.LEGACY)
+    @Test fun adaptiveTapsAndDragsFollowTheSameLogicalRangeInBothLayoutDirections() {
+        val layout = mutableStateOf(LayoutDirection.Ltr)
+        val strength = mutableStateOf(50)
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Apple) {
+                CompositionLocalProvider(LocalLayoutDirection provides layout.value) {
+                    NoiseControlSettings(Modifier.width(400.dp).height(64.dp),
+                        showOffListeningMode = false, noiseControlModeValue = 4,
+                        onNoiseControlModeChanged = { assertEquals(4, it) }, adaptiveStrength = strength.value,
+                        onAdaptiveStrengthChanged = { strength.value = it }, showLabels = false)
+                }
+            }
+        }
+        val adaptive = compose.onNodeWithContentDescription("Adaptive")
+        val thumb = compose.onNodeWithTag("noise-control-thumb")
+        for (dir in listOf(LayoutDirection.Ltr, LayoutDirection.Rtl)) {
+            compose.runOnIdle { layout.value = dir; strength.value = 50 }
+            settle()
+            val towardAnc = Offset(if (dir == LayoutDirection.Rtl) -64f else 64f, 0f)
+            adaptive.performTouchInput { click(center + towardAnc) }
+            settle()
+            assertEquals(90f, strength.value.toFloat(), 1f)
+            val high = thumbLeft()
+            adaptive.performTouchInput { click(center - towardAnc) }
+            settle()
+            assertEquals(10f, strength.value.toFloat(), 1f)
+            val low = thumbLeft()
+            assertEquals(2 * towardAnc.x, high - low, 2f)
+            thumb.performTouchInput { down(center); moveBy(towardAnc); up() }
+            settle()
+            assertTrue(strength.value > 30)
+            assertTrue((thumbLeft() - low) * towardAnc.x > 0)
+        }
     }
 
     @GraphicsMode(GraphicsMode.Mode.LEGACY)
@@ -430,7 +499,7 @@ class NoiseControlSettingsTest {
             }
         }
         settle()
-        val slider = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.SetProgress))
+        val slider = compose.onNodeWithContentDescription("Adaptive Audio")
         assertTrue(writes.isEmpty())
         assertEquals(70f, slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current, 0.01f)
         slider.performSemanticsAction(SemanticsActions.SetProgress) { it(85f) }
@@ -628,15 +697,41 @@ class NoiseControlSettingsTest {
         compose.runOnIdle { enabled.value = true }
         compose.onNodeWithTag("noise-control-thumb").performSemanticsAction(SemanticsActions.SetProgress) {
             assertTrue("Invalid accessibility values must be declined", !it(Float.NaN))
-            assertTrue("An unchanged progress action remains accepted", it(30f))
+            assertTrue("A rounded no-op must not write a setting", !it(30.4f))
             assertTrue("Unchanged progress cannot produce feedback", feedback.isEmpty())
             assertTrue("Valid out-of-range values must be clamped", it(150f))
         }
-        assertEquals(listOf(30, 100), strengths)
+        assertEquals(listOf(100), strengths)
         assertEquals(listOf(HapticFeedbackType.SegmentTick), feedback)
         compose.onNodeWithContentDescription("Noise Cancellation").performClick()
         assertEquals(listOf(2), modes)
         assertEquals(listOf(HapticFeedbackType.SegmentTick, HapticFeedbackType.SegmentTick), feedback)
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.LEGACY)
+    @Test fun hiddenModeReportsLeaveOtherSegmentsUnselectedButUsable() {
+        val mode = mutableStateOf(1)
+        val allowOff = mutableStateOf(false)
+        val writes = mutableListOf<Int>()
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Apple) {
+                NoiseControlSettings(modifier = Modifier.width(400.dp).height(64.dp),
+                    showOffListeningMode = allowOff.value, showAdaptiveMode = false,
+                    noiseControlModeValue = mode.value,
+                    onNoiseControlModeChanged = { writes += it; mode.value = it },
+                    onAdaptiveStrengthChanged = {}, showLabels = false)
+            }
+        }
+        settle()
+        compose.onNodeWithTag("noise-control-thumb").assertDoesNotExist()
+        compose.runOnIdle { mode.value = 4; allowOff.value = true }
+        settle()
+        compose.onNodeWithTag("noise-control-thumb").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Off").assertIsDisplayed().performClick()
+        settle()
+        compose.onNodeWithContentDescription("Off").assertIsSelected()
+        compose.onNodeWithTag("noise-control-thumb").assertIsDisplayed()
+        assertEquals(listOf(1), writes)
     }
 
     @GraphicsMode(GraphicsMode.Mode.LEGACY)

@@ -3,6 +3,7 @@
 #define AIRPODS_PACKETS_H
 
 #include <QByteArray>
+#include <QDeadlineTimer>
 #include <optional>
 #include <climits>
 
@@ -54,32 +55,6 @@ namespace AirPodsPackets
     namespace OneBudANCMode
     {
         using Type = BasicControlCommand<0x1B>;
-        static const QByteArray ENABLED = Type::ENABLED;
-        static const QByteArray DISABLED = Type::DISABLED;
-        static const QByteArray HEADER = Type::HEADER;
-        inline std::optional<bool> parseState(const QByteArray &data) { return Type::parseState(data); }
-    }
-
-    // Volume Swipe (partial - still needs custom interval function)
-    namespace VolumeSwipe
-    {
-        using Type = BasicControlCommand<0x25>;
-        static const QByteArray ENABLED = Type::ENABLED;
-        static const QByteArray DISABLED = Type::DISABLED;
-        static const QByteArray HEADER = Type::HEADER;
-        inline std::optional<bool> parseState(const QByteArray &data) { return Type::parseState(data); }
-
-        // Keep custom interval function
-        static QByteArray getIntervalPacket(quint8 interval)
-        {
-            return ControlCommand::createCommand(0x23, interval);
-        }
-    }
-
-    // Adaptive Volume Config
-    namespace AdaptiveVolume
-    {
-        using Type = BasicControlCommand<0x26>;
         static const QByteArray ENABLED = Type::ENABLED;
         static const QByteArray DISABLED = Type::DISABLED;
         static const QByteArray HEADER = Type::HEADER;
@@ -144,7 +119,43 @@ namespace AirPodsPackets
     {
         static const QByteArray HANDSHAKE = QByteArray::fromHex("00000400010002000000000000000000");
         static const QByteArray SET_SPECIFIC_FEATURES = QByteArray::fromHex("040004004d00d700000000000000");
-        static const QByteArray REQUEST_NOTIFICATIONS = QByteArray::fromHex("040004000f00ffffffffff");
+        static const QByteArray REQUEST_NOTIFICATIONS = QByteArray::fromHex("040004000f00ffffffff");
+        static const QByteArray CLOSE_RESPONSE = QByteArray::fromHex("030004000000");
+
+        // A service-4 session can end while the Bluetooth socket stays connected.
+        class SettingsService {
+        public:
+            enum Action { Ignore, Accepted, Report, Close, ReplyAndClose };
+
+            bool ready() const { return state == Active; }
+            void start(QDeadlineTimer deadline) { handshakeDeadline = deadline; }
+            Action receive(const QByteArray &data)
+            {
+                if (state == Closed) return Ignore;
+                if (data.size() == 6 && data.startsWith(QByteArray::fromHex("02000400"))) {
+                    // The last word is opaque. It is never echoed in the response.
+                    const auto action = ready() ? ReplyAndClose : Close;
+                    state = Closed;
+                    return action;
+                }
+                if (data.startsWith(QByteArray::fromHex("01000400"))) {
+                    if (ready()) return Ignore;
+                    if (handshakeDeadline.hasExpired() || data.size() != 18 ||
+                        !data.startsWith(QByteArray::fromHex("0100040000000100")) ||
+                        (data[8] != 2 && data[8] != 3) || data[9] != 0) {
+                        state = Closed;
+                        return Close;
+                    }
+                    state = Active;
+                    return Accepted;
+                }
+                return ready() && data.startsWith(QByteArray::fromHex("04000400")) ? Report : Ignore;
+            }
+
+        private:
+            enum { Opening, Active, Closed } state = Opening;
+            QDeadlineTimer handshakeDeadline;
+        };
     }
 
     // Adaptive Noise Packets
@@ -226,8 +237,7 @@ namespace AirPodsPackets
     {
         static const QByteArray EAR_DETECTION = QByteArray::fromHex("040004000600");
         static const QByteArray BATTERY_STATUS = QByteArray::fromHex("040004000400");
-        static const QByteArray METADATA = QByteArray::fromHex("040004001d");
-        static const QByteArray HANDSHAKE_ACK = QByteArray::fromHex("01000400");
+        static const QByteArray METADATA = QByteArray::fromHex("040004001d00");
         static const QByteArray FEATURES_ACK = QByteArray::fromHex("040004002b00"); // Note: Only tested with airpods pro 2
     }
 }

@@ -198,7 +198,7 @@
     <string name="permissions_required">The following permissions are required to use the app. Please grant them to continue.</string>
     <string name="shake_your_head_or_nod">Shake your head or nod!</string>
     <string name="troubleshooting_steps">Troubleshooting Steps</string>
-    <string name="hearing_test_value_instruction">Enter a threshold from 0 to 90 dB HL. Tapping Done or leaving a field sends that change to your AirPods.</string>
+    <string name="hearing_test_value_instruction">Enter a threshold from −10 to 90 dB HL. Tapping Done or leaving a field sends that change to your AirPods.</string>
     <string name="about">About</string>
     <string name="model_name">Model Name</string>
     <string name="model_number">Model Number</string>
@@ -295,7 +295,8 @@
     <string name="one_second">1 second</string>
     <string name="one_minute">1 minute</string>
     <string name="permission_healthconnect">Write heart rate to Health Connect</string>
-    <string name="permission_description_healthconnect">Allows the app to write heart rate data to Android\'s Health Connect platform.</string>
+    <string name="permission_description_healthconnect">Save new readings and their timestamps while monitoring. Live readings and alerts work without this permission.</string>
+    <string name="privacy_healthconnect">With your permission, LibrePods writes new heart rate readings and their timestamps to Health Connect while monitoring. It does not read Health Connect records or send missed readings later. You can revoke access in Health Connect and still use live readings and alerts.</string>
     <string name="required_permissions">Required Permissions</string>
     <string name="bluetooth">Bluetooth</string>
     <string name="permission_description_bluetooth">Required to communicate with AirPods.</string>
@@ -306,11 +307,10 @@
     <string name="permission_overlay">Display over other apps</string>
     <string name="permission_description_overlay">Show popups when AirPods are nearby or audio switches to them.</string>
     <string name="swipe_anywhere_to_go_back">Swipe from the left edge to go back</string>
-    <string name="use_highest_refresh_rate">Use highest refresh rate available</string>
     <string name="debug_mode_description">Shows extra information and settings.</string>
     <string name="interaction">Interaction</string>
     <string name="heart_rate_monitoring">Heart Rate Monitoring</string>
-    <string name="hrm_alert_description">Sends a notification when your heart rate is above the threshold. Consumes more battery.</string>
+    <string name="hrm_alert_description">Turning on alerts starts monitoring and uses more battery. Allow notifications to get an alert above the threshold. Tap pause to stop monitoring.</string>
     <string name="heart_rate_alert">Heart rate alert</string>
     <string name="heart_rate_alert_threshold">Alert threshold</string>
     <string name="call_rejected">Call rejected</string>
@@ -322,7 +322,7 @@
     <string name="high_heart_rate_notification_text">Your heart rate is above the set threshold. (currently: %d bpm)</string>
     <string name="high_heart_rate">High heart rate</string>
     <string name="hrm_alert_warning">This alert does not currently account for exercise or physical activity. It is for informational purposes only and is not intended as medical advice.</string>
-    <string name="heart_rate_alerts_disabled_warning">Alerts have been disabled until reconnection or re-enabling heart rate monitoring.</string>
+    <string name="heart_rate_alerts_disabled_warning">Start heart rate monitoring to receive alerts.</string>
     <string name="differentiate_without_color">Differentiate without color</string>
     <string name="fon">Font</string>
     <string name="font">Font</string>

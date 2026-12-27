@@ -435,7 +435,7 @@ class RecordingScreenTest {
         val socket = Shadow.newInstanceOf(BluetoothSocket::class.java).apply { connect() }
         sockets += socket
         AACPManager::class.java.getDeclaredField("socket").apply { isAccessible = true }.set(device.aacp, socket)
-        return ExperimentalAudioController(context, device) {}.also { controllers += it }
+        return ExperimentalAudioController(context, device, callActive = { false }) {}.also { controllers += it }
     }
 
     @Suppress("UNCHECKED_CAST")

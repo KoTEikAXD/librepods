@@ -28,6 +28,7 @@ import android.os.BatteryManager
 import android.view.View
 import android.widget.RemoteViews
 import me.kavishdevar.librepods.R
+import me.kavishdevar.librepods.core.R as CoreR
 import me.kavishdevar.librepods.core.devices.Battery
 import me.kavishdevar.librepods.core.devices.BatteryComponent
 import me.kavishdevar.librepods.core.devices.hasSameDisplayValues
@@ -65,14 +66,22 @@ class BatteryWidget : AppWidgetProvider() {
                     setViewVisibility(icon, if (percent != null && charging) View.VISIBLE else View.GONE)
                 }
 
-                fun earbud(component: BatteryComponent, label: Int, bar: Int, icon: Int) {
+                fun displayComponent(component: BatteryComponent, label: Int, bar: Int, icon: Int) {
                     val reading = battery.displayReading(component)?.takeIf { it.present }
                     display(label, bar, icon, reading?.level, reading?.status?.isChargingOrManaged == true)
                 }
 
-                earbud(BatteryComponent.LEFT, R.id.left_battery_widget, R.id.left_battery_progress, R.id.left_charging_icon)
-                earbud(BatteryComponent.RIGHT, R.id.right_battery_widget, R.id.right_battery_progress, R.id.right_charging_icon)
-                earbud(BatteryComponent.CASE, R.id.case_battery_widget, R.id.case_battery_progress, R.id.case_charging_icon)
+                // The launcher can reuse the previous layout when the connected pair changes.
+                val headset = battery.singleOrNull()?.component == BatteryComponent.HEADSET
+                setImageViewResource(R.id.primary_battery_widget_icon,
+                    if (headset) CoreR.drawable.img_airpods_max_1_dark_grey else R.drawable.airpods_pro_left_notification)
+                val extraColumns = if (headset) View.GONE else View.VISIBLE
+                setViewVisibility(R.id.right_battery_widget_container, extraColumns)
+                setViewVisibility(R.id.case_battery_widget_container, extraColumns)
+                displayComponent(if (headset) BatteryComponent.HEADSET else BatteryComponent.LEFT,
+                    R.id.left_battery_widget, R.id.left_battery_progress, R.id.left_charging_icon)
+                displayComponent(BatteryComponent.RIGHT, R.id.right_battery_widget, R.id.right_battery_progress, R.id.right_charging_icon)
+                displayComponent(BatteryComponent.CASE, R.id.case_battery_widget, R.id.case_battery_progress, R.id.case_charging_icon)
                 val showPhone = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
                     .getBoolean("show_phone_battery_in_widget", false)
                 setViewVisibility(R.id.phone_battery_widget_container, if (showPhone) View.VISIBLE else View.GONE)

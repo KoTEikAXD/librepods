@@ -16,7 +16,7 @@ import kotlin.math.sin
 import kotlinx.coroutines.*
 import me.kavishdevar.librepods.BuildConfig
 
-/** Fixed out-of-ear signals only. No user audio, sensor commands, profile or volume changes. */
+/** The observer run is out-of-ear only. The private listening check shares just the pulse generator. */
 internal object HearingBench {
     private const val TAG = "LibrePodsMeter"
     private const val RATE = 48000
@@ -28,7 +28,7 @@ internal object HearingBench {
     internal fun pulses(index: Int): FloatArray {
         require(index in 0..2)
         val right = index == 2
-        return train(if (right) 6000 else 2000, right, listOf(-66.0, -104.668527, -109.75)[index],
+        return train(if (right) 6000.0 else 2000.0, right, listOf(-66.0, -104.668527, -109.75)[index],
             if (right) 0 else 239)
     }
 
@@ -36,16 +36,25 @@ internal object HearingBench {
     internal fun sweepPulses(trial: Int): FloatArray {
         require(trial in sweepTrials)
         val index = trial - sweepTrials.first
-        return train(bands[index / 2], index % 2 == 1, -66.0, 0)
+        return train(bands[index / 2].toDouble(), index % 2 == 1, -66.0, 0)
     }
 
-    private fun train(hz: Int, right: Boolean, peakDbfs: Double, offset: Int): FloatArray {
+    internal fun listeningTrain(hz: Int, right: Boolean, peakDbfs: Double) =
+        listeningTrain(hz.toDouble(), right, peakDbfs)
+
+    internal fun listeningTrain(hz: Double, right: Boolean, peakDbfs: Double): FloatArray {
+        require(hz in 250.0..8000.0 && peakDbfs in -84.0..-43.0)
+        return train(hz, right, peakDbfs, 0)
+    }
+
+    private fun train(hz: Double, right: Boolean, peakDbfs: Double, offset: Int): FloatArray {
         val peak = 10.0.pow(peakDbfs / 20)
         val samples = FloatArray(180 * BLOCK)
         repeat(3) { burst ->
             for (p in 1 until 9600 + 1681) {
                 val i = 4800 + burst * 19200 + p - 1
                 val ramp = minOf(p, 1681, 9600 + 1681 - p) / 1681.0
+                // The oscillator keeps its phase through the lead-in and both silent gaps.
                 samples[2 * (i + offset) + (if (right) 1 else 0)] =
                     (peak * ramp * sin(2 * PI * hz * (i + 1) / RATE)).toFloat()
             }

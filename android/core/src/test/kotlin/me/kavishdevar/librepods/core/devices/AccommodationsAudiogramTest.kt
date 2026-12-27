@@ -40,7 +40,7 @@ class AccommodationsAudiogramTest {
         for (size in listOf(0, 100, 103, 105)) assertNull(AccommodationsAudiogram.parse(valid.copyOf(size), 7))
         for ((offset, value) in listOf(0 to 1, 1 to 0, 2 to 0, 3 to 1))
             assertNull(AccommodationsAudiogram.parse(valid.copyOf().also { it[offset] = value.toByte() }, 7))
-        for ((offset, value) in listOf(4 to -1f, 52 to 91f, 36 to 2f, 40 to 2f, 44 to 0.5f,
+        for ((offset, value) in listOf(4 to -11f, 52 to 91f, 36 to 2f, 40 to 2f, 44 to 0.5f,
             48 to -1f, 84 to Float.NaN, 88 to Float.POSITIVE_INFINITY, 92 to 0.5f, 96 to 2f, 100 to 2f)) {
             val invalid = valid.copyOf()
             ByteBuffer.wrap(invalid).order(ByteOrder.LITTLE_ENDIAN).putFloat(offset, value)
@@ -48,6 +48,19 @@ class AccommodationsAudiogramTest {
         }
         assertNull(AccommodationsAudiogram.parse(valid, 0))
         assertNotNull(AccommodationsAudiogram.parse(valid.copyOf().also { it[2] = 0x64 }, 7))
+    }
+
+    @Test fun signedSourceIsPreservedWhenDerivingLegacyCurvesWithinTheirOwnRange() {
+        val source = clinical()
+        val data = ByteBuffer.wrap(source).order(ByteOrder.LITTLE_ENDIAN)
+        data.putFloat(4, -10f).putFloat(52, 14f)
+        val saved = source.copyOf()
+        val curves = AccommodationsAudiogram.parse(source, 7)!!.curves()
+        val pme = ByteBuffer.wrap(curves).order(ByteOrder.LITTLE_ENDIAN)
+        repeat(4) { assertEquals(2f, pme.getFloat(it * 32), 0f) }
+        assertArrayEquals(saved, source)
+        data.putFloat(52, 9f)
+        assertNull(AccommodationsAudiogram.parse(source, 7))
     }
 
     @Test fun personalClassificationRequiresExactCurvesAndTheCurrentValidatedSourceSession() {

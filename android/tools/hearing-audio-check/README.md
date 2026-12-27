@@ -23,7 +23,7 @@ cmake -S . -B build/arm64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build/arm64 --target hearing_audio_check --parallel 4
 
 cmake -S . -B build/host -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build/host --target hearing_audio_check seal_observer_test --parallel 4
+cmake --build build/host --parallel 4
 ctest --test-dir build/host --output-on-failure
 python3 -B test_check.py
 ```
@@ -129,17 +129,33 @@ ratio for the opposite channel. A failed waveform check exits with code 1.
 | 2 | Quiet 6 kHz tone | 6 kHz tone, 0.25 peak |
 | 3 | Quiet 6 kHz tone | Deterministic noise, 0.25 peak |
 | 4 | Quiet deterministic noise | 1,370 Hz tone, 0.25 peak |
-| 5 | Quiet 1, 4 or 8 kHz tone | Deterministic noise, 0.9 peak |
+| 5 | Quiet 1, 4 or 8 kHz tone, plus 7.5 and 7.85 kHz for ordinary music | Deterministic noise, 0.9 peak |
 
 With one strong channel, a shared stereo scale can round all linear masking
 thresholds in the quieter channel to zero. FDK then applies its log threshold
 floor of 2⁻³³. The private Q31 build allows 2⁻⁴⁵ only for that channel when
 its energy is still measurable and both spectra occupy fewer than half the
-active bands. With broadband sound on the other channel, a quiet tone can
-use a smaller correction to 2⁻⁴¹. This applies only to weak peaks in bands
-ending at or below 8 kHz. Silence and diffuse quiet noise keep the usual
-allocation. Both initializers share this rule at the tested preset. The
-separate per-encoder PCM threshold change still requires `--precision`.
+active bands. Silence and diffuse quiet noise keep the usual allocation.
+Both initializers share this rule at the tested preset. The separate
+per-encoder PCM threshold change still requires `--precision`.
+
+With broadband sound on the other channel, ordinary music uses a 2⁻⁴¹
+floor for weak peaks in bands starting below 8 kHz. It also requests
+24 dB of separation between the peak and the adaptive threshold. When a
+tone straddles a band boundary, adjacent bands within 21 dB of the peak
+can qualify. A separate gain limit applies to a lone unit coefficient.
+The precision encoder keeps its original thresholds. The −110 dBFS
+checks at 7.5 and 7.85 kHz require all three pulse centers,
+positive correlation and more than 1 dB signal-to-error ratio.
+
+The music check also runs a continuous −100, −105 and −110 dBFS sequence
+in each channel at 1,000, 2,300, 7,500, 7,750, 7,800, 7,850, 8,000
+and 8,050 Hz. Each step uses the same seeded noise as the Windows test.
+Restarting the encoder between steps hid a reversal at 8,050 Hz.
+The check measures the middle 100 ms,
+requires each tone within 1 dB of its input and checks waveform error in
+both channels. It reports 8,050 Hz levels and any failures on stderr,
+preserving the CSV format.
 
 Mix 5 checks that the 1 kHz tone stays within 1 dB of its input at each of
 −90, −95 and −100 dBFS. This catches reversed level steps. At −100 dBFS all
@@ -204,6 +220,9 @@ route unconfirmed. This summary cannot identify the peer, negotiated codec,
 effective per-stream attenuation or actual sample values.
 
 ## Private Pixel path
+
+For the in-ear experiment, follow the [relative listening comparison](relative/README.md).
+The encoder checks below are separate and run with both buds on the table.
 
 The Android app has a separate, opt-in measurement path. Build with
 `-PpixelHearingBench=true` on a private ARM64 PCM32 build with the seal

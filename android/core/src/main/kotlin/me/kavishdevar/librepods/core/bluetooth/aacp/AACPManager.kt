@@ -40,6 +40,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import me.kavishdevar.librepods.core.bluetooth.MacAddress
 import me.kavishdevar.librepods.core.bluetooth.aacp.packet.AACPPacket
 import me.kavishdevar.librepods.core.bluetooth.aacp.packet.AACPPacketType
 import me.kavishdevar.librepods.core.bluetooth.aacp.packet.AudioSourcePacket
@@ -92,10 +93,11 @@ import me.kavishdevar.librepods.core.devices.currentBudLevels
 import me.kavishdevar.librepods.core.devices.cachedControlStates
 import me.kavishdevar.librepods.core.devices.withAudioRoute
 import me.kavishdevar.librepods.core.devices.withControlReport
-import me.kavishdevar.librepods.core.devices.confirmedGainSwipe
+import me.kavishdevar.librepods.core.devices.selectedGainSwipe
 import me.kavishdevar.librepods.core.devices.withControlRequest
 import me.kavishdevar.librepods.core.devices.mergeBatteryReports
 import me.kavishdevar.librepods.core.devices.bothBudsInCase
+import me.kavishdevar.librepods.core.devices.wearingBothForFit
 import me.kavishdevar.librepods.core.devices.normalizedControl
 import me.kavishdevar.librepods.core.devices.listeningMode
 import me.kavishdevar.librepods.core.devices.offListeningModeAvailable
@@ -105,6 +107,7 @@ import java.nio.ByteOrder
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.ConcurrentHashMap
 import java.util.function.LongSupplier
 import kotlin.time.Clock
@@ -114,6 +117,12 @@ import kotlin.time.Duration.Companion.seconds
 
 internal fun AppleMetadata.supportsDirectedMotion(shortMotionPublished: Boolean) =
     shortMotionPublished && supportsDirectedMotionFirmware
+
+internal fun localStemHost(raw: String?): MacAddress? {
+    val value = raw?.uppercase() ?: return null
+    if (value == "02:00:00:00:00:00" || value == "00:00:00:00:00:00" || value == "FF:FF:FF:FF:FF:FF") return null
+    return runCatching { MacAddress(value) }.getOrNull()
+}
 
 // Swap notifications do not say which bud took over. Keep the ear parser's last
 // mapping, but expose a primary hint only after another explicit role report.
@@ -133,6 +142,13 @@ internal fun AppleState.withBudRole(packet: AACPPacket?): AppleState {
     )
 }
 
+// Removing and replacing a tip can happen between two observations of the state flow.
+internal fun AppleState.withWearReport(packet: EarDetectionResponsePacket): AppleState {
+    val next = copy(componentState = packet.componentStates, liveWearReport = true, aacpPackets = aacpPackets + packet)
+    return if (wearingBothForFit() && !next.wearingBothForFit())
+        next.copy(guidedWearGeneration = guidedWearGeneration + 1) else next
+}
+
 class AACPManager(private val device: AppleDevice,
     private val socketFactory: () -> BluetoothSocket = {
         device.createSocket(ParcelUuid.fromString("74ec2172-0bad-4d01-8f77-997b2be0722a"), 4097)
@@ -148,6 +164,11 @@ class AACPManager(private val device: AppleDevice,
     private var uiWriter: UiWriter? = null
     private val connectLock = java.util.concurrent.locks.ReentrantLock()
     private val connectionEpoch = AtomicLong()
+    // Held only for this socket. On ordinary Android builds the address is redacted.
+    private var localStemAddress: MacAddress? = null
+    @android.annotation.SuppressLint("HardwareIds", "MissingPermission")
+    private fun captureLocalStemHost() = localStemHost(runCatching { device.bluetoothAdapter.address }.getOrNull())
+
     private var hostClockEpoch: Long? = null
     private val chargeToFullBusy = AtomicBoolean()
     private val lastChargeToFullRequest = MutableStateFlow<ChargeToFullResult?>(null)
@@ -174,9 +195,18 @@ class AACPManager(private val device: AppleDevice,
         @Volatile var expiresAt = Long.MAX_VALUE
     }
     private val listeningModeWrites = mutableListOf<ListeningModeWrite>()
+    private val acousticModes = AcousticModeReports(SystemClock::elapsedRealtime)
     private val listeningModeWriteOrder = AtomicLong()
+    private var publishedListeningModeOrder = 0L
     private var eqTimeout: Job? = null
-    @Volatile var microphonePacketCallback: ((BluetoothSocket, ByteArray, Long) -> Unit)? = null
+    private val microphoneCallback = AtomicReference<((BluetoothSocket, ByteArray, Long) -> Unit)?>()
+    var microphonePacketCallback: ((BluetoothSocket, ByteArray, Long) -> Unit)?
+        get() = microphoneCallback.get()
+        set(value) { microphoneCallback.set(value) }
+
+    fun releaseMicrophonePacketCallback(callback: (BluetoothSocket, ByteArray, Long) -> Unit) {
+        microphoneCallback.compareAndSet(callback, null)
+    }
     @Volatile var shortMotionPublished: (() -> Boolean)? = null
     @Volatile private var firmwareProbe: Pair<BluetoothSocket, FirmwareOfferProbe>? = null
     val firmwareHistory by lazy { FirmwareUpdateHistory(device.context, device.macAddress.value) }
@@ -243,8 +273,14 @@ class AACPManager(private val device: AppleDevice,
     }
     @Volatile private var firmwareRouteChangedAt = 0L
     private var nextFirmwareAsset = 1
-    @Volatile private var microphoneRequested: BluetoothSocket? = null
-    fun isMicrophoneRequested(): Boolean = microphoneRequested != null
+    /** One identity per Start, including across controller replacement on the same socket. */
+    class MicrophoneStream
+    private class MicrophoneRequest(val owner: MicrophoneStream?) {
+        @Volatile var active = true
+    }
+    @Volatile private var microphoneRequest: MicrophoneRequest? = null
+    fun isMicrophoneRequested(): Boolean = microphoneRequest?.active == true
+    fun ownsMicrophoneStream(owner: MicrophoneStream): Boolean = microphoneRequest?.owner === owner
 
     @android.annotation.SuppressLint("MissingPermission")
     suspend fun probeFirmwareOffer(offer: FirmwareOffer, expected: BluetoothSocket): FirmwareOfferResult = withContext(Dispatchers.IO) {
@@ -301,9 +337,33 @@ class AACPManager(private val device: AppleDevice,
         log = { Log.i("LibrePodsFit", it) },
     )
 
+    internal suspend fun <T> duringAcousticCheck(
+        expected: BluetoothSocket, verifiedRoom: ((T) -> Boolean)? = null, block: suspend () -> T,
+    ): T? {
+        val token = synchronized(this) {
+            if (captureSettingsSocket() !== expected) return null
+            val state = device.state.value
+            val id = ControlCommandIdentifier.LISTENING_MODE
+            val baseline = state.controlStates[id]?.singleOrNull()?.toInt()?.takeIf { id in state.liveControlReports }
+            acousticModes.begin(baseline)
+        }
+        var verified = false
+        try {
+            return block().also { verified = verifiedRoom?.invoke(it) == true }
+        } finally {
+            synchronized(this) { acousticModes.finish(token, if (verifiedRoom == null) null else verified) }
+        }
+    }
+
+    @Synchronized
+    internal fun matchesTestMode(live: AppleState): Boolean {
+        val value = live.controlStates[ControlCommandIdentifier.LISTENING_MODE] ?: return false
+        return live.quietListeningModeReport?.value === value && acousticModes.matches(value.singleOrNull()?.toInt() ?: return false)
+    }
+
     /** Start playback promptly on ACK. The caller owns playback cleanup on every exit. */
     internal suspend fun runEarTipFit(expected: BluetoothSocket, onStarted: suspend () -> Unit): EarTipFit.Result? =
-        withContext(Dispatchers.IO) { earTipFit.run(expected, onStarted) }
+        withContext(Dispatchers.IO) { duringAcousticCheck(expected) { earTipFit.run(expected, onStarted) } }
 
     /** Blocking transport operation. The caller captures its UI session before dispatching to IO. */
     fun requestChargeToFull(expectedSession: Long): ChargeToFullResult {
@@ -421,6 +481,7 @@ class AACPManager(private val device: AppleDevice,
     @Volatile private var motionSourceTiming = MotionSourceTiming()
     private val sourceClockNanos = LongSupplier { SystemClock.elapsedRealtimeNanos() }
     @Volatile private var motionOwners = MotionOwners()
+    @Volatile private var heartRateRequested = false
     private val legacyMotionOwner = Any()
     val contextTimeline = ContextTimeline()
     val stemProbe: StemProbe? get() = rtBuddyManager?.stemProbe
@@ -554,7 +615,9 @@ class AACPManager(private val device: AppleDevice,
             },
             onHeartRate = { report ->
                 publishForTransport(this, expected, ::captureAudioSocket) {
-                    device.updateState { it.copy(currentHeartRate = HeartRateSample(report.bpm, Clock.System.now())) }
+                    if (heartRateRequested) device.updateState {
+                        it.copy(hrmState = BuddyState.ACTIVE, currentHeartRate = HeartRateSample(report.bpm, Clock.System.now()))
+                    }
                 }
             },
             onMotionState = { state ->
@@ -567,8 +630,10 @@ class AACPManager(private val device: AppleDevice,
                 }
             },
             onHeartRateState = { state ->
-                publishForTransport(this, expected, ::captureAudioSocket) {
-                    device.updateState { it.copy(hrmState = state, currentHeartRate = if (state == BuddyState.ACTIVE) it.currentHeartRate else null) }
+                // Publish ACTIVE with the validated sample in one state update.
+                if (state != BuddyState.ACTIVE) publishForTransport(this, expected, ::captureAudioSocket) {
+                    if (state == BuddyState.INACTIVE) clearHeartRateRequest()
+                    else device.updateState { it.copy(hrmState = state, currentHeartRate = null) }
                 }
             },
             remoteAllowed = { device.metadata.value.model == AirPodsModel.AIRPODS_3 },
@@ -945,7 +1010,6 @@ class AACPManager(private val device: AppleDevice,
         if (!connectLock.tryLock(10, java.util.concurrent.TimeUnit.SECONDS)) return false
         try {
             val sensorState = device.state.value
-            val heartWanted = sensorState.hrmState != BuddyState.INACTIVE
             val trial = request.discovery
             if (!stillCurrent()) return false
             if ((trial != null || request.reopenStems) &&
@@ -995,7 +1059,7 @@ class AACPManager(private val device: AppleDevice,
             }
             // The captured manager only writes to its captured replacement socket.
             sensors.reconcileHeadTracking()
-            if (heartWanted) sensors.setHeartRateEnabled(true)
+            reconcileHeartRate(sensors)
             val current = !request.cancelled && request.epoch == connectionEpoch.get() && stillCurrent() && captureAudioSocket() != null
             if (!current) cancelControlSessionRefresh(request)
             return current
@@ -1050,6 +1114,7 @@ class AACPManager(private val device: AppleDevice,
                 val retired = socket to rtBuddyManager
                 finalFitStop = earTipFit.retire(socket)
                 if (hearingRefresh == null) {
+                    heartRateRequested = false
                     motionOwners.clear()
                     motionOwners = MotionOwners()
                 }
@@ -1100,6 +1165,8 @@ class AACPManager(private val device: AppleDevice,
 
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             val sourceTiming = MotionSourceTiming()
+            // Resolve once outside the manager lock and the packet reader. No permission request.
+            val adapterHost = captureLocalStemHost()
             val allowed = stillCurrent()
             val published = synchronized(this) {
                 if (this.socket !== socket || pendingConnect !== pending || pending.cancelled ||
@@ -1108,16 +1175,26 @@ class AACPManager(private val device: AppleDevice,
                     connectionScope?.cancel()
                     connectionScope = scope
                     // A physically closed socket can be replaced before its reader retires it.
-                    // That reader no longer owns the transport, so advance its epoch here.
-                    val epoch = if (previous.first != null) connectionEpoch.incrementAndGet() else requestEpoch
+                    // Its reader can no longer retire the old settings or expire outstanding edits.
+                    val replacing = previous.first != null
+                    val epoch = if (replacing) {
+                        retireControlJobs()
+                        connectionEpoch.incrementAndGet()
+                    } else requestEpoch
                     pendingConnect = null
                     hostClockEpoch = null
+                    localStemAddress = adapterHost
                     settingsStartup = null
-                    device.updateState { it.copy(capabilities = emptySet(), customEqReported = false, hearingModes = hearingStateAfterRefresh(hearingRefresh), controlSession = epoch + 1, accommodationsRequest = accommodationsStateAfterRefresh(hearingRefresh), budRoleRaw = emptyList(), caseInfo = null,
-                        battery = if (previous.first == null) it.battery else batteryAfterDisconnect(it.battery, preserveReports = true),
-                        liveFirmwareMetadata = null, hearingAidData = byteArrayOf(), transparencyData = byteArrayOf(),
-                        hearingAidReadStatus = SettingsReadStatus.WAITING, transparencyReadStatus = SettingsReadStatus.WAITING,
-                        loudSoundReductionReadStatus = SettingsReadStatus.WAITING) }
+                    device.updateState {
+                        val state = if (replacing) it.retireControlReports(preserveControlState = true) else it
+                        state.copy(capabilities = emptySet(), customEqReported = false, hearingModes = hearingStateAfterRefresh(hearingRefresh),
+                            controlSession = epoch + 1, accommodationsRequest = accommodationsStateAfterRefresh(hearingRefresh),
+                            budRoleRaw = emptyList(), caseInfo = null,
+                            battery = if (replacing) batteryAfterDisconnect(it.battery, preserveReports = true) else it.battery,
+                            liveFirmwareMetadata = null, hearingAidData = byteArrayOf(), transparencyData = byteArrayOf(),
+                            hearingAidReadStatus = SettingsReadStatus.WAITING, transparencyReadStatus = SettingsReadStatus.WAITING,
+                            loudSoundReductionReadStatus = SettingsReadStatus.WAITING)
+                    }
                     motionSourceTiming = sourceTiming
                     rtBuddyManager = createSensorSession(socket, sourceTiming)
                     true
@@ -1373,14 +1450,17 @@ class AACPManager(private val device: AppleDevice,
                     Log.d(TAG, "Received control command: ${controlCommand.identifier}")
 
                 publishForTransport(this, sourceSocket, ::captureAudioSocket) {
+                    var quietTest = false
                     val modeWrite = if (controlCommand.identifier == ControlCommandIdentifier.LISTENING_MODE) {
                         val value = normalizedControl(controlCommand.value)
+                        if (value.size != 1 || value[0].toInt() !in 1..4) return
                         listeningModeWrites.removeAll { it.expiresAt <= SystemClock.elapsedRealtime() }
                         val request = listeningModeWrites.filter { it.order > 0 && it.value.contentEquals(value) }
                             .minByOrNull { it.order }
+                        quietTest = acousticModes.quiet(value[0].toInt(), requested = request != null)
                         // A fresh independent report retires old intentions; only this exact echo stays quiet.
                         listeningModeWrites.removeAll { it.order > 0 && (request == null || it.order <= request.order) }
-                        if (request == null && value.size == 1 && value[0].toInt() in 1..3)
+                        if (request == null && value[0].toInt() in 1..3)
                             synchronized(uiLock) { uiWriter?.retireStrength() }
                         request
                     } else null
@@ -1389,10 +1469,23 @@ class AACPManager(private val device: AppleDevice,
                             when (controlCommand.identifier) {
                                 ControlCommandIdentifier.OWNS_CONNECTION -> state.copy(owns = controlCommand.value[0] == 0x01.toByte())
                                 ControlCommandIdentifier.LISTENING_MODE -> {
-                                    val value = state.controlStates[controlCommand.identifier]
-                                    state.copy(quietListeningModeReport = modeWrite?.takeIf { it.quiet }?.let {
-                                        QuietListeningModeReport(requireNotNull(value), it.written)
-                                    })
+                                    val id = controlCommand.identifier
+                                    val value = state.controlStates.getValue(id)
+                                    // An older echo must not undo the latest slider choice, even on a repeated crossing.
+                                    val pending = it.requestedControls[id]
+                                    val keepPending = modeWrite != null && pending != null &&
+                                        listeningModeWrites.any { write -> write.order > 0 && write.value.contentEquals(pending) }
+                                    state.copy(
+                                        requestedControls = if (keepPending) it.requestedControls else state.requestedControls - id,
+                                        lastListeningModeRequest = state.lastListeningModeRequest?.takeIf {
+                                            modeWrite != null || it.contentEquals(value)
+                                        },
+                                        quietListeningModeReport = when {
+                                            modeWrite?.quiet == true -> QuietListeningModeReport(value, modeWrite.written)
+                                            quietTest -> QuietListeningModeReport(value, CompletableDeferred(true))
+                                            else -> null
+                                        },
+                                    )
                                 }
                                 else -> state
                             }
@@ -1417,19 +1510,15 @@ class AACPManager(private val device: AppleDevice,
                     val earDetectionResponsePacket = EarDetectionResponsePacket.parse(packet, device.state.value.leftIsPrimary)
                     val inCase = earDetectionResponsePacket.componentStates.bothBudsInCase()
                     rtBuddyManager?.setStemInCase(inCase)
-                    device.updateState {
-                        it.copy(
-                            componentState = earDetectionResponsePacket.componentStates,
-                            liveWearReport = true,
-                            aacpPackets = it.aacpPackets + earDetectionResponsePacket
-                        )
-                    }
+                    device.updateState { it.withWearReport(earDetectionResponsePacket) }
                     if (inCase) {
+                        heartRateRequested = false
                         motionOwners.clear()
                         sensorsInCase = rtBuddyManager
                     }
                 }
                 sensorsInCase?.reconcileHeadTracking()
+                sensorsInCase?.let(::reconcileHeartRate)
             }
 
             MessageOpcode.CONVERSATION_AWARENESS -> {
@@ -1442,11 +1531,14 @@ class AACPManager(private val device: AppleDevice,
                 var activity: AppleEvent.ConversationAwareness? = null
                 publishForTransport(this, sourceSocket, ::captureAudioSocket) {
                     val state = device.state.value
-                    if (state.localControlPermitted) {
+                    state.wearMediaGeneration?.let { generation ->
                         eventScope = connectionScope
                         activity = AppleEvent.ConversationAwareness(stage, sourceSocket,
-                            state.controlSession, state.stemOwnerGeneration)
+                            state.controlSession, generation)
                     }
+                    // A tentative start must neither clear ongoing speech nor count as a
+                    // new phrase in the fit and hearing checks. Only the event needs it.
+                    if (stage == 12) return@publishForTransport
                     device.updateState {
                         it.copy(
                             conversationAwarenessState = stage,
@@ -1499,7 +1591,8 @@ class AACPManager(private val device: AppleDevice,
 
                     publishForTransport(this, sourceSocket, ::captureAudioSocket) {
                         device.updateState {
-                            it.withAudioRoute(source = packet.audioSource).copy(aacpPackets = it.aacpPackets + packet)
+                            it.withAudioRoute(source = packet.audioSource, localHost = localStemAddress)
+                                .copy(aacpPackets = it.aacpPackets + packet)
                         }
                         if (!device.state.value.localControlPermitted) {
                             device.audioDiagnostics.playback.clear()
@@ -1522,7 +1615,8 @@ class AACPManager(private val device: AppleDevice,
 
                     publishForTransport(this, sourceSocket, ::captureAudioSocket) {
                         device.updateState {
-                            it.withAudioRoute(hosts = packet.connectedDevices).copy(aacpPackets = it.aacpPackets + packet)
+                            it.withAudioRoute(hosts = packet.connectedDevices, localHost = localStemAddress)
+                                .copy(aacpPackets = it.aacpPackets + packet)
                         }
                     }
                 } catch (e: Exception) {
@@ -1534,11 +1628,13 @@ class AACPManager(private val device: AppleDevice,
                 val connected = device.state.value.connectedDevices.map { it.macAddress }.toSet()
                 val routing = parseRoutingRequest(packet, connected)
                 val nearby = parseNearbyUiRequest(packet, connected)
-                if (routing == null && nearby == null) return
+                val sender = routing?.sender ?: nearby?.sender ?: return
                 publishForTransport(this, sourceSocket, ::captureAudioSocket) {
+                    if (sender == localStemAddress || device.state.value.connectedDevices.none { it.macAddress == sender })
+                        return@publishForTransport
                     if (routing != null) {
                         device.audioDiagnostics.playback.clear()
-                        device.updateState { it.withAudioRoute(request = routing) }
+                        device.updateState { it.withAudioRoute(request = routing, localHost = localStemAddress) }
                     }
                     connectionScope?.launch(start = CoroutineStart.UNDISPATCHED) {
                         if (routing != null) device.emitEvent(AppleEvent.OwnershipToFalseRequest(
@@ -1669,6 +1765,10 @@ class AACPManager(private val device: AppleDevice,
                         val (bytes, revision) = synchronized(uiLock) {
                             if (pending.keys.firstOrNull() == id) pending.remove(id)?.let { it to adaptiveRevision } else null
                         } ?: continue
+                        if (id == ControlCommandIdentifier.HPS_GAIN_SWIPE) {
+                            device.sendGainSwipe(bytes, socket, ::current)
+                            continue
+                        }
                         try {
                             sendControlCommand(id.value, bytes,
                                 quietListeningMode = id == ControlCommandIdentifier.LISTENING_MODE,
@@ -1695,6 +1795,7 @@ class AACPManager(private val device: AppleDevice,
     /** True means queued for this connection, not acknowledged by the accessory. */
     fun queueUiControl(id: ControlCommandIdentifier, bytes: ByteArray): Boolean {
         if (id.isCaseTone || bytes.size !in 1..4) return false
+        if (id == ControlCommandIdentifier.ONE_BUD_ANC_MODE && !AirPodsSpecs.getSpec(device.metadata.value.model).supportsSingleBudAnc) return false
         if (id == ControlCommandIdentifier.LISTENING_MODE && bytes[0].toInt() !in 1..4) return false
         if (id == ControlCommandIdentifier.AUTO_ANC_STRENGTH && bytes[0].toInt() !in 0..100) return false
         val scope = connectionScope ?: return false
@@ -1716,23 +1817,27 @@ class AACPManager(private val device: AppleDevice,
         if (value.isEmpty() || value.size > 4) return false
         val controlCommand = ControlCommand(ControlCommandIdentifier.fromByte(identifier) ?: return false, value)
         if (controlCommand.identifier.isCaseTone) return false
+        if (controlCommand.identifier == ControlCommandIdentifier.HPS_GAIN_SWIPE &&
+            controlCommand.identifier.decodeBoolean(value) == null) return false
         // Hearing modes share a gate and need a current report/fitting transaction.
         if (controlCommand.identifier in setOf(ControlCommandIdentifier.HEARING_AID,
                 ControlCommandIdentifier.HEARING_ASSIST_CONFIG)) return false
 
         val packet = ControlCommandPacket.create(controlCommand)
 
-        fun allowed() = isValid() && (controlCommand.identifier != ControlCommandIdentifier.HPS_GAIN_SWIPE ||
-            !device.attOperationPending && device.state.value.let { state ->
-                !state.hearingRestoreUnconfirmed && state.confirmedGainSwipe != null
-            })
+        fun allowed() = isValid() && when (controlCommand.identifier) {
+            ControlCommandIdentifier.ONE_BUD_ANC_MODE -> AirPodsSpecs.getSpec(device.metadata.value.model).supportsSingleBudAnc
+            ControlCommandIdentifier.HPS_GAIN_SWIPE -> !device.attOperationPending && device.state.value.let { state ->
+                !state.hearingRestoreUnconfirmed && state.selectedGainSwipe != null
+            }
+            else -> true
+        }
         val originalSocket = expectedSocket ?: return false
         var previousReport: ByteArray? = null
         val modeWrite = if (controlCommand.identifier == ControlCommandIdentifier.LISTENING_MODE)
             ListeningModeWrite(normalizedControl(value), quietListeningMode) else null
         val admitted = synchronized(this) {
             if (!ownsAudioSocket(originalSocket) || !allowed()) false else {
-                previousReport = device.state.value.controlStates[controlCommand.identifier]
                 if (modeWrite != null) {
                     listeningModeWrites += modeWrite
                     listeningModeWrites.removeAll { it.expiresAt <= SystemClock.elapsedRealtime() }
@@ -1747,6 +1852,8 @@ class AACPManager(private val device: AppleDevice,
         val written = synchronized(originalSocket) {
             val current = synchronized(this) { ownsAudioSocket(originalSocket) && allowed() }
             current && sendAudioPacket(originalSocket, packet.rawPacket) {
+                // A report received while waiting for the socket predates this command.
+                previousReport = device.state.value.controlStates[controlCommand.identifier]
                 beforeWrite?.invoke()
                 modeWrite?.apply {
                     expiresAt = SystemClock.elapsedRealtime() + 10_000
@@ -1761,10 +1868,27 @@ class AACPManager(private val device: AppleDevice,
         }
         return publishForTransport(this, originalSocket, ::captureAudioSocket) {
             if (!isValid()) return false
+            // Socket writes are serialized, but their callers can resume in the opposite order.
+            // A late completion must not replace the newer selection or cancel its timeout.
+            if (modeWrite != null) {
+                if (modeWrite.order < publishedListeningModeOrder) return@publishForTransport
+                publishedListeningModeOrder = modeWrite.order
+            }
+            val olderModePending = modeWrite != null && listeningModeWrites.any {
+                it.order in 1 until modeWrite.order && !it.value.contentEquals(modeWrite.value)
+            }
             device.updateState {
-                val requested = it.withControlRequest(controlCommand.identifier, value, previousReport)
-                if (controlCommand.identifier == ControlCommandIdentifier.LISTENING_MODE)
-                    requested.copy(lastListeningModeRequest = normalizedControl(value)) else requested
+                val id = controlCommand.identifier
+                if (modeWrite == null) return@updateState it.withControlRequest(id, value, previousReport)
+                // Only an older echo leaves this write outstanding. A different physical mode
+                // received during I/O retires it, so completion must not resurrect its marker.
+                val report = it.controlStates[id]
+                if (modeWrite !in listeningModeWrites && !modeWrite.value.contentEquals(report)) return@updateState it
+                // Returning to the reported mode is still an edit while an intermediate echo is due.
+                val next = if (olderModePending)
+                    it.copy(requestedControls = it.requestedControls + (id to modeWrite.value))
+                else it.withControlRequest(id, value, report)
+                next.copy(lastListeningModeRequest = normalizedControl(value))
             }
             // A write of the already reported mode cannot quiet a later physical return to that mode.
             if (modeWrite != null && device.state.value.controlStates[controlCommand.identifier] === previousReport &&
@@ -1881,7 +2005,34 @@ class AACPManager(private val device: AppleDevice,
         return rtBuddyManager?.reconcileHeadTracking() ?: true
     }
     fun setHeadTrackingInterval(interval: Duration): Boolean = rtBuddyManager?.setMotionInterval(interval) ?: false
-    fun setHeartRateEnabled(enabled: Boolean): Boolean = rtBuddyManager?.setHeartRateEnabled(enabled) ?: false
+    fun setHeartRateEnabled(enabled: Boolean): Boolean {
+        val sensors = synchronized(this) {
+            if (!enabled) clearHeartRateRequest()
+            rtBuddyManager
+        } ?: return !enabled
+        return reconcileHeartRate(sensors, start = enabled)
+    }
+
+    private fun clearHeartRateRequest() {
+        heartRateRequested = false
+        if (device.state.value.hrmState != BuddyState.INACTIVE)
+            device.updateState { it.copy(hrmState = BuddyState.INACTIVE, currentHeartRate = null) }
+    }
+
+    // Re-read intent under the sensor lock. Stop can arrive during a control-only refresh.
+    private fun reconcileHeartRate(sensors: RTBuddyManager, start: Boolean = false): Boolean = synchronized(sensors) {
+        val wanted = synchronized(this) {
+            if (rtBuddyManager !== sensors) return false
+            heartRateRequested = (start || heartRateRequested) && device.state.value.canStartHeartRate &&
+                BaseCapability.HRM in AirPodsSpecs.getSpec(device.metadata.value.model).baseCapabilities
+            heartRateRequested
+        }
+        val accepted = sensors.setHeartRateEnabled(wanted)
+        if (!accepted || !wanted) synchronized(this) {
+            if (rtBuddyManager === sensors) clearHeartRateRequest()
+        }
+        accepted && (!start || wanted)
+    }
     fun setSensorsSuspended(suspended: Boolean) { rtBuddyManager?.setSuspended(suspended) }
 
     fun sendRename(name: String, expected: BluetoothSocket? = captureAudioSocket()): Boolean {
@@ -2157,6 +2308,31 @@ class AACPManager(private val device: AppleDevice,
         return request.discovery == null || allowStemDiscovery(request.discovery.media)
     }
 
+    // Both disconnection and direct socket replacement retire these under the publication lock.
+    private fun retireControlJobs() {
+        microphoneRequest = null
+        HeadTracking.reset()
+        synchronized(uiLock) { uiWriter = null }
+        controlTimeouts.values.forEach { it.cancel() }
+        controlTimeouts.clear()
+        listeningModeWrites.clear()
+        acousticModes.reset()
+        eqTimeout?.cancel()
+        eqTimeout = null
+    }
+
+    private fun AppleState.retireControlReports(preserveControlState: Boolean) = copy(
+        headTrackingState = BuddyState.INACTIVE, currentHeartRate = null,
+        // Keep Pause available while a requested measurement waits for the replacement socket.
+        hrmState = if (heartRateRequested) BuddyState.WAITING else BuddyState.INACTIVE,
+        conversationAwarenessState = 0, conversationAwarenessSequence = 0,
+        lastListeningModeRequest = null, quietListeningModeReport = null,
+        controlStates = if (preserveControlState)
+            cachedControlStates(device.settings.value, device.metadata.value.modelNumber) else emptyMap(),
+        requestedControls = emptyMap(), liveControlReports = emptySet(), requestedCustomEq = null,
+        customEqReported = false, aacpPackets = emptyList(),
+    )
+
     private fun disconnectInternal(expected: BluetoothSocket?, notifyDevice: Boolean = false,
         preserveControlState: Boolean = false, hearingRefresh: ControlSessionRefresh? = null,
         temporaryFirmwareLoss: Boolean = false, peerServiceClose: Boolean = false,
@@ -2170,41 +2346,30 @@ class AACPManager(private val device: AppleDevice,
             device.audioDiagnostics.retireSession(device.state.value.controlSession)
             val preserveNearbyBattery = pendingConnect?.takeIf { it.socket === expected }?.preserveNearbyBattery == true
             retiredSensors = rtBuddyManager
+            if (notifyDevice || hearingRefresh == null || hearingRefresh.cancelled) heartRateRequested = false
             if (hearingRefresh == null || hearingRefresh.cancelled) {
                 motionOwners.clear()
                 motionOwners = MotionOwners()
             }
-            HeadTracking.reset()
             resetFirmwareConnection(temporary = temporaryFirmwareLoss)
             socket = null
             pendingConnect = null
+            localStemAddress = null
             rtBuddyManager = null
             settingsStartup = null
-            microphoneRequested = null
             connectionEpoch.incrementAndGet()
             device.att.disconnect()
             connectionScope?.cancel()
             connectionScope = null
-            synchronized(uiLock) { uiWriter = null }
-            controlTimeouts.values.forEach { it.cancel() }
-            controlTimeouts.clear()
-            listeningModeWrites.clear()
-            eqTimeout?.cancel()
-            eqTimeout = null
+            retireControlJobs()
             device.updateState {
                 val retainedBatteries = batteryAfterDisconnect(it.battery,
                     preserveNearbyBattery || (preserveControlState && !notifyDevice))
-                it.copy(battery = retainedBatteries, connectedDevices = emptyList(), capabilities = emptySet(), budRoleRaw = emptyList(), caseInfo = null,
-                    conversationAwarenessState = 0, conversationAwarenessSequence = 0, lastListeningModeRequest = null,
-                    quietListeningModeReport = null,
-                    controlStates = if (preserveControlState)
-                        it.cachedControlStates(device.settings.value, device.metadata.value.modelNumber) else emptyMap(),
-                    requestedControls = emptyMap(), liveControlReports = emptySet(), requestedCustomEq = null, customEqReported = false,
-                    aacpPackets = emptyList(), liveFirmwareMetadata = null,
+                it.retireControlReports(preserveControlState).copy(battery = retainedBatteries, connectedDevices = emptyList(),
+                    capabilities = emptySet(), budRoleRaw = emptyList(), caseInfo = null, liveFirmwareMetadata = null,
                     hearingModes = hearingStateAfterRefresh(hearingRefresh), controlSession = 0, accommodationsRequest = accommodationsStateAfterRefresh(hearingRefresh), hearingAidData = byteArrayOf(), transparencyData = byteArrayOf(),
                     hearingAidReadStatus = SettingsReadStatus.WAITING, transparencyReadStatus = SettingsReadStatus.WAITING,
-                    loudSoundReductionReadStatus = SettingsReadStatus.WAITING,
-                    headTrackingState = BuddyState.INACTIVE, hrmState = BuddyState.INACTIVE, currentHeartRate = null)
+                    loudSoundReductionReadStatus = SettingsReadStatus.WAITING)
             }
             // The notification belongs to this retirement, before a replacement can be published.
             if (notifyDevice) runCatching { device.onAacpDisconnected() }.onFailure {
@@ -2316,14 +2481,10 @@ class AACPManager(private val device: AppleDevice,
 
     fun requestMicrophoneStream(
         expected: BluetoothSocket? = captureAudioSocket(),
+        owner: MicrophoneStream? = null,
         beforeWrite: (() -> Unit)? = null,
     ): Boolean {
         if (expected == null) return false
-        val reserved = synchronized(this) {
-            if (!ownsAudioSocket(expected) || device.attOperationPending || (device.state.value.hearingModes.pending != null || device.state.value.accommodationsRequest.pending)) false
-            else { microphoneRequested = expected; true }
-        }
-        if (!reserved) return false
         val payload = byteArrayOf(
             0x00, 0x00,
             0x09, 0x00, // length
@@ -2339,12 +2500,31 @@ class AACPManager(private val device: AppleDevice,
             payload = payload
         )
 
-        val success = sendAudioPacket(expected, packet.rawPacket, beforeWrite)
-        if (!success) synchronized(this) { if (microphoneRequested === expected) microphoneRequested = null }
-        return success
+        // Serialize ownership with writes. Never hold the publication lock over socket I/O.
+        return synchronized(expected) {
+            val request = MicrophoneRequest(owner)
+            val previous = synchronized(this) {
+                if (!ownsAudioSocket(expected) || device.attOperationPending) return false
+                val state = device.state.value
+                if (state.hearingModes.pending != null || state.accommodationsRequest.pending) return false
+                microphoneRequest.also { microphoneRequest = request }
+            }
+            var attempted = false
+            val success = sendAudioPacket(expected, packet.rawPacket) {
+                beforeWrite?.invoke()
+                attempted = true
+            }
+            if (!attempted) synchronized(this) {
+                if (microphoneRequest === request) microphoneRequest = previous
+            }
+            // A failed write can still have reached the buds. Its owner still owes Stop.
+            if (!success) request.active = false
+            success
+        }
     }
 
-    fun endMicrophoneStream(expected: BluetoothSocket? = captureAudioSocket()): Boolean {
+    fun endMicrophoneStream(expected: BluetoothSocket? = captureAudioSocket(), owner: MicrophoneStream? = null): Boolean {
+        if (expected == null) return false
         val payload = byteArrayOf(
             0x00, 0x00,
             0x02, 0x00, // length
@@ -2356,9 +2536,14 @@ class AACPManager(private val device: AppleDevice,
             payload = payload
         )
 
-        val success = expected != null && sendAudioPacket(expected, packet.rawPacket)
-        if (success) synchronized(this) { if (microphoneRequested === expected) microphoneRequested = null }
-        return success
+        return synchronized(expected) {
+            val request = microphoneRequest
+            // Retain the identity after Stop for a quiet-check retry, until another Start.
+            if (request?.owner !== owner) return false
+            val success = sendAudioPacket(expected, packet.rawPacket)
+            if (success) request?.active = false
+            success
+        }
     }
 
     fun parseCapabilitiesResponse(packet: ByteArray): Set<CapabilityEntry> {

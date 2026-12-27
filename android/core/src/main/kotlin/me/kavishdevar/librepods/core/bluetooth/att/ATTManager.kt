@@ -32,6 +32,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import me.kavishdevar.librepods.core.bluetooth.att.types.hearingAidSettingsWritable
+import me.kavishdevar.librepods.core.bluetooth.att.types.matchesSilentBoost
 import me.kavishdevar.librepods.core.bluetooth.att.types.SavedHearingDiagnostics
 import me.kavishdevar.librepods.core.bluetooth.att.types.parseSavedHearingDiagnostics
 import me.kavishdevar.librepods.core.bluetooth.att.types.parseHearingAidSettingsResponse
@@ -50,6 +51,10 @@ enum class ATTHandle(internal val uuid: UUID?) {
 }
 
 enum class SilentModeResult { BUSY, UNAVAILABLE, ENABLE_FAILED, RESTORED, UNCONFIRMED }
+
+internal typealias ToneInfoSender = (hz: Double, level: Double, right: Boolean, fresh: () -> Boolean) -> Boolean
+internal typealias ModeHeartbeat = (stopBeforeOff: () -> Unit) -> Boolean
+internal typealias ModeMonitor = suspend (heartbeat: ModeHeartbeat, sendTone: ToneInfoSender?) -> Unit
 
 /** Only NOT_SENT or REJECTED can release the saved request for another explicit attempt. */
 enum class SpeakerCheckOutcome { NOT_SENT, REJECTED, UNCONFIRMED, ACCEPTED }
@@ -101,6 +106,7 @@ class ATTManager internal constructor(
         var reader: Thread? = null
         var mtu = 0
         var silentMode: Int? = null
+        var toneInfo: Int? = null
         @Volatile var savedDiagnostics: Int? = null
         @Volatile var speakerCheck: Int? = null
         var characteristics: Map<ATTHandle, ATTCharacteristic> = emptyMap()
@@ -126,6 +132,7 @@ class ATTManager internal constructor(
     } } == true
 
     internal fun sessionToken(): Any? = currentSession()
+    internal fun listeningSessionToken(): Any? = currentSession()?.takeIf { it.silentMode != null && it.toneInfo != null }
     internal fun ownsSession(token: Any?): Boolean = token != null && currentSession() === token
 
     fun disconnect() { session?.let { retire(it, retryable = false) } }
@@ -150,6 +157,23 @@ class ATTManager internal constructor(
         active.bearer?.retire(retryable, preserveCompletedRead)
         runCatching { active.socket.close() }
         active.reader?.interrupt()
+    }
+
+    private fun readPackets(active: Session, receiveMtu: Int) {
+        // A full receive buffer preserves L2CAP SDU boundaries.
+        val buffer = ByteArray(receiveMtu)
+        try {
+            while (active.bearer?.isCurrent == true) {
+                val count = active.socket.read(buffer)
+                if (count <= 0) break
+                active.bearer?.receive(buffer.copyOf(count))
+            }
+        } catch (error: Exception) {
+            // Closing this ATT socket cancels a blocked read without disturbing AACP/audio.
+            if (error !is IOException && error !is InterruptedException) retire(active, retryable = false)
+        } finally {
+            active.bearer?.retire(retryable = true, preserveCompletedRead = true)
+        }
     }
 
     private suspend fun connect(): Session? {
@@ -179,26 +203,17 @@ class ATTManager internal constructor(
                 }) {
                     session === active && !active.retired.get() && owner.same(captureOwner()) && active.socket.connected
                 }
-                // A full receive buffer preserves L2CAP SDU boundaries; writes are never split into PDUs.
-                active.reader = Thread({
-                    val buffer = ByteArray(rx)
-                    try {
-                        while (active.bearer?.isCurrent == true) {
-                            val count = active.socket.read(buffer)
-                            if (count <= 0) break
-                            active.bearer?.receive(buffer.copyOf(count))
-                        }
-                    } catch (error: Exception) {
-                        // Closing this ATT socket cancels a blocked read without disturbing AACP/audio.
-                        if (error !is IOException && error !is InterruptedException) retire(active, retryable = false)
-                    } finally { active.bearer?.retire(retryable = true, preserveCompletedRead = true) }
-                }, "LibrePods-ATT-reader").also { it.isDaemon = true; it.start() }
+                active.reader = Thread({ readPackets(active, rx) }, "LibrePods-ATT-reader").also {
+                    it.isDaemon = true
+                    it.start()
+                }
                 true
             } == true
             if (!opened) { retire(active); return null }
             val discovered = blocking(active, 8000) {
                 discoverATTSettings(
                     onSilentMode = { active.silentMode = it },
+                    onToneInfo = { active.toneInfo = it },
                     onSavedDiagnostics = { active.savedDiagnostics = it },
                     onSpeakerCheck = { active.speakerCheck = it },
                 ) { request, opcode ->
@@ -367,7 +382,11 @@ class ATTManager internal constructor(
     }
 
     internal suspend fun writeCharacteristic(handle: ATTHandle, data: ByteArray, expected: ByteArray,
-        canSend: () -> Boolean): Boolean = operation.withLock {
+        canSend: () -> Boolean): Boolean = writeCharacteristic(handle, data, expected, false, canSend)
+
+    // Only the editor may retain a silent Boost choice. Restore requires an exact match.
+    internal suspend fun writeCharacteristic(handle: ATTHandle, data: ByteArray, expected: ByteArray,
+        interactiveBoost: Boolean, canSend: () -> Boolean): Boolean = operation.withLock {
         val active = currentSession() ?: return@withLock false
         val requested = data.copyOf()
         val baseline = expected.copyOf()
@@ -395,7 +414,10 @@ class ATTManager internal constructor(
                     val unchanged = if (handle == ATTHandle.HEARING_AID)
                         hearingAidSettingsWritable(actual) && actual.copyOfRange(4, 104).contentEquals(baseline.copyOfRange(4, 104))
                     else actual.contentEquals(baseline)
-                    if (!unchanged || attempt == 4) { retire(active, retryable = false); return@blocking false }
+                    val silent = interactiveBoost && handle == ATTHandle.HEARING_AID &&
+                        matchesSilentBoost(baseline, requested, actual)
+                    if (attempt == 4) return@blocking silent && currentSession() === active && canSend()
+                    if (!unchanged && !silent) return@blocking false
                     Thread.sleep(75)
                 }
                 false
@@ -439,11 +461,19 @@ class ATTManager internal constructor(
     internal suspend fun withSilentMode(
         allowed: () -> Boolean,
         monitor: suspend (heartbeat: () -> Boolean) -> Unit,
+    ): SilentModeResult = withSilentMode(allowed, null) { beat, _ -> monitor { beat {} } }
+
+    /** Only relative listening supplies a tone phase. Other checks need no tone declaration. */
+    internal suspend fun withSilentMode(
+        allowed: () -> Boolean,
+        tonesStarted: (() -> Boolean)?,
+        monitor: ModeMonitor,
     ): SilentModeResult {
         if (!operation.tryLock()) return SilentModeResult.BUSY
         try {
             val active = currentSession() ?: return SilentModeResult.UNAVAILABLE
             val handle = active.silentMode ?: return SilentModeResult.UNAVAILABLE
+            val tone = if (tonesStarted == null) null else (active.toneInfo ?: return SilentModeResult.UNAVAILABLE)
             val bearer = active.bearer ?: return SilentModeResult.UNAVAILABLE
             val context = currentCoroutineContext()
             val lo = handle.toByte()
@@ -451,10 +481,10 @@ class ATTManager internal constructor(
             fun current() = currentSession() === active
             fun permitted() = context.isActive && current() && allowed()
             fun disable() = bearer.command(byteArrayOf(0x52, lo, hi, 0), ::current)
-            fun readMode(afterEnable: Boolean): Int? {
+            fun readMode(beforeTimeoutClose: () -> Unit = {}): Int? {
                 val response = try {
                     bearer.request(byteArrayOf(10, lo, hi), 11, 700,
-                        beforeTimeoutClose = { if (afterEnable) disable() }, canSend = ::current)
+                        beforeTimeoutClose = beforeTimeoutClose, canSend = ::current)
                 } catch (_: ATTFailure) { return null }
                   catch (_: IOException) { return null }
                 if (!current() || response.size != 2 || response[0].toInt() != 11) return null
@@ -464,7 +494,7 @@ class ATTManager internal constructor(
                 repeat(6) { attempt ->
                     if (attempt != 0) delay(100)
                     if (!current() || (target == 1 && !permitted())) return false
-                    when (readMode(afterEnable = target == 1)) {
+                    when (readMode { if (target == 1) disable() }) {
                         target -> return true
                         0, 1, 3 -> Unit
                         else -> return false
@@ -474,7 +504,7 @@ class ATTManager internal constructor(
             }
 
             if (!permitted()) return SilentModeResult.BUSY
-            when (readMode(afterEnable = false)) {
+            when (readMode()) {
                 0 -> silentModeUnconfirmed = false
                 1, 3 -> {
                     silentModeUnconfirmed = true
@@ -484,26 +514,19 @@ class ATTManager internal constructor(
             }
             context.ensureActive()
             if (!permitted()) return SilentModeResult.BUSY
-            val gate = Any()
-            var monitoring = false
             var enabled = false
             val restored: Boolean
             try {
                 silentModeUnconfirmed = true
                 if (bearer.command(byteArrayOf(0x52, lo, hi, 1), ::permitted) && verify(1) && permitted()) {
                     enabled = true
-                    synchronized(gate) { monitoring = true }
-                    monitor {
-                        synchronized(gate) {
-                            monitoring = monitoring && permitted() &&
-                                bearer.command(byteArrayOf(0x52, lo, hi, 2), ::permitted) &&
-                                readMode(afterEnable = true) == 1 && permitted()
-                            monitoring
-                        }
+                    monitorMode(monitor, bearer, tone, { permitted() && tonesStarted?.invoke() == true }) { stop ->
+                        permitted() && bearer.command(byteArrayOf(0x52, lo, hi, 2), ::permitted) &&
+                            // Timeout retires this bearer before the monitor can return to normal cleanup.
+                            readMode { try { stop() } finally { disable() } } == 1 && permitted()
                     }
                 }
             } finally {
-                synchronized(gate) { monitoring = false }
                 // Cleanup ignores playback admission but never targets a replacement session.
                 restored = withContext(NonCancellable) { current() && disable() && verify(0) }
                 if (restored) silentModeUnconfirmed = false
@@ -515,6 +538,30 @@ class ATTManager internal constructor(
             }
         } finally {
             operation.unlock()
+        }
+    }
+
+    // Keep a heartbeat and its read together. Disarm both callbacks before the first Off command.
+    private suspend fun monitorMode(
+        monitor: ModeMonitor, bearer: ATTBearer, tone: Int?, toneAllowed: () -> Boolean, heartbeat: ModeHeartbeat,
+    ) {
+        val gate = Any()
+        var monitoring = true
+        fun beat(stop: () -> Unit) = synchronized(gate) {
+            monitoring = monitoring && heartbeat(stop)
+            monitoring
+        }
+        fun send(hz: Double, level: Double, right: Boolean, fresh: () -> Boolean) = synchronized(gate) {
+            val handle = tone ?: return@synchronized false
+            val command = toneInfoCommand(handle, hz, level, right) ?: return@synchronized false
+            // Recheck the player's proof at the socket, including after any wait for a heartbeat.
+            monitoring = monitoring && bearer.command(command) { toneAllowed() && fresh() }
+            monitoring
+        }
+        try {
+            monitor(::beat, if (tone == null) null else ::send)
+        } finally {
+            synchronized(gate) { monitoring = false }
         }
     }
 

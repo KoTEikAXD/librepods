@@ -37,43 +37,12 @@ can block AirPods controls even when music plays normally.
 The `Pixel` number in a release name identifies the build. The same APK
 works on other supported phones.
 
-## What sets this fork apart
-
-- **[AirPods firmware updates](android/README.md#airpods-firmware-updates).**
-  LibrePods downloads the package from Apple and handles case signing.
-  Update both earbuds or just the case, then read the installed versions
-  after reconnecting. [Check your model](android/README.md#airpods-firmware-updates)
-  before installing. No iPhone or Mac required.
-- **[Find your charging case](android/README.md#find-airpods-nearby).**
-  On AirPods Pro 3 with 9B47, follow separate signals for the earbuds and
-  their case, even with the lid closed. Keep a nearby case discoverable
-  for up to 24 hours without an Apple Account.
-- **[Battery Health](android/README.md#battery-health).** Check charge cycles,
-  reported capacity in mAh, temperature history and charging time for the
-  components that report them.
-- **[Hearing profile backup](android/README.md#back-up-hearing-settings).**
-  Save the original fitting locally, compare all 16 thresholds and
-  the other settings, then restore and verify them after reconnecting.
-- **[Ear Tip Fit Test](android/README.md#ear-tip-fit-test).** Compare tip
-  sizes for each ear, track the seal across days and see how the filter
-  response changes. The test clip and local history are included on
-  AirPods Pro 3 with firmware 9B47 and Android 16 or newer.
-- **[AirPods diagnostics](android/README.md#airpods-diagnostics).** Read
-  saved hardware results and compare two in-case speaker checks on Pro 3
-  with 9B47. Each check reports the two sides separately.
-- **[Per-app stem controls](docs/stem-controls.md).** Keep volume swipes in
-  your music player and try scrolling with the same stem in a reading app.
-  Assign single, double and triple presses separately for each ear.
-- **[Game Mode](android/GAME-MODE.md) and [playback diagnostics](android/README.md#investigate-a-playback-glitch).**
-  On a supported rooted Pixel, experiment with AAC-ELD and the AirPods’
-  receiver buffer. Mark a hitch and compare a clean run with a faulty one
-  using reports from the AirPods themselves.
-
 ## Feature availability
 
-These tables cover [Android Pixel233](android/release-notes/2.0.0-alpha.1-pixel233.md)
-and the [Linux desktop app](linux/README.md). Check the [model guide](android/README.md#supported-airpods)
-for your AirPods. Firmware and permissions also affect which controls appear.
+These tables cover the Android and [Linux](linux/README.md) source in this fork.
+See the [release notes](android/release-notes/) for changes in a specific APK.
+Check the [model guide](android/README.md#supported-airpods) for your AirPods.
+Firmware and permissions also affect which controls appear.
 
 **✅ Working** on supported setups · **🧪 Experimental** with the requirements
 shown · **—** Unavailable
@@ -83,15 +52,15 @@ shown · **—** Unavailable
 | Feature | Android | Linux | What you can do |
 | --- | :---: | :---: | --- |
 | Charge levels and ear detection | ✅ | ✅ | Check battery and wear state. On Android, use Shizuku or root for automatic pause and resume. |
-| [Find nearby](android/README.md#find-airpods-nearby) | ✅ | — | Follow Bluetooth signal strength from a saved pair. Pro 3 on 9B47 can also identify the case and keep it discoverable while nearby. |
+| [Find nearby](android/README.md#find-airpods-nearby) | ✅ | — | Follow Bluetooth signal strength from a saved pair. Pro 3 on 9B47 can also identify the case with its lid closed and keep it discoverable nearby for up to 24 hours. |
 | Listening modes | ✅ | ✅ | Switch between Noise Cancellation, Transparency, Adaptive and Off. Adjust Adaptive strength. |
 | [Conversation Awareness](android/README.md#conversation-awareness) | ✅ | ✅ | Lower music while speaking. Android also offers separate volume levels for the start and rest of a conversation, or a full pause. |
 | Rename AirPods | ✅ | ✅ | Change the name stored on the pair. |
 | Quick controls | ✅ | ✅ | Use Android Quick Settings and the battery widget, or the Linux tray and [command-line shortcuts](linux/README.md#listening-mode-shortcuts). |
-| [Stem assignments](docs/stem-controls.md#everyday-assignments) | ✅ | — | Set press actions for each ear, including while music is paused. |
-| Accessibility settings | ✅ | — | Adjust press speed, hold duration and volume swipe speed. |
+| [Stem assignments](docs/stem-controls.md#everyday-assignments) | ✅ | — | Assign single, double and triple presses separately for each ear, even with playback paused. |
+| Accessibility settings | ✅ | 🧪 | Adjust press speed, hold duration and volume swipe speed. [Linux settings](linux/README.md#desktop-controls) require a report from the connected pair. |
 | Noise cancellation with a single AirPod | ✅ | 🧪 | Linux sends the One Bud ANC command on compatible pairs. Earbud behavior still needs a listening check. |
-| Personalized Volume and sleep detection | ✅ | — | Enable automatic volume changes or pause media when you fall asleep on supported models. |
+| Personalized Volume and sleep detection | ✅ | 🧪 | Change automatic volume and sleep detection settings. Linux shows reported preferences. The effect on desktop playback still needs testing. |
 | [App rules](docs/stem-controls.md#app-rules), scrolling and camera shutter | 🧪 | — | Grant Accessibility access for per-app rules, scrolling (Pro 3) and the Pixel Camera shutter. |
 | Head gestures | ✅ | — | Allow Phone access, then nod to answer or shake your head to decline. |
 | [Two-device audio switching](android/README.md#two-device-audio-switching) | 🧪 | — | Connect two compatible hosts with the optional Apple identity setting. Requires root. |
@@ -104,12 +73,15 @@ shown · **—** Unavailable
 | [Earbud updates](android/README.md#airpods-firmware-updates) | ✅ | — | Install over Bluetooth and verify the active build on both earbuds. Verified on Pro 3. |
 | [Charging case updates](docs/protocol/case.md#versions-and-updates) | 🧪 | — | Update the case separately or with the earbuds. Verified on Pro 3. |
 | [Pro 2, AirPods 4 and AirPods 5 updates](docs/protocol/case.md#firmware-families) | 🧪 | — | Earbud and case updates for both variants of each model. Apple package checks passed. Live transfers still need verification. |
-| [Battery Health](android/README.md#battery-health) | ✅ | — | Pro 3. Reports can arrive at different times for each component. |
+| [Battery Health](android/README.md#battery-health) | ✅ | — | Pro 3. Check cycles, capacity in mAh, temperature history and charging time for components that report them. |
 | [Charge to Full Now](android/README.md#temporary-full-charge) | 🧪 | — | Request a four-hour exception to Optimized Charge Limit. The case does not confirm acceptance. |
-| [Hearing Aid and Custom Transparency controls](android/README.md#hearing-settings) | ✅ | — | Available controls depend on the pair and access to protected settings. Linux can display reported Hearing Aid status. |
-| [Back up, compare and restore](android/README.md#back-up-hearing-settings) | ✅ | — | Pro 3 on 9B47 with an existing hearing profile. |
-| [Audiogram import](android/README.md#preview-an-audiogram) | ✅ | — | Preview a file or enter values manually. Importing does not write to the buds. |
-| [Heart rate](android/README.md#heart-rate) | ✅ | — | Pro 3. View readings, enable alerts or grant Health Connect write access. |
+| [Hearing Aid status](linux/README.md#desktop-controls) | ✅ | ✅ | Shown when the pair reports its state. Linux displays this value read-only. |
+| [Hearing Aid, Media Assist and Custom Transparency controls](android/README.md#hearing-settings) | ✅ | — | Available controls depend on the pair and access to protected settings. |
+| [Back up, compare and restore](android/README.md#back-up-hearing-settings) | ✅ | — | Save and verify an existing profile on Pro 3 with 9B47, including all 16 thresholds. |
+| [Audiogram import](android/README.md#import-an-audiogram) | ✅ | — | Compare Apple Health PDFs, JSON or manual entries. On already fitted Pro 3 buds running 9B47, back up and apply thresholds while keeping your adjustments. |
+| [Ear Tip Fit Test](android/README.md#ear-tip-fit-test) | ✅ | — | Pro 3 on 9B47 and Android 16 or newer. Compare tip sizes and seal history for each ear. |
+| [AirPods diagnostics](android/README.md#airpods-diagnostics) | 🧪 | — | Pro 3 on 9B47. Read saved hardware results and compare two in-case speaker checks. |
+| [Heart rate](android/README.md#heart-rate) | ✅ | — | Direct Pro 3 connection. View live readings and optionally enable alerts or save new readings to Health Connect. |
 
 ### Audio and diagnostics
 
@@ -131,14 +103,12 @@ shown · **—** Unavailable
   on Pro 2 and AirPods 4 with ANC.
 - **Audio reliability.** Check [recovery after pauses and handoffs](android/GAME-MODE.md)
   over longer listening sessions, and test [long calls and VoIP](android/HQ-COMMUNICATION.md).
-- **Hearing test calibration.** The room check works. Matching the sound
-  pressure delivered to each ear remains [an open measurement problem](docs/protocol/hearing.md#what-the-checks-established).
-  The [Ear Tip Fit Test](docs/protocol/hearing.md#acoustic-seal-check)
-  checks the seal only.
+- **Hearing test calibration.** The app can check room noise and ear tip fit.
+  A calibrated hearing test still requires [per-ear output measurements](docs/protocol/hearing.md#what-the-checks-established).
 
 ## Development
 
-[Build the Android app](android/README.md#development-builds) ·
+[Build the Android app](android/DEVELOPMENT.md) ·
 [Documentation index](docs/README.md) ·
 [Protocol reference](android/PROTOCOL.md) ·
 [AirPods Pro 3 research](docs/airpods-pro3-9b47/README.md)

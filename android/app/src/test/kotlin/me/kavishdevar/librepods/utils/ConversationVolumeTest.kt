@@ -365,6 +365,20 @@ class ConversationVolumeTest {
         assertEquals(10, volume.cancel(9, owner))
     }
 
+    @Test fun aHandoffWaitsForTheOutstandingDuckThenRetriesOnlyTheOriginalLevel() {
+        val volume = ConversationVolume()
+        volume.begin(10, 20, 50, true, 1, owner)
+        assertEquals(9, volume.step(10, owner))
+        assertEquals(8, volume.step(9, owner))
+        assertNull(volume.cancellationStep(9, owner))
+        assertEquals(10, volume.cancellationStep(8, owner))
+        assertFalse(volume.speaking)
+        repeat(3) { assertNull(volume.cancellationStep(8, owner)) }
+        assertEquals(10, volume.cancellationStep(8, owner))
+        repeat(10) { assertNull(volume.cancellationStep(8, owner)) }
+        assertFalse(volume.awaitingReadback)
+    }
+
     @Test fun anUnappliedWriteRetriesOnceAndOnlyTheConfirmedDuckIsRestored() {
         val volume = ConversationVolume()
         volume.begin(10, 20, 50, true, 1, owner)
@@ -372,6 +386,43 @@ class ConversationVolumeTest {
         val writes = List(20) { volume.step(9, owner) }.filterNotNull()
         assertEquals(listOf(8, 8), writes)
         assertFalse(volume.awaitingReadback)
+        assertTrue(volume.end(9, owner))
+        assertEquals(10, volume.step(9, owner))
+        assertNull(volume.step(10, owner))
+    }
+
+    @Test fun manualMuteAfterAStalledDuckRetiresTheRestoreEvenIfTheUserReturnsToTheSameLevel() {
+        val volume = ConversationVolume()
+        volume.begin(10, 20, 50, true, 1, owner)
+        assertEquals(9, volume.step(10, owner))
+        repeat(20) { volume.step(9, owner) } // The next step and its retry never landed.
+        assertFalse(volume.awaitingReadback)
+        assertNull(volume.step(0, owner))
+        assertFalse(volume.end(9, owner))
+        assertNull(volume.step(9, owner))
+        assertNull(volume.cancel(9, owner))
+    }
+
+    @Test fun repeatedStageReportsCannotRestartAStalledDuck() {
+        val volume = ConversationVolume()
+        volume.begin(10, 20, 50, true, 1, owner)
+        assertEquals(9, volume.step(10, owner))
+        val writes = List(20) {
+            volume.begin(9, 20, 50, true, 1, owner)
+            volume.step(9, owner)
+        }.filterNotNull()
+        assertEquals(listOf(8, 8), writes)
+        assertTrue(volume.end(9, owner))
+        assertEquals(10, volume.step(9, owner))
+    }
+
+    @Test fun stalledPartialRecoveryToTheOriginalLevelStillAllowsTheFinalRestore() {
+        val volume = ConversationVolume()
+        volume.begin(10, 20, 100, true, 1, owner)
+        volume.begin(10, 20, 100, true, 2, owner, reducedPercent = 90)
+        assertEquals(9, volume.step(10, owner))
+        volume.begin(9, 20, 100, true, 3, owner)
+        assertEquals(listOf(10, 10), List(20) { volume.step(9, owner) }.filterNotNull())
         assertTrue(volume.end(9, owner))
         assertEquals(10, volume.step(9, owner))
         assertNull(volume.step(10, owner))

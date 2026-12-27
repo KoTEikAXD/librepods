@@ -3,7 +3,6 @@ package me.kavishdevar.librepods.audio
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
-import android.bluetooth.BluetoothSocket
 import android.media.AudioManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -13,8 +12,12 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import me.kavishdevar.librepods.core.bluetooth.MacAddress
 import me.kavishdevar.librepods.core.bluetooth.aacp.AACPManager
+import me.kavishdevar.librepods.core.bluetooth.aacp.types.AudioSource
+import me.kavishdevar.librepods.core.bluetooth.aacp.types.AudioSourceType
+import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifier
 import me.kavishdevar.librepods.core.devices.AppleDevice
 import me.kavishdevar.librepods.core.devices.AppleMetadata
+import me.kavishdevar.librepods.core.devices.AppleState
 import me.kavishdevar.librepods.shizuku.BridgeState
 import me.kavishdevar.librepods.shizuku.ShizukuAudioClient
 import org.junit.Assert.*
@@ -31,13 +34,17 @@ class CallMicrophoneAdmissionTest {
         val device = mock(AppleDevice::class.java)
         val sink = mock(LivePcmConsumer::class.java)
         val aacp = mock(AACPManager::class.java)
-        val socket = mock(BluetoothSocket::class.java)
         lateinit var recover: (Long) -> Unit
         val bridgeState = MutableStateFlow(BridgeState(connected = true))
         val microphoneState = MutableStateFlow(MicrophoneState())
+        val route = MutableStateFlow(AppleState(controlSession = 3))
+        val playbackRequests = mutableListOf<String>()
+        var playback: (() -> Boolean) -> Boolean = { false }
         private val bridges = mockConstruction(ShizukuAudioClient::class.java, withSettings().defaultAnswer { invocation ->
-            if (invocation.method.name in listOf("connectNativePlayback", "restoreNativePlayback")) false
-            else Answers.RETURNS_DEFAULTS.answer(invocation)
+            if (invocation.method.name in listOf("connectNativePlayback", "restoreNativePlayback")) {
+                playbackRequests += invocation.method.name
+                playback(invocation.getArgument(1))
+            } else Answers.RETURNS_DEFAULTS.answer(invocation)
         }) { bridge, _ ->
             `when`(bridge.state).thenReturn(bridgeState)
             `when`(bridge.isMicrophonePrivacyBlocked()).thenReturn(false)
@@ -58,15 +65,15 @@ class CallMicrophoneAdmissionTest {
             `when`(context.checkSelfPermission(Manifest.permission.RECORD_AUDIO)).thenReturn(PackageManager.PERMISSION_GRANTED)
             `when`(audio.isMicrophoneMute).thenReturn(true)
             `when`(device.aacp).thenReturn(aacp)
+            `when`(device.state).thenReturn(route)
             `when`(device.macAddress).thenReturn(MacAddress("00:11:22:33:44:55"))
-            `when`(aacp.ownsAudioSocket(socket)).thenReturn(true)
             `when`(device.metadata).thenReturn(MutableStateFlow(AppleMetadata(modelNumber = "A3063")))
-            controller = ExperimentalAudioController(context, device, onActive)
+            controller = ExperimentalAudioController(context, device, { audio.mode != AudioManager.MODE_NORMAL }, onActive)
         }
         fun ownedCapture(generation: Long = 7) {
             microphoneState.value = MicrophoneState(MicrophonePhase.CAPTURING, generation)
             `when`(microphone.ownsLiveConsumer(sink)).thenReturn(true)
-            `when`(microphone.transportFor(generation)).thenReturn(socket)
+            `when`(microphone.ownsRecovery(generation)).thenReturn(true)
         }
         fun recovering(generation: Long = 7) {
             microphoneState.value = MicrophoneState(MicrophonePhase.RECOVERING, generation)
@@ -164,17 +171,108 @@ class CallMicrophoneAdmissionTest {
             f.ownedCapture()
             assertTrue(f.controller.armCallStopRecovery(f.sink))
             f.controller.clearCallStopRecovery(mock(LivePcmConsumer::class.java))
+            f.route.value = f.route.value.copy(stemPeerSelected = true, peerMediaGeneration = 1)
+            `when`(f.audio.mode).thenReturn(AudioManager.MODE_IN_COMMUNICATION)
             `when`(f.microphone.completeCallStopRecovery(7, f.sink)).thenReturn(true)
             f.recovering()
             verify(f.microphone).completeCallStopRecovery(7, f.sink)
             verify(f.microphone, never()).completeRecovery(anyLong(), anyBoolean())
+            assertTrue(f.playbackRequests.isEmpty())
+        }
+    }
+
+    @Test fun aHandsetCallAfterMicrophoneAdmissionPreventsProfileRecovery() {
+        for (join in listOf(false, true)) {
+            Fixture().use { f ->
+                f.ownedCapture()
+                `when`(f.microphone.canKeepPlayback(7)).thenReturn(join)
+                `when`(f.audio.mode).thenReturn(AudioManager.MODE_IN_COMMUNICATION)
+                f.recovering()
+                assertTrue(f.playbackRequests.isEmpty())
+                verify(f.microphone).completeRecovery(7, false)
+            }
+        }
+    }
+
+    @Test fun aCallDuringTheBridgeRequestRetiresTheJoinAndAnyFallbackCycle() {
+        for (join in listOf(false, true)) {
+            Fixture().use { f ->
+                f.ownedCapture()
+                `when`(f.microphone.canKeepPlayback(7)).thenReturn(join)
+                f.playback = { current ->
+                    assertTrue(current())
+                    `when`(f.audio.mode).thenReturn(AudioManager.MODE_IN_COMMUNICATION)
+                    assertFalse(current())
+                    `when`(f.audio.mode).thenReturn(AudioManager.MODE_NORMAL)
+                    assertFalse(current())
+                    !join
+                }
+                f.recovering()
+                assertEquals(listOf(if (join) "connectNativePlayback" else "restoreNativePlayback"), f.playbackRequests)
+                verify(f.microphone).completeRecovery(7, false)
+            }
+        }
+    }
+
+    @Test fun aLiveMicrophoneSocketCannotRecoverPlaybackForAnotherHost() {
+        val local = AppleState(controlSession = 3)
+        val peer = MacAddress("00:11:22:33:44:66")
+        for (remote in listOf(
+            local.copy(controlSession = 0),
+            local.copy(owns = false, liveControlReports = setOf(ControlCommandIdentifier.OWNS_CONNECTION)),
+            local.copy(audioSource = AudioSource(peer, AudioSourceType.MEDIA), remoteMediaSender = peer),
+            local.copy(stemPeerSelected = true, peerMediaGeneration = 1)
+        )) {
+            Fixture().use { f ->
+                f.ownedCapture()
+                f.route.value = remote
+                f.recovering()
+                assertTrue(f.playbackRequests.isEmpty())
+                verify(f.microphone).completeRecovery(7, false)
+            }
+        }
+    }
+
+    @Test fun handoffDuringNativeRecoveryRevokesBothJoinAndCycleEvenAfterHandback() {
+        for (join in listOf(true, false)) {
+            Fixture().use { f ->
+                f.ownedCapture()
+                `when`(f.microphone.canKeepPlayback(7)).thenReturn(join)
+                f.playback = { current ->
+                    assertTrue(current())
+                    f.route.value = f.route.value.copy(stemPeerSelected = true, peerMediaGeneration = 1)
+                    f.route.value = f.route.value.copy(stemPeerSelected = false)
+                    assertFalse(current())
+                    true
+                }
+                f.recovering()
+                assertEquals(listOf(if (join) "connectNativePlayback" else "restoreNativePlayback"), f.playbackRequests)
+                verify(f.microphone).completeRecovery(7, false)
+            }
+        }
+    }
+
+    @Test fun primarySwapKeepsLocalRecoveryButANewSessionCannotReuseItsGeneration() {
+        for (replaced in listOf(true, false)) {
+            Fixture().use { f ->
+                f.ownedCapture()
+                f.playback = { current ->
+                    f.route.value = if (replaced) AppleState(controlSession = 4)
+                        else f.route.value.copy(stemPrimaryGeneration = 1)
+                    current()
+                }
+                f.recovering()
+                assertEquals(listOf("restoreNativePlayback"), f.playbackRequests)
+                verify(f.microphone).completeRecovery(7, !replaced)
+            }
         }
     }
 
     @Test fun revokedOrChangedGenerationPermitCannotSkipRecovery() {
         for (invalidate in listOf<(Fixture) -> Unit>(
             { it.controller.clearCallStopRecovery(it.sink) },
-            { it.ownedCapture(8) })) {
+            { it.ownedCapture(8) },
+            { `when`(it.microphone.ownsRecovery(7)).thenReturn(false) })) {
             Fixture().use { f ->
                 f.ownedCapture()
                 assertTrue(f.controller.armCallStopRecovery(f.sink))

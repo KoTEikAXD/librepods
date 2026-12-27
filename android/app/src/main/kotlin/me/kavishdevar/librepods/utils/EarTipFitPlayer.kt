@@ -4,7 +4,6 @@ package me.kavishdevar.librepods.utils
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
-import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRouting
@@ -32,6 +31,12 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
+
+internal fun HearingPlaybackRoute.fitVolume(
+    original: Int, maximum: Int, read: () -> Int?, idle: () -> Boolean, write: (Int) -> Unit,
+) = SealTestVolume(original, maximum, read, canRestore = { !interrupted.get() && accepts(idle()) }) { value ->
+    if (!interrupted.get()) write(value)
+}
 
 /** Foreground seal check. Only the matching media route may receive a temporary volume setting. */
 internal object EarTipFitPlayer {
@@ -128,14 +133,22 @@ internal object EarTipFitPlayer {
             !expected.equals("02:00:00:00:00:00", true) && !expected.equals("00:00:00:00:00:00", true) &&
             actual.equals(expected, ignoreCase = true)
 
-    private fun AudioManager.interference() = mode != AudioManager.MODE_NORMAL ||
-        activeRecordingConfigurations.isNotEmpty() || activePlaybackConfigurations.any {
+    internal fun playbackInterrupted(
+        ownTrack: Boolean, players: Int, clipStartUnderruns: Int?, underruns: Int,
+    ) = players > (if (ownTrack) 1 else 0) || (clipStartUnderruns != null && underruns != clipStartUnderruns)
+
+    private fun AudioManager.interference(track: AudioTrack? = null, clipStartUnderruns: Int? = null): Boolean {
+        if (mode != AudioManager.MODE_NORMAL || activeRecordingConfigurations.isNotEmpty()) return true
+        val players = activePlaybackConfigurations
+        if (playbackInterrupted(track != null, players.size, clipStartUnderruns, track?.underrunCount ?: 0)) return true
+        return players.any {
             val attributes = it.audioAttributes
             attributes.contentType == AudioAttributes.CONTENT_TYPE_SPEECH ||
                 attributes.usage == AudioAttributes.USAGE_ASSISTANT ||
                 attributes.usage == AudioAttributes.USAGE_VOICE_COMMUNICATION ||
                 attributes.usage == AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING
         }
+    }
 
     @RequiresApi(36)
     private suspend fun prepare(
@@ -160,7 +173,8 @@ internal object EarTipFitPlayer {
         if (original == 0 || manager.isStreamMute(music)) return fail(Outcome.MUTED, "Muted")
         if (maximum < 2 || original !in 1..maximum || manager.isVolumeFixed)
             return fail(Outcome.VOLUME, "Media volume is unavailable")
-        if (manager.isMusicActive || manager.interference()) return fail(Outcome.BLOCKED, "Other audio in use")
+        fun idle() = !manager.isMusicActive && !manager.interference()
+        if (!idle()) return fail(Outcome.BLOCKED, "Other audio in use")
 
         val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -169,39 +183,37 @@ internal object EarTipFitPlayer {
         val minBytes = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
         if (minBytes <= 0) return fail(Outcome.BLOCKED, "Stereo PCM unavailable")
         lateinit var track: AudioTrack
-        val lost = AtomicBoolean()
-        val routeLost = AtomicBoolean()
+        val stopped = AtomicBoolean()
+        val route = HearingPlaybackRoute()
+        val interrupted = route.interrupted
         fun matchesTarget(output: AudioDeviceInfo) =
             output.id == target.id && expectedRoute(output.type, output.address, address)
-        fun exactRoute() = track.routedDevices.singleOrNull()?.let {
-            matchesTarget(it)
-        } == true
+        fun exactRoute() = route.accepts(track.routedDevices.singleOrNull()?.let(::matchesTarget) == true)
         // A preferred AudioTrack device does not by itself identify the system volume control.
         fun selectedLevel(): Int? {
-            if (routeLost.get() || manager.mode != AudioManager.MODE_NORMAL) return null
+            if (interrupted.get() || manager.mode != AudioManager.MODE_NORMAL) return null
             if (manager.isVolumeFixed || manager.getStreamMaxVolume(music) != maximum) return null
-            val selected = manager.getAudioDevicesForAttributes(attributes).singleOrNull() ?: return null
-            if (!matchesTarget(selected)) return null
-            return if (manager.isStreamMute(music)) 0 else manager.getStreamVolume(music)
+            val level = if (manager.isStreamMute(music)) 0 else manager.getStreamVolume(music)
+            val selected = manager.getAudioDevicesForAttributes(attributes).singleOrNull()
+            if (!route.accepts(selected?.let(::matchesTarget) == true)) return null
+            return level
         }
-        val level = SealTestVolume(original, maximum, ::selectedLevel) {
+        val level = route.fitVolume(original, maximum, ::selectedLevel, ::idle) {
             manager.setStreamVolume(music, it, 0)
         }
         fun stopNow() = synchronized(track) {
-            if (!lost.getAndSet(true)) {
+            if (!stopped.getAndSet(true)) {
                 runCatching { track.setVolume(0f) }
                 runCatching { track.pause() }
                 runCatching { track.flush() }
             }
         }
         val handler = Handler(Looper.getMainLooper())
-        val focus = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-            .setAudioAttributes(attributes).setWillPauseWhenDucked(true)
-            .setOnAudioFocusChangeListener({ change -> if (change < 0) stopNow() }, handler).build()
+        val focus = hearingFocus(attributes, interrupted, ::stopNow)
         val routing = AudioRouting.OnRoutingChangedListener {
             synchronized(track) {
-                if (signals.ready.isCompleted && !lost.get() && !runCatching { exactRoute() }.getOrDefault(false)) {
-                    routeLost.set(true)
+                if (route.confirmed && !stopped.get() && !runCatching { exactRoute() }.getOrDefault(false)) {
+                    interrupted.set(true)
                     stopNow()
                 }
             }
@@ -217,31 +229,30 @@ internal object EarTipFitPlayer {
                 return fail(Outcome.BLOCKED, "Audio focus unavailable")
             }
             currentCoroutineContext().ensureActive()
+            if (interrupted.get() || manager.interference()) return Outcome.INTERRUPTED
             track.play()
             val silence = ShortArray(BLOCK * 2)
             val deadline = SystemClock.elapsedRealtime() + 2_000
             var startedAt = 0L
             var offset = 0
             var queued = 0
+            var clipStartUnderruns: Int? = null
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val now = SystemClock.elapsedRealtime()
-                if (lost.get() || track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                if (interrupted.get() || track.playState != AudioTrack.PLAYSTATE_PLAYING) {
                     return fail(Outcome.INTERRUPTED, "Route or focus lost")
                 }
                 val routed = exactRoute()
                 val ready = signals.ready.isCompleted
-                if (!ready) {
-                    if (now >= deadline) return fail(Outcome.BLOCKED, "A2DP route unconfirmed")
-                } else if (!routed) {
-                    routeLost.set(true)
-                    return fail(Outcome.INTERRUPTED, "A2DP route changed")
-                }
-                if (manager.interference()) return fail(Outcome.INTERRUPTED, "Call, speech or microphone active")
-                val playing = ready || routed && track.playbackHeadPosition > 0
-                if (playing && !lost.get()) {
+                if (interrupted.get()) return fail(Outcome.INTERRUPTED, "A2DP route changed")
+                if (!ready && now >= deadline) return fail(Outcome.BLOCKED, "A2DP route unconfirmed")
+                if (manager.interference(track, clipStartUnderruns))
+                    return fail(Outcome.INTERRUPTED, "Other audio, recording or playback gap")
+                if (!route.confirmed && routed && track.playbackHeadPosition > 0) route.confirmed = true
+                if (route.confirmed && !interrupted.get()) {
                     when (level.prepare(now)) {
-                        SealTestVolume.State.READY -> if (!ready) signals.ready.complete(Unit)
+                        SealTestVolume.State.READY -> if (!ready && !interrupted.get()) signals.ready.complete(Unit)
                         SealTestVolume.State.CHANGED -> return fail(Outcome.CHANGED, "Media volume changed")
                         SealTestVolume.State.UNAVAILABLE -> return fail(
                             if (ready) Outcome.INTERRUPTED else Outcome.VOLUME, "Test level unavailable")
@@ -255,12 +266,14 @@ internal object EarTipFitPlayer {
                     if (offset > 0) {
                         // Only a successful stop may fade. Cancellation or route loss mutes immediately.
                         for (step in 3 downTo 1) {
-                            if (lost.get() || !exactRoute()) return Outcome.INTERRUPTED
-                            track.setVolume(step / 4f)
+                            synchronized(track) {
+                                if (interrupted.get() || !exactRoute()) return Outcome.INTERRUPTED
+                                track.setVolume(step / 4f)
+                            }
                             delay(5)
                         }
                     }
-                    return Outcome.COMPLETE
+                    return if (interrupted.get()) Outcome.INTERRUPTED else Outcome.COMPLETE
                 }
                 val audible = signals.ready.isCompleted && signals.start.isCompleted
                 if (audible && startedAt == 0L) startedAt = now
@@ -271,9 +284,11 @@ internal object EarTipFitPlayer {
                 val at = if (audible) offset else 0
                 val count = minOf(BLOCK * 2, source.size - at)
                 currentCoroutineContext().ensureActive()
-                if (audible && (lost.get() || !exactRoute())) return Outcome.INTERRUPTED
+                if (audible && (interrupted.get() || !exactRoute())) return Outcome.INTERRUPTED
                 val written = if (count > 0) track.write(source, at, count, AudioTrack.WRITE_NON_BLOCKING) else 0
                 if (written < 0) return fail(Outcome.INTERRUPTED, "PCM write failed")
+                // Priming can underrun. Anchor the counter only when the first clip samples enter the queue.
+                if (audible && offset == 0 && written > 0) clipStartUnderruns = track.underrunCount
                 if (audible) offset += written
                 queued += written / 2
                 delay(if (written == 0) 5 else 3)

@@ -31,13 +31,22 @@ if (channels == 2 && hPsyConfLong->sparseStereo && bands == psyData[1 - ch]->sfb
                 floorLd = quietFloor;
             } else {
                 // At 48 kHz / 480 samples each spectral line spans 50 Hz.
-                // Against broadband sound, preserve peaks below the ordinary
-                // floor through 8 kHz. Up to 2 kHz even peaks 12 dB above
-                // the floor can lose a level step. Wider boosts hurt high tones.
                 const int upperHz = hPsyConfLong->sfbOffset[peakBand + 1] * 50;
-                if ((upperHz <= 8000 && peak <= ordinaryFloor) ||
-                    (upperHz <= 2000 && peak <= FL2FXCONST_DBL(-29.0f / 64)))
+                const int lowerHz = hPsyConfLong->sfbOffset[peakBand] * 50;
+                if (hPsyConfLong->musicStereo && lowerHz < 8000 && peak <= FL2FXCONST_DBL(-28.0f / 64)) {
+                    // The adaptive threshold can erase the middle of a level
+                    // sweep. Protect both sides of a tone split by a band edge.
+                    auto* minSnr = psyOutChannel[ch]->sfbMinSnrLdData;
+                    for (int band = fixMax(peakBand - 1, 0); band <= fixMin(peakBand + 1, bands - 1); ++band) {
+                        if (pSfbEnergyLdData[ch][band] >= peak - FL2FXCONST_DBL(7.0f / 64))
+                            minSnr[band] = fixMin(minSnr[band], FL2FXCONST_DBL(-8.0f / 64));
+                    }
                     floorLd = FL2FXCONST_DBL(-41.0f / 64);
+                } else if ((upperHz <= 8000 && peak <= ordinaryFloor) ||
+                           (upperHz <= 2000 && peak <= FL2FXCONST_DBL(-29.0f / 64))) {
+                    // Retain the precision encoder's measured thresholds.
+                    floorLd = FL2FXCONST_DBL(-41.0f / 64);
+                }
             }
         }
     }

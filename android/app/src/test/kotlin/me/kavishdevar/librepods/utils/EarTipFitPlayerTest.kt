@@ -10,12 +10,87 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import me.kavishdevar.librepods.utils.EarTipFitPlayer.Outcome
 import org.junit.Assert.*
 import org.junit.Test
 
 class EarTipFitPlayerTest {
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun restoreChecksForOtherAudioAfterTheFitTrackDrains() = runTest {
+        for (original in listOf(16, 6)) {
+            for (busy in listOf(false, true)) {
+                val route = HearingPlaybackRoute().apply { confirmed = true }
+                var index = original
+                val writes = mutableListOf<Int>()
+                val idleChecks = mutableListOf<Long>()
+                val start = testScheduler.currentTime
+                val volume = route.fitVolume(original, 25,
+                    read = { index.takeUnless { route.interrupted.get() } },
+                    idle = {
+                        val elapsed = testScheduler.currentTime - start
+                        idleChecks += elapsed
+                        // The released track is still visible early in the drain.
+                        elapsed >= 250 && !busy
+                    },
+                ) { index = it; writes += it }
+                assertEquals(SealTestVolume.State.WAIT, volume.prepare(0))
+                assertEquals(SealTestVolume.State.WAIT, volume.prepare(10))
+                assertEquals(SealTestVolume.State.READY, volume.prepare(210))
+                assertEquals(!busy, volume.restore(210))
+                assertEquals(!busy, volume.restore(210))
+                assertEquals(listOf(300L), idleChecks)
+                assertEquals(if (busy) listOf(12) else listOf(12, original), writes)
+                assertEquals(busy, route.interrupted.get())
+            }
+        }
+    }
+
+    @Test fun lossOfFocusDuringTheIdleCheckVetoesTheRestoreWrite() = runTest {
+        val route = HearingPlaybackRoute().apply { confirmed = true }
+        var index = 16
+        val volume = route.fitVolume(16, 25,
+            read = { index.takeUnless { route.interrupted.get() } },
+            idle = { route.interrupted.set(true); true },
+        ) { index = it }
+        assertEquals(SealTestVolume.State.WAIT, volume.prepare(0))
+        assertFalse(volume.restore(10))
+        assertEquals(12, index)
+    }
+
+    @Test fun theFinalIdleCheckCannotOverwriteANewOutputOrManualVolume() = runTest {
+        for (replacement in listOf(null, 0, 7)) {
+            val route = HearingPlaybackRoute().apply { confirmed = true }
+            var index: Int? = 16
+            val writes = mutableListOf<Int>()
+            val volume = route.fitVolume(16, 25, read = { index }, idle = {
+                index = replacement
+                true
+            }) { index = it; writes += it }
+            assertEquals(SealTestVolume.State.WAIT, volume.prepare(0))
+            assertEquals(replacement != null, volume.restore(10))
+            assertEquals(listOf(12), writes)
+            assertEquals(replacement, index)
+        }
+    }
+
+    @Test fun competingPlaybackBlocksEntryAndInterruptsAnActiveFit() {
+        assertFalse(EarTipFitPlayer.playbackInterrupted(false, 0, null, 0))
+        assertTrue(EarTipFitPlayer.playbackInterrupted(false, 1, null, 0))
+        assertFalse(EarTipFitPlayer.playbackInterrupted(true, 0, null, 0))
+        assertFalse(EarTipFitPlayer.playbackInterrupted(true, 1, null, 0))
+        assertTrue(EarTipFitPlayer.playbackInterrupted(true, 2, null, 0))
+        assertTrue(EarTipFitPlayer.playbackInterrupted(true, 2, 1, 1))
+    }
+
+    @Test fun onlyUnderrunsAfterTheFirstClipWriteInterruptTheFit() {
+        for (count in 0..3) assertFalse(EarTipFitPlayer.playbackInterrupted(true, 1, null, count))
+        assertFalse(EarTipFitPlayer.playbackInterrupted(true, 1, 3, 3))
+        assertTrue(EarTipFitPlayer.playbackInterrupted(true, 1, 3, 4))
+        assertTrue(EarTipFitPlayer.playbackInterrupted(true, 1, 3, 0))
+    }
+
     @Test fun onlyExactA2dpPair() {
         val address = "12:34:56:78:9A:BC"
         val a2dp = AudioDeviceInfo.TYPE_BLUETOOTH_A2DP

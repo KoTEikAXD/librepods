@@ -4,12 +4,15 @@ package me.kavishdevar.librepods.services
 import android.os.SystemClock
 import java.io.PrintWriter
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.AudioSourceType
+import me.kavishdevar.librepods.core.bluetooth.aacp.packet.StemPressPacket
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifier
 import me.kavishdevar.librepods.core.bluetooth.att.types.hearingAidSettingsWritable
 import me.kavishdevar.librepods.core.bluetooth.att.types.parseTransparencySettingsResponse
 import me.kavishdevar.librepods.core.devices.AppleDevice
+import me.kavishdevar.librepods.core.devices.AppleState
 import me.kavishdevar.librepods.core.devices.DeviceComponent
 import me.kavishdevar.librepods.core.devices.SettingsReadStatus
+import me.kavishdevar.librepods.core.devices.StemGestureControlState
 import me.kavishdevar.librepods.core.devices.chargeToFullAvailability
 import me.kavishdevar.librepods.core.devices.effectiveControl
 import me.kavishdevar.librepods.core.devices.effectiveEarDetection
@@ -34,6 +37,7 @@ internal fun dumpNativeSettings(writer: PrintWriter, index: Int, device: AppleDe
         "host_auto_pause=${settings.hostAutoPause} left=${worn(DeviceComponent.LEFT)} right=${worn(DeviceComponent.RIGHT)}")
     writer.println("settings_conversation device_index=$index stage=${state.conversationAwarenessState} " +
         "sequence=${state.conversationAwarenessSequence} pause_music=${settings.conversationAwarenessPauseMusicEnabled}")
+    dumpStemSettings(writer, index, state, device.stemGestureControlState.value)
     val listening = ControlCommandIdentifier.LISTENING_MODE
     writer.println("settings_control device_index=$index control=LISTENING_MODE received=${mode(state.controlStates[listening])} " +
         "live_report=${listening in state.liveControlReports} requested=${mode(state.requestedControls[listening])}")
@@ -59,6 +63,15 @@ internal fun dumpNativeSettings(writer: PrintWriter, index: Int, device: AppleDe
         "pending=${modes.pending?.name ?: "none"} uncertain=${modes.uncertain?.name ?: "none"} " +
         "accommodations_pending=${state.accommodationsRequest.pending} accommodations_result=${state.accommodationsRequest.result?.name ?: "none"} " +
         "accommodations_phone=${flag(report?.phoneEnabled)} accommodations_media=${flag(report?.mediaEnabled)}")
+}
+
+private fun dumpStemSettings(writer: PrintWriter, index: Int, state: AppleState, request: StemGestureControlState) {
+    val stems = request.takeIf { it.session == state.controlSession && it.ownerGeneration == state.stemActionGeneration }
+    val owns = state.owns.takeIf { ControlCommandIdentifier.OWNS_CONNECTION in state.liveControlReports }
+    writer.println("settings_stems device_index=$index hosts=${state.connectedDevices.size} source=${state.audioSource.type.name} " +
+        "unresolved_pair=${state.unresolvedStemPair} live_owns=${flag(owns)} permitted=${state.stemControlPermitted} " +
+        "generation=${state.stemActionGeneration} eligible=${flag(stems?.eligible)} requested_mask=${stems?.requestedMask ?: "unknown"} " +
+        "requested_button_send=${flag(stems?.requestedButtonSend)} recent_presses=${state.aacpPackets.count { it is StemPressPacket }}")
 }
 
 private fun dumpFullChargeSettings(writer: PrintWriter, index: Int, device: AppleDevice) {

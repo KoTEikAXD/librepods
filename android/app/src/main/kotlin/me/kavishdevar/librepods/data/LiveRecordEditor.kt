@@ -81,7 +81,9 @@ internal class LiveRecordEditor(scope: CoroutineScope, private val read: () -> L
         val next = transform((desired ?: confirmed).copyOf())?.copyOf() ?: return false
         if (!valid(next)) return false
         if (matches(desired ?: confirmed, next)) return true
-        desired = next
+        // Returning to the original before dispatch needs no full-record write.
+        // Once a write has started its reversal must still be sent after readback.
+        desired = next.takeUnless { inFlight == null && matches(confirmed, it) }
         sequence++
         publish()
         signal.trySend(Unit)

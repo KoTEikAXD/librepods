@@ -33,6 +33,7 @@ import kotlin.math.roundToInt
 internal fun NoisePanel(device: AppleDevice, session: Long) {
     var live by remember { mutableStateOf(SplNoise()) }
     var check by remember { mutableStateOf(NoiseCheck()) }
+    var measuredBy by remember { mutableStateOf<SplNoise?>(null) }
     var running by remember { mutableStateOf(false) }
     val stop = remember { AtomicBoolean(false) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -47,18 +48,20 @@ internal fun NoisePanel(device: AppleDevice, session: Long) {
             }
         }
     }
-    NoiseCard(live, check, running) {
+    NoiseCard(live, check, running, measuredBy) {
         if (running) {
             stop.set(true)
             check = check.copy(phase = NoisePhase.STOPPING)
         } else if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             val expected = live
+            measuredBy = expected
             stop.set(false)
             running = true
             check = NoiseCheck(NoisePhase.CHECKING)
             scope.launch {
                 try {
-                    check = device.checkNoise(session, expected, stop::get) { check = it }
+                    val result = device.checkNoise(session, expected, stop::get) { check = it }
+                    check = if (stop.get()) result.copy(finalRoom = null) else result
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
@@ -72,7 +75,11 @@ internal fun NoisePanel(device: AppleDevice, session: Long) {
 }
 
 @Composable
-internal fun NoiseCard(live: SplNoise, check: NoiseCheck, running: Boolean, click: () -> Unit) {
+internal fun NoiseCard(
+    live: SplNoise, check: NoiseCheck, running: Boolean, measuredBy: SplNoise? = null, click: () -> Unit,
+) {
+    val sameProvider = measuredBy?.sameProvider(live) == true
+    val verified = !running && sameProvider && check.mode == SilentModeResult.RESTORED && check.profileMatches == true
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(stringResource(R.string.noise_title), style = MaterialTheme.typography.titleLarge)
@@ -89,7 +96,12 @@ internal fun NoiseCard(live: SplNoise, check: NoiseCheck, running: Boolean, clic
                 NoisePhase.STARTING -> R.string.noise_starting
                 NoisePhase.MEASURING -> R.string.noise_active
                 NoisePhase.STOPPING -> R.string.noise_stopping
-                NoisePhase.DONE -> if (check.varied) R.string.noise_done else R.string.noise_fixed
+                NoisePhase.DONE -> when {
+                    !sameProvider -> null
+                    !check.varied -> R.string.noise_fixed
+                    verified && check.finalRoom != null -> R.string.noise_done
+                    else -> null
+                }
                 NoisePhase.NO_DATA -> R.string.noise_no_data
                 NoisePhase.BUSY -> if (check.mode == null || check.mode == SilentModeResult.BUSY) R.string.noise_busy else null
                 NoisePhase.UNCONFIRMED -> null
@@ -103,8 +115,9 @@ internal fun NoiseCard(live: SplNoise, check: NoiseCheck, running: Boolean, clic
                 else -> null
             }
             mode?.let { Text(stringResource(it)) }
-            check.profileMatches?.let { Text(stringResource(if (it) R.string.noise_profile_ok else R.string.noise_profile_diff)) }
-            if (!running && check.mode == SilentModeResult.RESTORED && check.profileMatches == true) {
+            if (check.profileMatches == false) Text(stringResource(R.string.noise_profile_diff))
+            if (verified) {
+                Text(stringResource(R.string.noise_profile_ok))
                 check.finalRoom?.let {
                     Text(stringResource(R.string.noise_final, stringResource(roomLabel(it))),
                         style = MaterialTheme.typography.titleMedium)

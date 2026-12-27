@@ -26,6 +26,7 @@ class EarTipFitTransportTest {
     private val writes = mutableListOf<Pair<Any, ByteArray>>()
     private val events = mutableListOf<String>()
     private var onStart: () -> Boolean = { true }
+    private var stopSucceeds = true
     private val fit = EarTipFitTransport(
         current = { current },
         nowNanos = { now },
@@ -34,7 +35,7 @@ class EarTipFitTransportTest {
             assertSame(current, source)
             beforeWrite()
             writes += source to bytes
-            if (bytes.contentEquals(start)) onStart() else true
+            if (bytes.contentEquals(start)) onStart() else stopSucceeds
         },
         ackTimeoutMs = 100,
         resultTimeoutMs = 100,
@@ -109,6 +110,37 @@ class EarTipFitTransportTest {
         fit.receive(original, ack, now)
         fit.receive(original, full, now)
         assertStartedAndStopped()
+    }
+
+    @Test fun failedStopDiscardsAnOtherwisePassingMeasurementWithoutRetryingTheWrite() = runBlocking {
+        onStart = { fit.receive(original, ack, now) }
+        stopSucceeds = false
+        val result = async(start = CoroutineStart.UNDISPATCHED) { fit.run(original) {} }
+        fit.receive(original, full, now)
+        assertNull(result.await())
+        assertTrue("result" in events && "stop-failed" in events)
+        assertStartedAndStopped()
+    }
+
+    @Test fun failedStopKeepsTheFailureCooldownForLateRepliesOnTheSameSocket() = runBlocking {
+        onStart = { fit.receive(original, ack, now) }
+        stopSucceeds = false
+        val first = async(start = CoroutineStart.UNDISPATCHED) { fit.run(original) {} }
+        fit.receive(original, full, now)
+        first.await()
+
+        stopSucceeds = true
+        now += 1_000_000_000L
+        val early = async(start = CoroutineStart.UNDISPATCHED) { fit.run(original) {} }
+        fit.receive(original, full, now)
+        assertNull(early.await())
+        assertTrue("cooldown" in events)
+        assertStartedAndStopped()
+
+        now += 4_000_000_000L
+        val fresh = async(start = CoroutineStart.UNDISPATCHED) { fit.run(original) {} }
+        fit.receive(original, full, now)
+        assertEquals(EarTipFit.decode(full), fresh.await())
     }
 
     @Test fun twoTimeoutsAreDistinctAndReleaseTheSlot() = runBlocking {

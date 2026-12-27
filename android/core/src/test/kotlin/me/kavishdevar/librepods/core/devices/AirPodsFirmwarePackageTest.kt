@@ -142,7 +142,8 @@ class AirPodsFirmwarePackageTest {
             correct.copy(archiveSize = bytes.size - 1L), correct.copy(archiveSize = bytes.size + 1L))) {
             assertNull(AirPodsFirmwarePackage.inspect(descriptor, bytes.inputStream()))
         }
-        for (wrong in listOf(archive(packageId = "A3122"), archive(catalogId = null), archive(declaredSize = 4096), archive(rowOffset = 100),
+        for (wrong in listOf(archive(packageId = "A3122"), archive(catalogId = null), archive(declaredSize = 4096),
+            archive(rowOffset = 0), archive(rowOffset = 83), archive(rowOffset = 100),
             archive(entryName = "../other/firmware.uarp"), "invalid".encodeToByteArray())) {
             assertNull(AirPodsFirmwarePackage.inspect(asset(wrong), wrong.inputStream()))
         }

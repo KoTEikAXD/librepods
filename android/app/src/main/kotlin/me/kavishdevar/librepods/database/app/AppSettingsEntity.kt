@@ -20,6 +20,7 @@ data class AppSettingsEntity(
     val overrideMaterialColor: Color? = null,
     val fontSettings: FontSettings = FontSettings(),
 
+    // Retained for Room v1 compatibility only. The window now requests its fastest rate automatically.
     val useHighestRefreshRate: Boolean = false,
 
     val debugMode: Boolean = false,

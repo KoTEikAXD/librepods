@@ -115,11 +115,12 @@ Helpers are not activated automatically and do not alter gesture calibration.
 7. Five seconds without live samples times out. Failed writes cannot create an
    unbounded Start loop. Disabled streams remain disabled after discovery.
 
-Android's debug interval now updates the active owned stream, persisting only
-after success. Requests are whole milliseconds from 20..1000 ms; legacy WX is
-clamped to at least 40 ms. Opening the screen does not send the initial slider
-value. Old preferences were never applied, so an explicit-choice marker preserves
-current defaults.
+Android saves the debug motion interval after a successful update to the
+active stream. Requests use whole milliseconds from 20 to 1000 ms. Legacy
+WX requires at least 40 ms. Opening the screen does not send the initial
+slider value. Only an explicit choice overrides the default. The separate
+[heart rate request](../docs/protocol/sensors.md#heart-rate-on-android)
+uses a fixed one-second interval.
 
 ## Report sizes
 

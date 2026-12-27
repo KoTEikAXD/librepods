@@ -29,6 +29,13 @@ internal class StemGestureSession<T : Any>(
     val executionGeneration: Long? get() = execution?.ownerGeneration
     val contextOwnerGeneration: Long get() = context.ownerGeneration
 
+    fun canRearmMask(token: T, epoch: Long, generation: Long, capabilities: Set<BaseCapability>): Boolean {
+        val active = execution ?: return false
+        return active.token === token && active.epoch == epoch && active.ownerGeneration == generation &&
+            active.plan.mask != 0 && BaseCapability.STEM_CONFIG in capabilities &&
+            active.plan.actions.values.all { it.supportedBy(capabilities) }
+    }
+
     val state: StemGestureControlState get() = StemGestureControlState(
         desiredMask = desired.mask,
         requestedMask = requestedMask,

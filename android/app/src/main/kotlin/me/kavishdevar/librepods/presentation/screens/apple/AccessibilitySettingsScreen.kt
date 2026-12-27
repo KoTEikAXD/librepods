@@ -71,7 +71,8 @@ internal fun AccessibilitySettingsContent(ui: AppleUiState, navigateBack: (() ->
     setLoudSoundReduction: (Boolean) -> Unit = {},
     navigateToStemGestureSettings: (() -> Unit)? = null) {
     val state = ui.state
-    val capabilities = AirPodsSpecs.getSpec(ui.metadata.model).baseCapabilities
+    val spec = AirPodsSpecs.getSpec(ui.metadata.model)
+    val capabilities = spec.baseCapabilities
     val useGestureShortcut = BaseCapability.STEM_CONFIG in capabilities && navigateToStemGestureSettings != null
     fun value(id: ControlCommandIdentifier) = state.effectiveControl(id, ui.settings)?.firstOrNull()?.toInt()?.and(255)
     StyledScaffold(title = stringResource(R.string.accessibility), navigateBack = navigateBack) { top, bottom ->
@@ -81,12 +82,14 @@ internal fun AccessibilitySettingsContent(ui: AppleUiState, navigateBack: (() ->
             if (useGestureShortcut) StyledListItem(contentText = stringResource(R.string.stem_press_swipe_settings),
                 onClick = navigateToStemGestureSettings)
             else StemPressTimingControls(ui, setInt)
-            val oneBud = ControlCommandIdentifier.ONE_BUD_ANC_MODE
-            StyledToggle(title = stringResource(R.string.noise_control),
-                label = stringResource(R.string.noise_cancellation_single_airpod),
-                description = stringResource(R.string.noise_cancellation_single_airpod_description),
-                checked = value(oneBud) == 1,
-                onCheckedChange = { setBoolean(oneBud, it) })
+            if (spec.supportsSingleBudAnc) {
+                val oneBud = ControlCommandIdentifier.ONE_BUD_ANC_MODE
+                StyledToggle(title = stringResource(R.string.noise_control),
+                    label = stringResource(R.string.noise_cancellation_single_airpod),
+                    description = stringResource(R.string.noise_cancellation_single_airpod_description),
+                    checked = value(oneBud) == 1,
+                    onCheckedChange = { setBoolean(oneBud, it) })
+            }
             if (BaseCapability.LOUD_SOUND_REDUCTION in capabilities)
                 StyledToggle(label = stringResource(R.string.loud_sound_reduction),
                     description = stringResource(R.string.loud_sound_reduction_description),

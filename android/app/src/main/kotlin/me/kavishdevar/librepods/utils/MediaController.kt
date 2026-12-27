@@ -27,6 +27,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.KeyEvent
 import me.kavishdevar.librepods.core.devices.AppleSettings
+import me.kavishdevar.librepods.core.devices.hasActiveMedia
 
 object MediaController {
     private val conversationVolume = ConversationVolume()
@@ -38,6 +39,12 @@ object MediaController {
     private var pauseDeadline = 0L
     private const val PAUSE_ACK_MS = 750L
     private const val CONVERSATION_RELEASE_MS = 300L
+    // Local freshness bound, measured from packet arrival even if the observer is busy.
+    private const val SPEECH_START_WINDOW_MS = 2_000L
+    private data class PendingSpeech(val owner: Any, val address: String, val atMs: Long) {
+        fun fresh(now: Long) = now - atMs in 0 until SPEECH_START_WINDOW_MS
+    }
+    private var pendingSpeech: PendingSpeech? = null
     private var microphoneCaptureActive = false
     private val mediaAttributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
     private lateinit var audioManager: AudioManager
@@ -63,11 +70,12 @@ object MediaController {
     @Synchronized
     fun setMicrophoneCaptureActive(active: Boolean) {
         microphoneCaptureActive = active
-        if (active) conversationVolume.owner?.let { cancelConversation(it) }
+        if (active) retireConversationForCall()
     }
 
     @Synchronized
     private fun observeConversationPlayback(active: Boolean) {
+        if (!active && conversationPause == ConversationPause.NONE) pendingSpeech = null
         if (conversationPause == ConversationPause.REQUESTED) {
             // An ignored media key must not turn a later manual stop into our pause.
             if (SystemClock.elapsedRealtime() >= pauseDeadline) conversationPause = ConversationPause.NONE
@@ -78,12 +86,32 @@ object MediaController {
         }
     }
 
+    // Require positive media evidence before ducking or pausing. Missing
+    // player metadata must never acknowledge a pause or authorize a resume.
+    private fun mediaPlaying(): Boolean = audioManager.isMusicActive &&
+        runCatching { hasActiveMedia(audioManager.activePlaybackConfigurations) }.getOrDefault(false)
+
     @Synchronized
     fun startSpeaking(stage: Int, owner: Any, address: String, settings: AppleSettings,
+        receivedAtMs: Long = SystemClock.elapsedRealtime(),
         stillCurrent: () -> Boolean = { true }) {
+        val now = SystemClock.elapsedRealtime()
+        val pending = pendingSpeech?.takeIf { it.owner === owner && it.address == address && it.fresh(now) }
+        if (pendingSpeech?.owner === owner && stage != 12) pendingSpeech = null
         if (volumeReserved || microphoneCaptureActive) return
+        if ((stage == 1 || stage == 12) && now - receivedAtMs !in 0 until SPEECH_START_WINDOW_MS) return
         if (!settings.validConversationLevels() || audioManager.mode != AudioManager.MODE_NORMAL) return
-        if (stage !in 1..3 || (stage != 1 && (!conversationVolume.owns(owner) || !conversationVolume.speaking))) return
+        val confirm = stage == 2 && pending != null && receivedAtMs >= pending.atMs
+        val ongoing = conversationVolume.owns(owner) && conversationVolume.speaking
+        if (stage == 12) {
+            if (ongoing || pending != null) return
+            if (isMediaRoute(address) && mediaPlaying() && stillCurrent()) {
+                pendingSpeech = PendingSpeech(owner, address, receivedAtMs)
+            }
+            return
+        }
+        if (stage != 1 && !ongoing && !confirm) return
+        if (stage !in 1..3 || !stillCurrent()) return
         // An event from another connected pair must not retire the selected pair's fade.
         if (!isMediaRoute(address)) {
             cancelConversation(owner, restoreVolume = false)
@@ -92,18 +120,19 @@ object MediaController {
         if (!conversationVolume.owns(owner)) {
             conversationVolume.owner?.let { cancelConversation(it, restoreVolume = false) }
         }
+        pendingSpeech = null
         val first = !conversationVolume.speaking
         // Speech is also reported during silent sensor checks and with the player idle.
-        if (first && conversationPause == ConversationPause.NONE && !audioManager.isMusicActive) return
+        if (first && conversationPause == ConversationPause.NONE && !mediaPlaying()) return
         if (!conversationVolume.begin(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC),
             audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC), settings.conversationAwarenessVolume,
             settings.relativeConversationAwarenessVolumeEnabled, stage, owner,
             reducedPercent = settings.conversationAwarenessReducedVolume,
-            pauseMusic = settings.conversationAwarenessPauseMusicEnabled)) return
+            pauseMusic = settings.conversationAwarenessPauseMusicEnabled, confirmedSecondStage = confirm)) return
         conversationAddress = address
         if (!conversationVolume.pauseOnly) conversationPause = ConversationPause.NONE
         if (first && conversationVolume.pauseOnly && conversationPause == ConversationPause.NONE) {
-            if (!audioManager.isMusicActive || !isMediaRoute(address) || !stillCurrent()) {
+            if (!mediaPlaying() || !isMediaRoute(address) || !stillCurrent()) {
                 cancelConversation(owner, restoreVolume = false)
                 return
             }
@@ -116,6 +145,7 @@ object MediaController {
 
     @Synchronized
     fun stopSpeaking(owner: Any, stillCurrent: () -> Boolean = { true }, canResume: () -> Boolean) {
+        if (pendingSpeech?.owner === owner) pendingSpeech = null
         if (!conversationVolume.owns(owner) || !conversationVolume.speaking) return
         if (!isMediaRoute(conversationAddress)) {
             cancelConversation(owner, restoreVolume = false)
@@ -129,19 +159,32 @@ object MediaController {
 
     @Synchronized
     fun retireConversationForCall() {
+        pendingSpeech = null
         conversationVolume.owner?.let { cancelConversation(it) }
+    }
+
+    // An output can switch away and back between the last speech report and delayed Play.
+    @Synchronized
+    internal fun retireConversationForOtherRoute(current: (String?) -> Boolean) {
+        if (pendingSpeech?.let { !current(it.address) } == true) pendingSpeech = null
+        val owner = conversationVolume.owner ?: return
+        if (!current(conversationAddress)) cancelConversation(owner, restoreVolume = false)
     }
 
     /** Retiring a transport must never resume media or restore another route's volume. */
     @Synchronized
     fun cancelConversation(owner: Any, restoreVolume: Boolean = true) {
+        if (pendingSpeech?.owner === owner) pendingSpeech = null
         if (!conversationVolume.owns(owner)) return
         volumeTransition?.let(handler::removeCallbacks)
         volumeTransition = null
         conversationPause = ConversationPause.NONE
         val current = runCatching { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(-1)
         val allowed = restoreVolume && current >= 0 && isMediaRoute(conversationAddress)
-        if (allowed && conversationVolume.waitForCancellation(current, owner)) {
+        val pending = allowed && runCatching { restoreConversationVolume(current, owner) }
+            .onFailure { Log.w("MediaController", "Could not restore conversation volume", it) }
+            .getOrDefault(false)
+        if (pending) {
             volumeTransition = object : Runnable {
                 override fun run() = synchronized(this@MediaController) {
                     if (volumeTransition === this) cancelConversation(owner)
@@ -149,24 +192,39 @@ object MediaController {
             }.also { handler.postDelayed(it, 50) }
             return
         }
-        val restore = conversationVolume.cancel(current, owner, restoreAllowed = allowed)
-        restore?.let {
-            runCatching {
-                val maximum = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-                if (audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == current && isMediaRoute(conversationAddress)) {
-                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, it.coerceAtMost(maximum), 0)
-                }
-            }.onFailure { error -> Log.w("MediaController", "Could not restore conversation volume", error) }
-        }
+        conversationVolume.cancel(current, owner, restoreAllowed = false)
         conversationAddress = null
+    }
+
+    private fun restoreConversationVolume(current: Int, owner: Any): Boolean {
+        val restore = conversationVolume.cancellationStep(current, owner)
+        if (restore != null) writeConversationVolume(current, restore, owner)
+        return conversationVolume.awaitingReadback
+    }
+
+    private fun writeConversationVolume(current: Int, level: Int, owner: Any, stillCurrent: () -> Boolean = { true }) {
+        // A swipe or volume scale change during the route check retires the whole fade.
+        val unchanged = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) == conversationVolume.originalMaximum &&
+            audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) == current
+        if (!unchanged || !isMediaRoute(conversationAddress) || !stillCurrent()) {
+            conversationVolume.releaseVolume()
+            return
+        }
+        runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, level, 0) }
+            .onFailure { Log.w("MediaController", "Checking volume after failed write", it) }
+        // Confirm synchronous changes now so a subsequent user mute always wins.
+        conversationVolume.observe(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC), owner)
     }
 
     // Exclude other volume writers while the repair or test runs. Playback callbacks
     // must still be able to take the monitor during Binder waits and repair ramps.
-    private inline fun <T> withVolumeReservation(action: () -> T): T? {
+    private inline fun <T> withVolumeReservation(waitForSpeech: Boolean, action: () -> T): T? {
         synchronized(this) {
             if (volumeReserved || microphoneCaptureActive) return null
             if (conversationVolume.speaking || volumeTransition != null) return null
+            // A routine sync poll can wait for the second speech report. An explicit test interrupts it.
+            if (waitForSpeech && pendingSpeech?.fresh(SystemClock.elapsedRealtime()) == true) return null
+            pendingSpeech = null
             volumeReserved = true
         }
         try {
@@ -176,9 +234,9 @@ object MediaController {
         }
     }
 
-    internal fun withIdleMediaVolume(action: () -> Unit) = withVolumeReservation(action) != null
+    internal fun withIdleMediaVolume(action: () -> Unit) = withVolumeReservation(waitForSpeech = true, action) != null
 
-    internal suspend fun <T> withFitVolume(action: suspend () -> T): T? = withVolumeReservation { action() }
+    internal suspend fun <T> withFitVolume(action: suspend () -> T): T? = withVolumeReservation(waitForSpeech = false) { action() }
 
     internal fun isMediaRoute(address: String?): Boolean = address != null && runCatching {
         audioManager.getAudioDevicesForAttributes(mediaAttributes).singleOrNull()?.address
@@ -217,12 +275,7 @@ object MediaController {
                     }
                     updateConversationPause(canResume, stillCurrent)
                     val next = conversationVolume.step(current, owner)
-                    if (next != null) {
-                        runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0) }
-                            .onFailure { Log.w("MediaController", "Checking volume after failed write", it) }
-                        // Confirm synchronous changes now so a subsequent user mute always wins.
-                        conversationVolume.observe(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC), owner)
-                    }
+                    if (next != null) writeConversationVolume(current, next, owner, stillCurrent)
                     if (next != null || conversationVolume.awaitingReadback ||
                         conversationPause == ConversationPause.REQUESTED) {
                         handler.postDelayed(this, 50)

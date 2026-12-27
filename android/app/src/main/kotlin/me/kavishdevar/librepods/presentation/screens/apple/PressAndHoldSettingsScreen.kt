@@ -100,11 +100,13 @@ internal fun NoiseModeCycleSettings(state: AppleState, settings: AppleSettings, 
     val id = ControlCommandIdentifier.LISTENING_MODE_CONFIGS
     val allowOff = state.effectiveAllowOff(settings, metadata.modelNumber)
     val supported = metadata.supportedNoiseModeCycleMask(allowOff)
-    val current = noiseModeCycleValue(state.effectiveControl(id, settings))?.takeIf { validNoiseModeCycle(it, supported) }
+    val current = noiseModeCycleValue(state.effectiveControl(id, settings))
     val confirmed = id in state.liveControlReports && state.requestedControls[id] == null &&
         current != null && noiseModeCycleValue(state.controlStates[id]) == current
     var draft by remember(state.controlSession, metadata, supported, liveCycle?.revision) { mutableStateOf<Int?>(null) }
-    val chosen = draft ?: liveCycle?.displayed ?: current ?: 0
+    // A saved or pending cycle can still include Off after it has been hidden.
+    // Keep the visible selections and validate the next edit against the supported modes.
+    val chosen = (draft ?: liveCycle?.displayed ?: current ?: 0) and supported
     LaunchedEffect(confirmed, current, liveCycle?.displayed) {
         if (draft == liveCycle?.displayed || confirmed && draft == current) draft = null
     }

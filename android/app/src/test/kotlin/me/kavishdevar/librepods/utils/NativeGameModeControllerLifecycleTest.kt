@@ -14,6 +14,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import me.kavishdevar.librepods.BuildConfig
 import me.kavishdevar.librepods.core.bluetooth.MacAddress
 import me.kavishdevar.librepods.core.bluetooth.aacp.AACPManager
 import me.kavishdevar.librepods.core.bluetooth.aacp.ListeningSession
@@ -33,14 +34,17 @@ import org.robolectric.util.ReflectionHelpers
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class NativeGameModeControllerLifecycleTest {
-    private class Fixture : AutoCloseable {
+    private class Fixture(configure: AppleDevice.() -> Unit = {}) : AutoCloseable {
         val parent = CoroutineScope(SupervisorJob())
+        val sessions = MutableStateFlow<ListeningSession?>(null)
         val archive = mock(MticDiagnosticsArchive::class.java).apply {
-            `when`(listening).thenReturn(MutableStateFlow(null))
+            `when`(listening).thenReturn(sessions)
         }
         val device = mock(AppleDevice::class.java).apply {
             `when`(connectionState).thenReturn(MutableStateFlow(ConnectionState.DISCONNECTED))
             `when`(audioDiagnostics).thenReturn(archive)
+            // Finish stubbing before the controller starts polling the same mock.
+            configure()
         }
         val controller = NativeGameModeController(device, parent) { false }
         val runner = ReflectionHelpers.getField<Job>(controller, "runner")
@@ -79,16 +83,17 @@ class NativeGameModeControllerLifecycleTest {
     }
 
     @Test fun queuedWritesRequireUninterruptedLocalControlEvenWithoutRemoteMedia() {
-        Fixture().use { f ->
+        val states = MutableStateFlow(AppleState(controlSession = 22, owns = false))
+        Fixture {
             val socket = mock(BluetoothSocket::class.java)
-            val aacp = mock(AACPManager::class.java)
-            val states = MutableStateFlow(AppleState(controlSession = 22, owns = false))
-            `when`(f.device.macAddress).thenReturn(MacAddress("00:11:22:33:44:55"))
-            `when`(f.device.state).thenReturn(states)
-            `when`(f.device.aacp).thenReturn(aacp)
-            `when`(aacp.captureAudioSocket()).thenReturn(socket)
-            `when`(aacp.ownsAudioSocket(socket)).thenReturn(true)
-            `when`(f.device.connectionState).thenReturn(MutableStateFlow(ConnectionState.CONNECTED))
+            val manager = mock(AACPManager::class.java)
+            `when`(macAddress).thenReturn(MacAddress("00:11:22:33:44:55"))
+            `when`(state).thenReturn(states)
+            `when`(aacp).thenReturn(manager)
+            `when`(manager.captureAudioSocket()).thenReturn(socket)
+            `when`(manager.ownsAudioSocket(socket)).thenReturn(true)
+            `when`(connectionState).thenReturn(MutableStateFlow(ConnectionState.CONNECTED))
+        }.use { f ->
             val ports = ReflectionHelpers.getField<NativeGameModePorts>(f.controller, "ports")
             fun capture() = ReflectionHelpers.callInstanceMethod<GameControlOwner?>(f.controller, "captureControl")
             val original = checkNotNull(capture()) // No explicit ownership report yet.
@@ -104,6 +109,48 @@ class NativeGameModeControllerLifecycleTest {
             assertTrue(ports.owns(fresh))
             states.value = states.value.copy(remoteMediaGeneration = 1)
             assertFalse(ports.owns(fresh))
+
+            // Same socket, explicit ownership and native lease throughout. Only the media host changes.
+            val queued = checkNotNull(capture())
+            fun mayWrite() = NativeGameTargetGuard.finalWrite(ports.owns(queued), 60, 110, 100, 1, 1, true, 200)
+            states.value = states.value.copy(stemPrimaryGeneration = 2)
+            assertTrue(mayWrite())
+            states.value = states.value.copy(stemPeerSelected = true, peerMediaGeneration = 1)
+            assertTrue(states.value.localControlPermitted)
+            assertNull(capture())
+            states.value = states.value.copy(stemPeerSelected = false)
+            assertFalse(mayWrite())
+            assertTrue(ports.owns(checkNotNull(capture())))
+        }
+    }
+
+    @Test fun queuedPrefillSurvivesOnlyTargetEditsAndNeverAnInterruption() = runBlocking {
+        Fixture().use { f ->
+            val controller = f.controller
+            fun mayPrefill(epoch: Long) = NativeGameTargetGuard.finalWrite(true, 150, 110, 100,
+                epoch, controller.targetEpoch(prefill = true), true, 200, prefill = true)
+            controller.setDesiredOn(true, 30)
+            val prefill = controller.targetEpoch(prefill = true)
+            val low = controller.targetEpoch(prefill = false)
+            controller.setDesiredOn(true, 60)
+            assertTrue(mayPrefill(prefill))
+            if (!BuildConfig.GAME_RECEIVER_TARGET_LOCKED) {
+                assertFalse(NativeGameTargetGuard.finalWrite(true, 30, 110, 100, low,
+                    controller.targetEpoch(prefill = false), true, 200, gameTargetMs = 30))
+            }
+            controller.setDesiredOn(true, 60, adaptiveBuffer = true)
+            assertTrue(mayPrefill(prefill))
+
+            controller.setDesiredOn(false)
+            controller.setDesiredOn(true)
+            assertFalse(mayPrefill(prefill))
+            val beforeMic = controller.targetEpoch(prefill = true)
+            assertTrue(controller.suspendForMicrophone())
+            controller.resumeAfterMicrophone()
+            assertFalse(mayPrefill(beforeMic))
+            val beforeClose = controller.targetEpoch(prefill = true)
+            controller.close()
+            assertFalse(mayPrefill(beforeClose))
         }
     }
 
@@ -122,12 +169,11 @@ class NativeGameModeControllerLifecycleTest {
 
     @Test fun suspensionClearsSenderEvidenceEvenWithoutAnotherPoll() = runBlocking {
         Fixture().use { f ->
-            val active = MutableStateFlow<ListeningSession?>(ListeningSession(7, 2, 1, 200, 150))
-            `when`(f.archive.listening).thenReturn(active)
+            f.sessions.value = ListeningSession(7, 2, 1, 200, 150)
             assertTrue(f.controller.suspendForMicrophone())
             verify(f.archive).observeSender(7L, null)
             f.controller.resumeAfterMicrophone()
-            active.value = ListeningSession(8, 2, 1, 400, 350)
+            f.sessions.value = ListeningSession(8, 2, 1, 400, 350)
             f.controller.close()
             verify(f.archive).observeSender(8L, null)
         }

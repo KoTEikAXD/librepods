@@ -43,8 +43,8 @@ void MediaController::handleEarDetection(EarDetection *earDetection)
 
   if (earDetectionBehavior == PauseWhenOneRemoved)
   {
-    shouldPause = !primaryInEar || !secondaryInEar;
-    shouldResume = primaryInEar && secondaryInEar;
+    shouldResume = earDetection->allUncasedPodsInEar();
+    shouldPause = !shouldResume;
   }
   else if (earDetectionBehavior == PauseWhenBothRemoved)
   {
@@ -83,47 +83,24 @@ void MediaController::setEarDetectionBehavior(EarDetectionBehavior behavior)
 bool MediaController::isActiveOutputDeviceAirPods() {
   QString defaultSink = m_pulseAudio->getDefaultSink();
   LOG_DEBUG("Default sink: " << defaultSink);
-  return !connectedDeviceMacAddress.isEmpty() && defaultSink.contains(connectedDeviceMacAddress, Qt::CaseInsensitive);
+  return !connectedDeviceMacAddress.isEmpty() && defaultSink.startsWith("bluez") &&
+         defaultSink.contains(connectedDeviceMacAddress, Qt::CaseInsensitive);
 }
 
-void MediaController::handleConversationalAwareness(const QByteArray &data) {
+void MediaController::handleConversationalAwareness(const QByteArray &data, QDeadlineTimer fresh) {
   if (data.size() != 10 || !data.startsWith(AirPodsPackets::ConversationalAwareness::DATA_HEADER)) {
     LOG_ERROR("Invalid conversational awareness packet");
     return;
   }
 
   const auto flag = static_cast<uint8_t>(data[9]);
-  if (flag == 1)
-    m_pulseAudio->lowerForConversation(connectedDeviceMacAddress);
-  else if (flag == 4 || flag == 6 || flag == 7 || flag == 8 || flag == 9)
+  if ((flag == 1 || flag == 2 || flag == 12) && !fresh.hasExpired())
+    m_pulseAudio->lowerForConversation(connectedDeviceMacAddress, flag, fresh);
+  else if (flag == 4 || (flag >= 6 && flag <= 10))
     endConversation();
-  // Stages 2 and 3 still mean speech. Unknown reports leave the current fade alone.
+  // Stage 3 and unknown reports leave the current fade alone.
 }
 
-
-QString MediaController::getPreferredA2dpProfile() {
-  if (m_deviceOutputName.isEmpty()) {
-    return QString();
-  }
-
-  if (!m_cachedA2dpProfile.isEmpty() &&
-      m_pulseAudio->isProfileAvailable(m_deviceOutputName, m_cachedA2dpProfile)) {
-    return m_cachedA2dpProfile;
-  }
-
-  QStringList profiles = {"a2dp-sink-sbc_xq", "a2dp-sink-sbc", "a2dp-sink"};
-
-  for (const QString &profile : profiles) {
-    if (m_pulseAudio->isProfileAvailable(m_deviceOutputName, profile)) {
-      LOG_INFO("Selected best available A2DP profile: " << profile);
-      m_cachedA2dpProfile = profile;
-      return profile;
-    }
-  }
-
-  m_cachedA2dpProfile.clear();
-  return QString();
-}
 
 void MediaController::activateA2dpProfile() {
   tryActivateA2dpProfile(true);
@@ -134,7 +111,12 @@ void MediaController::tryActivateA2dpProfile(bool allowRetry) {
   if (m_deviceOutputName.isEmpty() || !allowRetry)
     m_deviceOutputName = getAudioDeviceName();
 
-  const QString preferredProfile = getPreferredA2dpProfile();
+  const auto profile = m_pulseAudio->playbackProfile(m_deviceOutputName, m_cachedA2dpProfile);
+  if (profile.state == PlaybackProfile::Stereo || profile.state == PlaybackProfile::InUse) {
+    m_profileRetry.stop();
+    return;
+  }
+  const QString preferredProfile = profile.stereoName;
   if (preferredProfile.isEmpty()) {
     // The Bluetooth card can appear after the connection event.
     if (allowRetry && !m_profileRetry.isActive()) m_profileRetry.start(2000);
@@ -159,6 +141,9 @@ void MediaController::removeAudioOutputDevice() {
     return;
   }
   
+  const auto profile = m_pulseAudio->playbackProfile(m_deviceOutputName);
+  if (profile.state != PlaybackProfile::Stereo) return;
+  m_cachedA2dpProfile = profile.stereoName;
   LOG_INFO("Removing AirPods as audio output device");
   if (!m_pulseAudio->setCardProfile(m_deviceOutputName, "off")) {
     LOG_ERROR("Failed to remove AirPods as audio output device");
@@ -168,12 +153,12 @@ void MediaController::removeAudioOutputDevice() {
 void MediaController::setConnectedDeviceMacAddress(const QString &macAddress) {
   if (connectedDeviceMacAddress != macAddress) {
     pausedByAppServices.clear();
+    m_cachedA2dpProfile.clear();
     m_profileRetry.stop();
     endConversation();
   }
   connectedDeviceMacAddress = macAddress;
   m_deviceOutputName = getAudioDeviceName();
-  m_cachedA2dpProfile.clear();
   LOG_INFO("Device output name set to: " << m_deviceOutputName);
 }
 

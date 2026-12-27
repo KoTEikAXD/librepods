@@ -124,7 +124,8 @@ struct Runtime {
                 if(packet_entering && status.packets.ready && !failed) { packet_entering=false; ready=true; }
                 if(packet_restoring) {
                     packet_restoring=false; cleanup=true;
-                    if(status.packets.dirty && status.error==Pixel17HciStatus::Ok) status.error=Pixel17HciStatus::Malformed;
+                    if(status.packets.dirty && status.error==Pixel17HciStatus::Ok)
+                        status.error=status.packets.error==Pixel17HciStatus::Ok ? Pixel17HciStatus::Malformed : status.packets.error;
                 }
             }
         }
@@ -345,12 +346,12 @@ struct Runtime {
         {
             std::lock_guard<std::mutex> lock(mutex);
             finishing=true; packet_entering=false; owner=status.owner;
-            if(packets && (status.packets.dirty || status.packets.pending)) {
+            // A rejected mask stays dirty, but only an outstanding command blocks flush cleanup.
+            if(status.packets.pending) { status.phase=Pixel17GamePhase::Quarantined; return; }
+            if(packets && status.packets.dirty && !packet_restore_attempted) {
                 current_command=Command::WriteFlush; // Packet restore requires the original media route.
                 command_phase=Pixel17GamePhase::Restoring;
                 status.phase=Pixel17GamePhase::Restoring; status.restore_pending=true;
-                if(status.packets.pending) { status.phase=Pixel17GamePhase::Quarantined; return; }
-                if(packet_restore_attempted) { status.phase=Pixel17GamePhase::Quarantined; status.busy=false; return; }
                 packet_restoring=true; packet_cleanup=true;
             }
         }
@@ -637,7 +638,8 @@ struct Runtime {
         { std::lock_guard<std::mutex> lock(r.mutex);
           if(r.status.serial!=start.serial || !r.status.busy || r.status.phase!=Pixel17GamePhase::Reading) return;
           owner=r.status.owner; cancelled=r.status.cancelled;
-          track_acl=r.use_acl_priority && r.status.operation==Pixel17GameOperation::Prepare; }
+          // Flush and packet settings belong to the physical link even without the priority hook.
+          track_acl=r.packets && r.status.operation!=Pixel17GameOperation::Read; }
         if(cancelled) { r.restore(); return; }
         if(track_acl) {
             const auto epoch=r.packets->acl_epoch(owner);

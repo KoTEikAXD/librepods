@@ -302,7 +302,7 @@ class FirmwareUpdateConnectionTest {
         assertTrue(controller.progress.value!!.caseOnly)
     }
 
-    @Test fun installReopensFailedDiscoveryOnTheSameConnection() {
+    @Test fun discoveryAndInstallCanReopenFailedDiscoveryOnTheSameConnection() {
         val socket = socket()
         val image = mock(VerifiedFirmwareImage::class.java)
         val offer = offerFor(FirmwareFamily.PRO_3)
@@ -319,12 +319,23 @@ class FirmwareUpdateConnectionTest {
             drain()
             val discoveryWrites = writes.map { it.toList() }
             assertTrue(discoveryWrites.isNotEmpty())
-            writes.clear()
-            failWrite = true
-            tested.feed(socket, byteArrayOf(4, 0, 4, 0, 0x4f, 0, 8, 0, 0, 0x17, 0, 2, 0, 1, 0, 1))
-            assertEquals(1, writes.size)
-            writes.clear()
-            failWrite = false
+            fun interruptDiscovery() {
+                writes.clear()
+                failWrite = true
+                tested.feed(socket, byteArrayOf(4, 0, 4, 0, 0x4f, 0, 8, 0, 0, 0x17, 0, 2, 0, 1, 0, 1))
+                assertEquals(1, writes.size)
+                writes.clear()
+                failWrite = false
+            }
+            interruptDiscovery()
+            assertFalse(tested.begin(this.socket(), null, scope))
+            assertTrue(tested.begin(socket, null, scope))
+            drain()
+            assertEquals(discoveryWrites, writes.map { it.toList() })
+            assertFalse(tested.begin(socket, null, scope))
+            assertEquals(0, downloads)
+
+            interruptDiscovery()
             assertTrue(tested.begin(socket, asset, scope, caseOnly = true))
             drain()
             assertEquals(discoveryWrites, writes.take(discoveryWrites.size).map { it.toList() })

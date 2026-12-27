@@ -129,6 +129,13 @@ internal class NativeGameTransportServer private constructor(
                             catch (_: RuntimeException) { null }
                         fields?.takeIf { VolumeProof.parse(it) != null }
                             ?: return reply(request, NativeGameTransportRules.UNAVAILABLE)
+                    } else if (request.interval == NativeGameTransportRules.RECONFIRM_LISTENING_LEVEL) {
+                        val sent = try { ExactVolumeSession.reconfirmListeningLevel(request.peer!!) }
+                            catch (_: LinkageError) { false }
+                            catch (expected: ReflectiveOperationException) { false }
+                            catch (_: RuntimeException) { false }
+                        if (!sent) return reply(request, NativeGameTransportRules.UNAVAILABLE)
+                        longArrayOf()
                     } else ExactVolumeSession.request(ownerSerial, request.peer!!.copyOf(), request.interval,
                         request.volumeTarget)
                         .also { check(it.size == 5) }

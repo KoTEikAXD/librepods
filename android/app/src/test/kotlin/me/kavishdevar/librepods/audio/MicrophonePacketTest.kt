@@ -17,7 +17,7 @@ class MicrophonePacketTest {
         val result = MicrophonePacket.parse(packet(
             record(0xffff_ffffL, ByteArray(255) { it.toByte() }),
             record(0, byteArrayOf(1, 2)),
-            record(0, byteArrayOf(3)),
+            record(0, byteArrayOf(3, 4)),
         ))
         assertEquals(3, result.size)
         assertEquals(0xffff_ffffL, result[0].timestamp)
@@ -27,7 +27,7 @@ class MicrophonePacketTest {
     }
 
     @Test fun packetClockAtOffset18IsUnsignedLittleEndianAndIndependentOfUnitPosition() {
-        val packet = packet(record(12, byteArrayOf(3))).apply {
+        val packet = packet(record(12, byteArrayOf(3, 4))).apply {
             byteArrayOf(0x78, 0x56, 0x34, 0xfe.toByte()).copyInto(this, 18)
         }
         assertEquals(12L, MicrophonePacket.parse(packet).single().timestamp)
@@ -42,7 +42,8 @@ class MicrophonePacketTest {
     }
 
     @Test fun aBadTailRejectsTheWholeSdu() {
-        val good = packet(record(10, byteArrayOf(1)))
+        val good = packet(record(10, byteArrayOf(1, 2)))
+        assertInvalid(good + record(11, byteArrayOf(0xff.toByte())))
         for (tail in listOf(byteArrayOf(1), ByteArray(5), byteArrayOf(0, 0, 0, 0, 2, 1)))
             assertInvalid(good + tail)
     }
@@ -52,7 +53,7 @@ class MicrophonePacketTest {
         assertTrue(MicrophonePacket.isMicrophoneMessage(stop))
         assertFalse(MicrophonePacket.isAudio(stop))
         assertInvalid(stop)
-        val wrongHeader = packet(record(0, byteArrayOf(1))).apply { this[5] = 1 }
+        val wrongHeader = packet(record(0, byteArrayOf(1, 2))).apply { this[5] = 1 }
         assertFalse(MicrophonePacket.isMicrophoneMessage(wrongHeader))
         assertInvalid(wrongHeader)
     }

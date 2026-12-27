@@ -2,26 +2,28 @@
 package me.kavishdevar.librepods.utils
 
 import android.content.Context
+import me.kavishdevar.librepods.core.devices.HearingBackup
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
+import java.nio.file.StandardCopyOption
 import java.util.zip.CRC32
 
 /** A plain binary record plus a four-byte corruption check. Only the main app writes it. */
 internal class HearingBackupStore(private val directory: File) {
     constructor(context: Context) : this(context.noBackupFilesDir)
 
-    fun load(pair: String): ByteArray? {
-        val target = fileFor(pair)
+    fun load(pair: String, beforeImport: Boolean = false): ByteArray? = synchronized(lock) {
+        val target = fileFor(pair, beforeImport)
         val input = try {
             Files.newInputStream(target.toPath())
         } catch (_: NoSuchFileException) {
-            return null
+            return@synchronized null
         }
-        return DataInputStream(input).use {
+        DataInputStream(input).use {
             val size = target.length() - Int.SIZE_BYTES
             require(size in 1..4096L)
             val payload = ByteArray(size.toInt()).also(it::readFully)
@@ -31,9 +33,30 @@ internal class HearingBackupStore(private val directory: File) {
     }
 
     fun saveNew(pair: String, payload: ByteArray) = synchronized(lock) {
-        require(payload.size in 1..4096)
-        val target = fileFor(pair)
-        check(!target.exists())
+        write(pair, verifiedSnapshot(pair, payload), beforeImport = false)
+    }
+
+    /** Keep the immutable original and a separate snapshot taken just before the latest import. */
+    fun saveBeforeImport(pair: String, payload: ByteArray, expectedPrevious: ByteArray? = null) = synchronized(lock) {
+        val snapshot = verifiedSnapshot(pair, payload)
+        val original = load(pair)
+        val previous = load(pair, beforeImport = true)
+        // A review can create an empty slot. Only the exact snapshot reviewed may be replaced.
+        check(previous.contentEquals(expectedPrevious))
+        // A surviving undo snapshot means this isn't a first import. Preserve it if the original was lost.
+        check(previous == null || original != null)
+        if (original != null) checkNotNull(HearingBackup.decode(pair, original))
+        if (previous != null) checkNotNull(HearingBackup.decode(pair, previous))
+        if (original == null) write(pair, snapshot, beforeImport = false)
+        if (!snapshot.contentEquals(previous)) write(pair, snapshot, beforeImport = true)
+    }
+
+    private fun verifiedSnapshot(pair: String, payload: ByteArray): ByteArray =
+        requireNotNull(HearingBackup.decode(pair, payload)).encode()
+
+    private fun write(pair: String, payload: ByteArray, beforeImport: Boolean) {
+        val target = fileFor(pair, beforeImport)
+        if (!beforeImport) check(!target.exists())
         val temp = File.createTempFile("hearing-", ".pending", directory)
         try {
             FileOutputStream(temp).use { stream ->
@@ -41,17 +64,22 @@ internal class HearingBackupStore(private val directory: File) {
                 DataOutputStream(stream).writeInt(checksum(payload))
                 stream.fd.sync()
             }
-            // Publish the complete file without replacing an earlier original.
-            Files.move(temp.toPath(), target.toPath())
-            check(payload.contentEquals(load(pair)))
+            if (beforeImport) {
+                Files.move(temp.toPath(), target.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } else {
+                Files.move(temp.toPath(), target.toPath())
+            }
+            check(payload.contentEquals(load(pair, beforeImport)))
         } finally {
             Files.deleteIfExists(temp.toPath())
         }
     }
 
-    private fun fileFor(pair: String): File {
+    private fun fileFor(pair: String, beforeImport: Boolean): File {
         require(pair.matches(Regex("[0-9a-f]{64}")))
-        return File(directory, "hearing-original-$pair.bin")
+        val slot = if (beforeImport) "before-import" else "original"
+        return File(directory, "hearing-$slot-$pair.bin")
     }
 
     private fun checksum(bytes: ByteArray) = CRC32().apply { update(bytes) }.value.toInt()

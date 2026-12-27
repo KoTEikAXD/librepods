@@ -13,11 +13,13 @@ internal data class IslandPlacement(val expandedWidth: Int, val expandedHeight: 
 internal fun islandPlacement(bounds: Rect, insets: Insets, camera: RectF?, density: Float, settings: IslandSettings): IslandPlacement {
     fun dp(value: Int) = (value * density).roundToInt()
     val defaults = IslandSettings()
-    val safeWidth = (bounds.width() - insets.left - insets.right - dp(32)).coerceAtLeast(1)
+    val availableWidth = (bounds.width() - insets.left - insets.right).coerceAtLeast(1)
+    val safeWidth = (availableWidth - dp(32)).coerceAtLeast(1)
     val maximumWidth = minOf(dp(420), safeWidth)
     val width = (if (settings.expandedWidth == defaults.expandedWidth) dp(420) else settings.expandedWidth.roundToInt())
         .coerceIn(minOf(dp(280), maximumWidth), maximumWidth)
-    val y = if (settings.offsetY != defaults.offsetY) settings.offsetY.roundToInt().coerceAtLeast(0)
+    // A saved portrait offset can exceed the current height. Match the size and position slider.
+    val y = if (settings.offsetY != defaults.offsetY) settings.offsetY.roundToInt().coerceIn(0, bounds.height() / 4)
         else camera?.let { (it.top - dp(6)).roundToInt().coerceAtLeast(dp(6)) } ?: (insets.top + dp(12))
     val contentTop = camera?.takeIf { y < it.bottom }?.let { (it.bottom - y + dp(4)).roundToInt() } ?: dp(16)
     val minimumHeight = dp(160) + contentTop + if (settings.showListeningModeControl) dp(80) else 0
@@ -27,7 +29,12 @@ internal fun islandPlacement(bounds: Rect, insets: Insets, camera: RectF?, densi
         camera?.let { (it.height() + dp(12)).roundToInt() } ?: 0)
     val compactWidth = maxOf(settings.compactWidth.roundToInt(), dp(96),
         camera?.let { (it.width() + dp(12)).roundToInt() } ?: 0).coerceAtMost(safeWidth)
-    val xLimit = ((safeWidth - maxOf(width, compactWidth)) / 2).coerceAtLeast(0)
+    // CENTER_HORIZONTAL uses the entire display because the overlay opts out of fitting insets.
+    // Preserve a centered camera alignment where it fits, then clamp against each side separately.
+    val widest = maxOf(width, compactWidth)
+    val centeredLeft = (bounds.width() - widest) / 2
+    val minX = insets.left + (availableWidth - safeWidth) / 2 - centeredLeft
+    val maxX = minX + (safeWidth - widest)
     return IslandPlacement(width, height, compactWidth, compactHeight,
-        settings.offsetX.roundToInt().coerceIn(-xLimit, xLimit), y, contentTop, maximumHeight)
+        settings.offsetX.roundToInt().coerceIn(minX, maxX), y, contentTop, maximumHeight)
 }

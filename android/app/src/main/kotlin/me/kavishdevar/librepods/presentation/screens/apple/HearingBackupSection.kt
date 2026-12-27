@@ -15,6 +15,7 @@ import me.kavishdevar.librepods.core.devices.HearingBackup
 import me.kavishdevar.librepods.core.devices.HearingChange
 import me.kavishdevar.librepods.core.devices.HearingReading
 import me.kavishdevar.librepods.core.devices.HearingRestoreResult
+import me.kavishdevar.librepods.core.devices.awaitingHearingReports
 import me.kavishdevar.librepods.core.devices.hearingBackupPair
 import me.kavishdevar.librepods.core.devices.readHearingBackup
 import me.kavishdevar.librepods.core.devices.restoreHearingBackup
@@ -30,13 +31,16 @@ private class BackupView(
     val changes = if (saved != null && reading != null) saved.changesFrom(reading.profile) else emptySet()
 }
 
-private class BackupSession(private val device: AppleDevice, private val pair: String, private val session: Long) {
+private class BackupSession(
+    private val device: AppleDevice, private val pair: String, private val session: Long,
+    private val beforeImport: Boolean,
+) {
     private val store = HearingBackupStore(device.context)
 
     suspend fun perform(action: HearingBackupAction? = null, previous: BackupView? = null): BackupView =
         withContext(Dispatchers.IO) {
             val saved = try {
-                store.load(pair)?.let { HearingBackup.decode(pair, it) ?: return@withContext BackupView(UNREADABLE) }
+                store.load(pair, beforeImport)?.let { HearingBackup.decode(pair, it) ?: return@withContext BackupView(UNREADABLE) }
             } catch (_: Exception) {
                 return@withContext BackupView(UNREADABLE)
             }
@@ -61,7 +65,7 @@ private class BackupSession(private val device: AppleDevice, private val pair: S
                     }, saved)
                 }
                 val live = device.readHearingBackup(session, pair) ?: return@withContext BackupView(UNAVAILABLE)
-                if (action == HearingBackupAction.SAVE && saved == null) {
+                if (action == HearingBackupAction.SAVE && !beforeImport && saved == null) {
                     store.saveNew(pair, live.profile.encode())
                     return@withContext BackupView(SAVED, live.profile, live)
                 }
@@ -95,59 +99,75 @@ internal fun HearingBackupSection(viewModel: AppleViewModel, state: AppleState, 
         HearingBackupPanel(PARTIAL) {}
         return
     }
-    if (state.gainSwipeUnconfirmed) {
-        HearingBackupPanel(WAIT_FOR_SWIPE) {}
-        return
-    }
     key(device, pair, state.controlSession) {
-        val scope = rememberCoroutineScope()
-        val session = remember { BackupSession(device, pair, state.controlSession) }
-        var view by remember { mutableStateOf(BackupView(LOADING)) }
-        LaunchedEffect(session) { view = session.perform() }
-        val visible = view
-        // Discard the previous comparison if an editor or another host changes a setting.
-        val expected = visible.reading?.profile ?: visible.saved?.takeIf { visible.status == RESTORED }
-        LaunchedEffect(expected, state.hearingModes, state.hearingAidData, state.transparencyData, state.controlStates,
-            state.requestedControls) {
-            if (expected != null && view === visible && !expected.stillMatches(device.state.value)) {
-                view = BackupView(STORED, visible.saved)
-            }
+        BackupSlot(viewModel, state, device, pair, beforeImport = false)
+        if (!BuildConfig.PRIVATE_AUDIOGRAM_TRIAL) {
+            BackupSlot(viewModel, state, device, pair, beforeImport = true)
         }
-        val extras = visible.saved?.let {
-            stringResource(when {
-                it.hasGainSwipe && it.hasSupport -> R.string.hearing_backup_extra
-                it.hasGainSwipe -> R.string.hearing_backup_no_region
-                it.hasSupport -> R.string.hearing_backup_no_gain
-                else -> R.string.hearing_backup_neither
-            })
+    }
+}
+
+@Composable
+private fun BackupSlot(
+    viewModel: AppleViewModel, state: AppleState, device: AppleDevice, pair: String, beforeImport: Boolean,
+) {
+    val scope = rememberCoroutineScope()
+    val session = remember { BackupSession(device, pair, state.controlSession, beforeImport) }
+    var view by remember { mutableStateOf(BackupView(LOADING)) }
+    LaunchedEffect(session) { view = session.perform() }
+    val visible = view
+    val waitingForSettings = state.awaitingHearingReports
+    LaunchedEffect(visible.status, waitingForSettings) {
+        if (visible.status == WAIT_FOR_SETTINGS && !waitingForSettings && view === visible) {
+            view = BackupView(if (visible.saved == null) EMPTY else STORED, visible.saved)
         }
-        val coverage = if (visible.saved?.fittingWritable == false || visible.reading?.profile?.fittingWritable == false) {
-            listOfNotNull(stringResource(R.string.hearing_backup_read_only), extras).joinToString("\n")
-        } else extras
-        val changes = visible.changes.map { change ->
-            stringResource(when (change) {
-                HearingChange.FITTING -> if (BuildConfig.PRIVATE_AUDIOGRAM_TRIAL && visible.status == DIFFERENT)
-                    R.string.hearing_trial_exact else if (visible.reading != null &&
-                    visible.saved?.onlyOwnVoiceChangedInFitting(visible.reading.profile) == true)
-                    R.string.own_voice_amplification else R.string.hearing_backup_fitting
-                HearingChange.TRANSPARENCY -> R.string.hearing_backup_transparency
-                HearingChange.ACTIVATION -> R.string.hearing_backup_activation
-                HearingChange.SOURCE -> R.string.hearing_backup_source
-                HearingChange.DESTINATIONS -> R.string.hearing_backup_outputs
-                HearingChange.CURVES -> R.string.hearing_backup_curves
-                HearingChange.GAIN_SWIPE -> R.string.hearing_backup_swipe
-                HearingChange.SUPPORT -> R.string.hearing_backup_support
-            })
+    }
+    if (beforeImport && (visible.status == EMPTY || visible.status == LOADING)) return
+    // Discard the previous comparison if an editor or another host changes a setting.
+    val expected = visible.reading?.profile ?: visible.saved?.takeIf { visible.status == RESTORED }
+    LaunchedEffect(expected, state.hearingModes, state.hearingAidData, state.transparencyData, state.controlStates,
+        state.requestedControls, state.gainSwipeUnconfirmed, state.boostUnconfirmed,
+        state.liveControlReports, state.accommodationsRequest, state.stemPrimarySwitching, state.liveWearReport) {
+        if (expected != null && view === visible && !expected.stillMatches(device.state.value)) {
+            view = BackupView(STORED, visible.saved)
         }
-        val canTest = BuildConfig.PRIVATE_AUDIOGRAM_TRIAL && visible.status == MATCH &&
-            visible.saved?.temporaryAudiogram() != null
-        HearingBackupPanel(visible.status, changes, coverage, canTest) { action ->
-            if (view === visible && visible.status != BUSY) {
-                if (viewModel.hearingEditorsIdle()) {
-                    view = BackupView(BUSY)
-                    scope.launch { view = session.perform(action, visible) }
-                } else view = BackupView(UNAVAILABLE)
-            }
+    }
+    val extras = visible.saved?.let {
+        stringResource(when {
+            it.hasGainSwipe && it.hasSupport -> R.string.hearing_backup_extra
+            it.hasGainSwipe -> R.string.hearing_backup_no_region
+            it.hasSupport -> R.string.hearing_backup_no_gain
+            else -> R.string.hearing_backup_neither
+        })
+    }
+    val coverage = if (visible.saved?.fittingWritable == false || visible.reading?.profile?.fittingWritable == false) {
+        listOfNotNull(stringResource(R.string.hearing_backup_read_only), extras).joinToString("\n")
+    } else extras
+    val changes = visible.changes.map { change ->
+        stringResource(when (change) {
+            HearingChange.FITTING -> if (BuildConfig.PRIVATE_AUDIOGRAM_TRIAL && visible.status == DIFFERENT)
+                R.string.hearing_trial_exact else if (visible.reading != null &&
+                visible.saved?.onlyOwnVoiceChangedInFitting(visible.reading.profile) == true)
+                R.string.own_voice_amplification else R.string.hearing_backup_fitting
+            HearingChange.TRANSPARENCY -> R.string.hearing_backup_transparency
+            HearingChange.ACTIVATION -> R.string.hearing_backup_activation
+            HearingChange.SOURCE -> R.string.hearing_backup_source
+            HearingChange.DESTINATIONS -> R.string.hearing_backup_outputs
+            HearingChange.CURVES -> R.string.hearing_backup_curves
+            HearingChange.GAIN_SWIPE -> R.string.hearing_backup_swipe
+            HearingChange.SUPPORT -> R.string.hearing_backup_support
+        })
+    }
+    val canTest = BuildConfig.PRIVATE_AUDIOGRAM_TRIAL && visible.status == MATCH &&
+        visible.saved?.temporaryAudiogram() != null
+    HearingBackupPanel(visible.status, changes, coverage, canTest, beforeImport) { action ->
+        if (view === visible && visible.status != BUSY) {
+            val current = device.state.value
+            if (current.awaitingHearingReports) view = BackupView(WAIT_FOR_SETTINGS, visible.saved)
+            else if (viewModel.hearingEditorsIdle()) {
+                view = BackupView(BUSY)
+                scope.launch { view = session.perform(action, visible) }
+            } else view = BackupView(UNAVAILABLE)
         }
     }
 }

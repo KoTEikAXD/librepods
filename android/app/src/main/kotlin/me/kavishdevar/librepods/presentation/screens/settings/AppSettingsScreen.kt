@@ -127,16 +127,6 @@ fun AppSettingsScreen(
                         }
                     },
                 )
-
-                styledToggle(
-                    label = stringResource(R.string.use_highest_refresh_rate),
-                    checked = state.settings.useHighestRefreshRate,
-                    onCheckedChange = { checked ->
-                        viewModel.updateSettings {
-                            it.copy(useHighestRefreshRate = checked)
-                        }
-                    }
-                )
             }
 
             Spacer(modifier = Modifier.height(16.dp))

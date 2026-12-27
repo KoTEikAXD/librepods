@@ -62,6 +62,11 @@ public:
             trayManager->updateBatteryStatus(status, m_deviceInfo->getBattery()->trayLevel());
         });
         connect(m_deviceInfo, &DeviceInfo::noiseControlModeChanged, trayManager, &TrayIconManager::updateNoiseControlState);
+        const auto refreshOptions = [this] {
+            trayManager->updateListeningOptions(areAirpodsConnected() ? m_deviceInfo->listeningModes() : QList<int>{});
+        };
+        connect(m_deviceInfo, &DeviceInfo::listeningOptionsChanged, this, refreshOptions);
+        connect(this, &AirPodsTrayApp::airPodsStatusChanged, this, refreshOptions);
         connect(m_deviceInfo, &DeviceInfo::conversationalAwarenessChanged, trayManager, &TrayIconManager::updateConversationalAwareness);
         connect(trayManager, &TrayIconManager::notificationsEnabledChanged, this, &AirPodsTrayApp::saveNotificationsEnabled);
         connect(trayManager, &TrayIconManager::notificationsEnabledChanged, this, &AirPodsTrayApp::notificationsEnabledChanged);
@@ -91,10 +96,10 @@ public:
         setEarDetectionBehavior(loadEarDetectionSettings());
         setRetryAttempts(loadRetryAttempts());
 
+        m_deviceInfo->loadFromSettings(*m_settings);
         monitor->checkAlreadyConnectedDevices();
+        if (m_socketAddress.isNull()) m_bleManager->startScan();
         LOG_INFO("AirPodsTrayApp initialized");
-
-        initializeBluetooth();
     }
 
     ~AirPodsTrayApp() {
@@ -104,7 +109,8 @@ public:
     }
 
     QBluetoothSocket *connectedSocket() const {
-        return socket && socket->isOpen() && socket->state() == QBluetoothSocket::SocketState::ConnectedState ? socket : nullptr;
+        return m_service.ready() && socket && socket->isOpen() &&
+               socket->state() == QBluetoothSocket::SocketState::ConnectedState ? socket : nullptr;
     }
     bool areAirpodsConnected() const { return connectedSocket() != nullptr; }
     int earDetectionBehavior() const { return mediaController->getEarDetectionBehavior(); }
@@ -130,11 +136,9 @@ public slots:
 
     void setNoiseControlMode(NoiseControlMode mode)
     {
-        if (m_deviceInfo->noiseControlMode() == mode)
-        {
-            LOG_INFO("Noise control mode is already set to: " << static_cast<int>(mode));
-            return;
-        }
+        // A tray click checks the action immediately. Show the reported mode until it changes.
+        trayManager->updateNoiseControlState(m_deviceInfo->noiseControlMode());
+        if (!m_deviceInfo->listeningModes().contains(int(mode))) return;
         LOG_INFO("Setting noise control mode to: " << mode);
         QByteArray packet = AirPodsPackets::NoiseControl::getPacketForMode(mode);
         writePacketToSocket(packet, "Noise control mode packet written: ");
@@ -151,16 +155,26 @@ public slots:
 
     void setConversationalAwareness(bool enabled)
     {
+        if (!m_deviceInfo->adaptiveSupported()) return;
         LOG_INFO("Setting conversational awareness to: " << (enabled ? "enabled" : "disabled"));
         QByteArray packet = enabled ? AirPodsPackets::ConversationalAwareness::ENABLED
                                     : AirPodsPackets::ConversationalAwareness::DISABLED;
 
         if (writePacketToSocket(packet, "Conversational awareness packet written: "))
             m_deviceInfo->setConversationalAwareness(enabled);
+        else
+            trayManager->updateConversationalAwareness(m_deviceInfo->conversationalAwareness());
+    }
+
+    void setPlaybackSetting(int id, int value)
+    {
+        const auto packet = m_deviceInfo->playbackCommand(id, value);
+        if (!packet.isEmpty()) writePacketToSocket(packet, "Playback setting requested: ");
     }
 
     void setOneBudANCMode(bool enabled)
     {
+        if (!m_deviceInfo->oneBudANCSupported()) return;
         if (m_deviceInfo->oneBudANCMode() == enabled)
         {
             LOG_INFO("One Bud ANC mode is already " << (enabled ? "enabled" : "disabled"));
@@ -206,7 +220,8 @@ public slots:
     void setAdaptiveNoiseLevel(int level)
     {
         level = qBound(0, level, 100);
-        if (m_deviceInfo->adaptiveNoiseLevel() != level && m_deviceInfo->adaptiveModeActive())
+        if (m_deviceInfo->adaptiveSupported() && m_deviceInfo->adaptiveModeActive() &&
+            m_deviceInfo->adaptiveNoiseLevel() != level)
         {
             QByteArray packet = AirPodsPackets::AdaptiveNoise::getPacket(level);
             if (writePacketToSocket(packet, "Adaptive noise level packet written: "))
@@ -290,10 +305,9 @@ public slots:
     }
     void onSystemWakingUp()
     {
-        LOG_INFO("System is waking up, starting ble scan");
-        m_bleManager->startScan();
-
+        LOG_INFO("System is waking up, checking Bluetooth connections");
         monitor->checkAlreadyConnectedDevices();
+        if (m_socketAddress.isNull()) m_bleManager->startScan();
         if (areAirpodsConnected()) m_profileActivation.start(1000);
     }
 
@@ -313,9 +327,27 @@ private slots:
     void onOpenApp() { reopen("app"); }
     void onOpenSettings() { reopen("settings"); }
 
-    void sendHandshake() {
-        LOG_INFO("Connected to device, sending initial packets");
-        writePacketToSocket(AirPodsPackets::Connection::HANDSHAKE, "Handshake packet written: ");
+private:
+    void clearControlSession() {
+        m_service = {};
+        m_profileActivation.stop();
+        mediaController->setConnectedDeviceMacAddress({});
+        m_deviceInfo->reset();
+        emit airPodsStatusChanged();
+        trayManager->resetTrayIcon();
+    }
+
+    void closeControlService(bool reply) {
+        ++m_connectionAttempt; // Invalidate queued reports, retries and notification requests.
+        auto *retired = socket;
+        socket = nullptr;
+        if (reply && !LocalCommands::queuePacket(retired, AirPodsPackets::Connection::CLOSE_RESPONSE))
+            LOG_WARN("Could not queue the settings disconnect response");
+        // Allow the one response to drain without keeping a stalled socket alive.
+        connect(retired, &QBluetoothSocket::disconnected, retired, &QObject::deleteLater);
+        QTimer::singleShot(250, retired, &QObject::deleteLater);
+        retired->disconnectFromService();
+        clearControlSession();
     }
 
     void bluezDeviceConnected(const QString &address, const QString &name)
@@ -332,9 +364,7 @@ private slots:
         LOG_INFO("Device disconnected: " << address.toString());
         if (!m_socketAddress.isNull() && address != m_socketAddress) return;
         ++m_connectionAttempt;
-        m_profileActivation.stop();
         m_socketAddress = QBluetoothAddress();
-        mediaController->setConnectedDeviceMacAddress({});
         if (socket)
         {
             LOG_WARN("Socket is still open, closing it");
@@ -343,85 +373,30 @@ private slots:
             previous->close();
             previous->deleteLater();
         }
-        // Clear the device name and model
-        m_deviceInfo->reset();
+        clearControlSession();
         m_bleManager->startScan();
-        emit airPodsStatusChanged();
 
         // Show system notification
         trayManager->showNotification(
             tr("AirPods Disconnected"),
             tr("Your AirPods have been disconnected"));
-        trayManager->resetTrayIcon();
     }
 
     void bluezDeviceDisconnected(const QString &address, const QString &name)
     {
-        if (address == m_deviceInfo->bluetoothAddress())
+        if (QBluetoothAddress(address) == m_socketAddress)
         {
             onDeviceDisconnected(QBluetoothAddress(address));
         } else {
-            LOG_WARN("Disconnected device does not match connected device: " << address << " != " << m_deviceInfo->bluetoothAddress());
+            LOG_WARN("Disconnected device does not match connected device");
         }
-    }
-
-    void parseMetadata(const QByteArray &data)
-    {
-        // Verify the data starts with the METADATA header
-        if (!data.startsWith(AirPodsPackets::Parse::METADATA))
-        {
-            LOG_ERROR("Invalid metadata packet: Incorrect header");
-            return;
-        }
-
-        int pos = AirPodsPackets::Parse::METADATA.size(); // Start after the header
-
-        // Check if there is enough data to skip the initial bytes (based on example structure)
-        if (data.size() < pos + 6)
-        {
-            LOG_ERROR("Metadata packet too short to parse initial bytes");
-            return;
-        }
-        pos += 6; // Skip 6 bytes after the header as per example structure
-
-        auto extractString = [&data, &pos]() -> QString
-        {
-            if (pos >= data.size())
-            {
-                return QString();
-            }
-            int start = pos;
-            while (pos < data.size() && data.at(pos) != '\0')
-            {
-                ++pos;
-            }
-            QString str = QString::fromUtf8(data.mid(start, pos - start));
-            if (pos < data.size())
-            {
-                ++pos; // Move past the null terminator
-            }
-            return str;
-        };
-
-        m_deviceInfo->setDeviceName(extractString());
-        m_deviceInfo->setModelNumber(extractString());
-        m_deviceInfo->setManufacturer(extractString());
-
-        m_deviceInfo->setModel(parseModelNumber(m_deviceInfo->modelNumber()));
-        emit modelChanged();
-
-        // Log extracted metadata
-        LOG_INFO("Parsed AirPods metadata:");
-        LOG_INFO("Device Name: " << m_deviceInfo->deviceName());
-        LOG_INFO("Model Number: " << m_deviceInfo->modelNumber());
-        LOG_INFO("Manufacturer: " << m_deviceInfo->manufacturer());
     }
 
     void connectToDevice(const QBluetoothDeviceInfo &device, int retryCount = 0)
     {
         using State = QBluetoothSocket::SocketState;
         if (socket && device.address() == m_socketAddress &&
-            (areAirpodsConnected() || (retryCount == 0 &&
+            (socket->state() == State::ConnectedState || (retryCount == 0 &&
              (socket->state() == State::ServiceLookupState || socket->state() == State::ConnectingState))))
         {
             LOG_INFO("Already connected or connecting to " << device.name());
@@ -432,11 +407,8 @@ private slots:
         const auto attempt = ++m_connectionAttempt;
         m_connectionRetries = retryCount;
         m_receivedBattery = false;
-        if (device.address() != m_socketAddress) {
-            if (!m_socketAddress.isNull()) m_deviceInfo->reset();
-            m_profileActivation.stop();
-            mediaController->setConnectedDeviceMacAddress({});
-        }
+        if (device.address() != m_socketAddress) m_bleManager->stopScan();
+        clearControlSession();
         m_socketAddress = device.address();
 
         // Clean up any existing socket
@@ -459,12 +431,36 @@ private slots:
             connect(localSocket, &QBluetoothSocket::readyRead, this, [this, localSocket, attempt]() {
                 if (attempt != m_connectionAttempt || socket != localSocket) return;
                 const auto data = localSocket->readAll();
-                QMetaObject::invokeMethod(this, [this, data, attempt]() {
-                    if (attempt != m_connectionAttempt) return;
-                    parseData(data);
+                using Service = AirPodsPackets::Connection::SettingsService;
+                const auto action = m_service.receive(data);
+                if (action == Service::Close || action == Service::ReplyAndClose) {
+                    closeControlService(action == Service::ReplyAndClose);
+                    return;
+                }
+                if (action == Service::Accepted) {
+                    if (!writePacketToSocket(AirPodsPackets::Connection::SET_SPECIFIC_FEATURES, "Set specific features packet written: ")) {
+                        closeControlService(false);
+                        return;
+                    }
+                    mediaController->setConnectedDeviceMacAddress(m_socketAddress.toString().replace(":", "_"));
+                    emit airPodsStatusChanged();
+                    return;
+                }
+                if (action != Service::Report) return;
+                QMetaObject::invokeMethod(this, [this, data, attempt, fresh = QDeadlineTimer(2000)]() {
+                    if (attempt != m_connectionAttempt || !areAirpodsConnected()) return;
+                    parseData(data, fresh);
                 }, Qt::QueuedConnection);
             });
-            sendHandshake();
+            m_service.start(QDeadlineTimer(8000));
+            if (!LocalCommands::queuePacket(localSocket, AirPodsPackets::Connection::HANDSHAKE)) {
+                closeControlService(false);
+                return;
+            }
+            QTimer::singleShot(8000, Qt::PreciseTimer, this, [this, attempt] {
+                if (attempt == m_connectionAttempt && socket && socket->isOpen() && !m_service.ready())
+                    closeControlService(false);
+            });
         };
 
         // Error handler with retry
@@ -490,6 +486,10 @@ private slots:
         };
 
         connect(localSocket, &QBluetoothSocket::connected, this, handleConnection);
+        connect(localSocket, &QBluetoothSocket::disconnected, this, [this, attempt] {
+            if (attempt != m_connectionAttempt) return;
+            clearControlSession();
+        });
         connect(localSocket, QOverload<QBluetoothSocket::SocketError>::of(&QBluetoothSocket::errorOccurred),
                 this, handleError);
 
@@ -497,15 +497,11 @@ private slots:
         m_deviceInfo->setBluetoothAddress(device.address().toString());
     }
 
-    void parseData(const QByteArray &data)
+    void parseData(const QByteArray &data, QDeadlineTimer fresh)
     {
         LOG_DEBUG("Received AirPods packet, bytes: " << data.size());
 
-        if (data.startsWith(AirPodsPackets::Parse::HANDSHAKE_ACK))
-        {
-            writePacketToSocket(AirPodsPackets::Connection::SET_SPECIFIC_FEATURES, "Set specific features packet written: ");
-        }
-        else if (data.startsWith(AirPodsPackets::Parse::FEATURES_ACK))
+        if (data.startsWith(AirPodsPackets::Parse::FEATURES_ACK))
         {
             writePacketToSocket(AirPodsPackets::Connection::REQUEST_NOTIFICATIONS, "Request notifications packet written: ");
 
@@ -524,31 +520,13 @@ private slots:
             m_deviceInfo->setMagicAccEncKey(keys->magicAccEncKey);
             m_deviceInfo->saveToSettings(*m_settings);
         }
-        // Get CA state
-        else if (data.startsWith(AirPodsPackets::ConversationalAwareness::HEADER)) {
-            if (auto result = AirPodsPackets::ConversationalAwareness::parseState(data))
-            {
-                m_deviceInfo->setConversationalAwareness(result.value());
-                LOG_INFO("Conversational awareness state received: " << m_deviceInfo->conversationalAwareness());
-            }
-        }
-        // Hearing Aid state
-        else if (data.startsWith(AirPodsPackets::HearingAid::HEADER)) {
-            m_deviceInfo->setHearingAidReport(AirPodsPackets::HearingAid::parseState(data));
-        }
-        // Noise Control Mode
-        else if (data.size() == 11 && data.startsWith(AirPodsPackets::NoiseControl::HEADER))
+        else if (data.startsWith(ControlCommand::HEADER))
         {
-            if (auto value = AirPodsPackets::NoiseControl::parseMode(data))
-            {
-                m_deviceInfo->setNoiseControlMode(value.value());
-                LOG_INFO("Noise control mode received: " << m_deviceInfo->noiseControlMode());
-            }
+            m_deviceInfo->applyControlReport(data);
         }
         // Ear Detection
-        else if (data.size() == 8 && data.startsWith(AirPodsPackets::Parse::EAR_DETECTION))
+        else if (m_deviceInfo->getEarDetection()->parseData(data))
         {
-            m_deviceInfo->getEarDetection()->parseData(data);
             if (earDetectionBehavior() != MediaController::Disabled &&
                 !m_deviceInfo->getEarDetection()->oneOrMorePodsInEar())
                 m_profileActivation.stop();
@@ -564,25 +542,16 @@ private slots:
         else if (data.size() == 10 && data.startsWith(AirPodsPackets::ConversationalAwareness::DATA_HEADER))
         {
             LOG_INFO("Received conversational awareness data");
-            mediaController->handleConversationalAwareness(data);
+            if (m_deviceInfo->acceptsSpeechEvents())
+                mediaController->handleConversationalAwareness(data, fresh);
         }
-        else if (data.startsWith(AirPodsPackets::Parse::METADATA))
+        else if (m_deviceInfo->applyMetadata(data))
         {
-            parseMetadata(data);
             initiateMagicPairing();
             mediaController->setConnectedDeviceMacAddress(m_deviceInfo->bluetoothAddress().replace(":", "_"));
             if (m_deviceInfo->getEarDetection()->oneOrMorePodsInEar()) // AirPods get added as output device only after this
             {
                 mediaController->activateA2dpProfile();
-            }
-            m_bleManager->stopScan();
-            emit airPodsStatusChanged();
-        }
-        else if (data.startsWith(AirPodsPackets::OneBudANCMode::HEADER)) {
-            if (auto value = AirPodsPackets::OneBudANCMode::parseState(data))
-            {
-                m_deviceInfo->setOneBudANCMode(value.value());
-                LOG_INFO("One Bud ANC mode received: " << m_deviceInfo->oneBudANCMode());
             }
         }
         else
@@ -593,22 +562,16 @@ private slots:
 
     void bleDeviceFound(const BleInfo &device)
     {
-        if (BLEUtils::isValidIrkRpa(m_deviceInfo->magicAccIRK(), device.address)) {
+        if (m_socketAddress.isNull() && BLEUtils::isValidIrkRpa(m_deviceInfo->magicAccIRK(), device.address)) {
+            const auto payload = BLEUtils::decryptLastBytes(device.encryptedPayload, m_deviceInfo->magicAccEncKey());
+            if (!m_deviceInfo->getBattery()->parseEncryptedPacket(payload, device.primaryLeft, device.reportsCase,
+                                                                 isModelHeadset(device.modelName))) return;
             m_deviceInfo->setModel(device.modelName);
-            auto decryptet = BLEUtils::decryptLastBytes(device.encryptedPayload, m_deviceInfo->magicAccEncKey());
-            m_deviceInfo->getBattery()->parseEncryptedPacket(decryptet, device.primaryLeft, device.isThisPodInTheCase, isModelHeadset(m_deviceInfo->model()));
             m_deviceInfo->getEarDetection()->overrideEarDetectionStatus(device.isPrimaryInEar, device.isSecondaryInEar);
         }
     }
 
 public:
-    void initializeBluetooth() {
-        m_deviceInfo->loadFromSettings(*m_settings);
-        if (!areAirpodsConnected()) {
-            m_bleManager->startScan();
-        }
-    }
-
     bool loadMainModule() {
         if (parent->rootObjects().isEmpty())
             parent->load(QUrl(QStringLiteral("qrc:/linux/Main.qml")));
@@ -637,6 +600,7 @@ signals:
 
 private:
     QBluetoothSocket *socket = nullptr;
+    AirPodsPackets::Connection::SettingsService m_service;
     QBluetoothAddress m_socketAddress;
     QTimer m_profileActivation;
     quint64 m_connectionAttempt = 0;
@@ -706,7 +670,8 @@ int main(int argc, char *argv[]) {
     if (!trayApp->loadMainModule()) return 1;
 
     LocalCommands::serve(server, trayApp, [trayApp] { trayApp->reopen("app"); },
-                         [trayApp] { return trayApp->connectedSocket(); });
+                         [trayApp] { return trayApp->connectedSocket(); },
+                         [trayApp] { return trayApp->deviceInfo()->listeningModes(); });
     return app.exec();
 }
 

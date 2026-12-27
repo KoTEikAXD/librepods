@@ -9,6 +9,7 @@
     <exclude domain="file" path="microphone-tests/" />
     <exclude domain="database" path="librepods.db" />
     <exclude domain="sharedpref" path="settings.xml" />
+    <exclude domain="sharedpref" path="hearing_quiet_lease.xml" />
     <exclude domain="sharedpref" path="packet_logs.xml" />
     <exclude domain="sharedpref" path="firmware-update-history.xml" />
     <exclude domain="sharedpref" path="airpods_firmware_updates.xml" />

@@ -629,6 +629,24 @@ void timing_cases() {
         assert(health.pcm_read_max_us == 0 && health.pcm_read_slow_calls == 0);
         assert(health.encode_max_us == 0 && health.enqueue_max_us == 0 && health.callback_max_us == 0);
     }
+    // Without an optional PCM reader, a wait already in progress can run
+    // over 10 ms. No further read may start once this callback spent its budget.
+    if (finite_clock) {
+        for (unsigned delay : {0u, 5000u, 7000u, 10000u}) {
+            begin();
+            pcm_read_delay_us = delay;
+            tick(13); // Four due slots, starting at tick 10.
+            const auto admitted = delay == 0 ? 4u : delay == 10000 ? 1u : 2u;
+            health = encoder_status();
+            assert(health.pcm_read_calls == admitted && health.packets == primer_frames + admitted);
+            assert(health.callback_max_us == delay * admitted);
+            assert(health.pcm_budget_deferrals == unsigned(delay != 0));
+            pcm_read_delay_us = 0;
+            tick(15); tick(16);
+            health = encoder_status();
+            assert(health.packets == primer_frames + 7 && !health.underflows && !health.clock_rebases);
+        }
+    }
     defaults();
 }
 void diagnostic_cases() {
@@ -1155,8 +1173,11 @@ void nonblocking_pcm_recovery_cases() {
     assert(encoder_status().pcm_shortage_expirations == 1 && encoder_status().pcm_shortage_expired_aus == 5);
     assert(encoder_status().pcm_read_calls == calls_before_expiry + 1);
     pcm_read_delay_us = 0;
+    // Tick 27 fell inside the wait for tick 26. It remains due alongside
+    // tick 28 and can use resident PCM without reviving the five expired slots.
     send_at(1280000);
-    assert(reads == normal + 2 && try_reads == tries && encoder_status().packets == before + 2);
+    assert(reads == normal + 2 && try_reads == tries + 1 && encoder_status().packets == before + 3);
+    assert(pcm_available == 5 * kTestPcmBytes && encoder_status().pcm_shortage_expired_aus == 5);
 
     // Retire an admitted-but-unpaid recovery across lifecycle and queue events.
     enum class Retire { Queue, Reset, Reinit, Discard, Empty, Pair };

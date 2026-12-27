@@ -47,7 +47,7 @@ internal class WearMediaController(
         val resuming = AtomicBoolean()
         val current = { eligible(this) }
         fun matches(socket: BluetoothSocket, state: AppleState) =
-            transport === socket && session == state.controlSession && ownerGeneration == state.stemOwnerGeneration
+            transport === socket && session == state.controlSession && ownerGeneration == state.wearMediaGeneration
         // Keep the receipt through a bounce until Play actually claims it. After
         // that, a fresh removal can pause the player again.
         fun retainOnRemoval(old: EarPresence, socket: BluetoothSocket, live: AppleState): Boolean {
@@ -67,9 +67,9 @@ internal class WearMediaController(
         bridge().cancelOwnedMedia()
     }
 
-    fun retireForOtherRoute() {
+    fun retireForOtherRoute(current: (String?) -> Boolean) {
         wearMediaEpochs.forEach { (address, owner) ->
-            if (!MediaController.isMediaRoute(address.value)) retire(address, owner)
+            if (!current(address.value)) retire(address, owner)
         }
     }
 
@@ -85,12 +85,11 @@ internal class WearMediaController(
     }
 
     private fun AppleState.hasWearReportFor(session: Long) = session > 0 && liveWearReport && controlSession == session
-    private fun AppleState.hasLocalOwner(generation: Long) = localControlPermitted && stemOwnerGeneration == generation
 
     private fun canFollowEars(device: AppleDevice, owner: WearMedia): Boolean {
         val settings = device.settings.value
         val state = device.state.value
-        return state.hasWearReportFor(owner.session) && state.hasLocalOwner(owner.ownerGeneration) &&
+        return state.hasWearReportFor(owner.session) && state.wearMediaGeneration == owner.ownerGeneration &&
             settings.hostAutoPause && state.effectiveEarDetection(settings) && device.aacp.ownsAudioSocket(owner.transport)
     }
 
@@ -125,8 +124,8 @@ internal class WearMediaController(
 
         // A handoff can leave Android's route and the control socket intact. A primary
         // bud swap alone leaves the audio owner unchanged and may keep the pause.
-        val generation = current.stemOwnerGeneration
-        if (!current.localControlPermitted || !previous.hasLocalOwner(generation) || !live.hasLocalOwner(generation)) {
+        val generation = current.wearMediaGeneration
+        if (generation == null || previous.wearMediaGeneration != generation || live.wearMediaGeneration != generation) {
             retireIfIneligible(device.macAddress)
             return
         }

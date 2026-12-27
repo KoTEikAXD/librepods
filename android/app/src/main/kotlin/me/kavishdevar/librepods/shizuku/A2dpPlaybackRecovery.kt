@@ -62,8 +62,6 @@ internal class A2dpPlaybackRecovery(
             }
             override fun onServiceDisconnected(profile: Int) { cancel(); latch.countDown() }
         }
-        fun competing(profile: BluetoothA2dp) = profile.connectedDevices.any { it.address != guard.address }
-        fun bonded() = device.bondState == BluetoothDevice.BOND_BONDED
         owner.asBinder().linkToDeath(this, 0)
         try {
             refreshOwner()
@@ -76,18 +74,23 @@ internal class A2dpPlaybackRecovery(
             // An owner that died after our disconnect gets only its exact prior pair's best-effort rollback.
             val profile = synchronized(proxyLock) { closed = true; proxy.also { proxy = null } }
             try {
-                if (profile != null && !connectIssued) {
-                    refreshOwner()
-                    if (guard.mayRollback(competing(profile)) && bonded() &&
-                        profile.getConnectionState(device) == BluetoothProfile.STATE_DISCONNECTED) {
-                        runCatching { invokeProfile(profile, "connect", device) }
-                    }
-                }
+                if (profile != null) rollbackIfDisconnected(profile, device)
             } finally {
                 if (profile != null) adapter.closeProfileProxy(BluetoothProfile.A2DP, profile)
                 runCatching { owner.asBinder().unlinkToDeath(this, 0) }
             }
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    internal fun rollbackIfDisconnected(profile: BluetoothA2dp, device: BluetoothDevice) {
+        if (connectIssued || !guard.mayRollback(false) || device.address != guard.address) return
+        if (profile.connectedDevices.any { it.address != guard.address } ||
+            device.bondState != BluetoothDevice.BOND_BONDED ||
+            profile.getConnectionState(device) != BluetoothProfile.STATE_DISCONNECTED) return
+        // A call can start while the Bluetooth service is answering the state query.
+        refreshOwner()
+        if (guard.mayRollback(false)) runCatching { invokeProfile(profile, "connect", device) }
     }
 
     private fun invokeProfile(profile: BluetoothA2dp, method: String, device: BluetoothDevice): Boolean =

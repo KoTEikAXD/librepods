@@ -2,10 +2,14 @@
 package me.kavishdevar.librepods.core.devices
 
 import kotlinx.coroutines.*
+import me.kavishdevar.librepods.core.bluetooth.aacp.ListeningNoise
 import me.kavishdevar.librepods.core.bluetooth.aacp.MeterFeed
+import me.kavishdevar.librepods.core.bluetooth.aacp.RoomLevel
 import me.kavishdevar.librepods.core.bluetooth.aacp.SplNoise
 import me.kavishdevar.librepods.core.bluetooth.att.ATTHandle
+import me.kavishdevar.librepods.core.bluetooth.att.ModeMonitor
 import me.kavishdevar.librepods.core.bluetooth.att.SilentModeResult
+import me.kavishdevar.librepods.core.bluetooth.att.ToneInfoSender
 import me.kavishdevar.librepods.core.bluetooth.att.types.hearingAidSettingsCompatibleWithEdits
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -14,9 +18,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 class PlaybackMeterMode internal constructor(
     private val current: () -> Boolean,
     private val spl: () -> SplNoise?,
-    private val switch: suspend (() -> Boolean, suspend (() -> Boolean) -> Unit) -> SilentModeResult,
+    private val switch: suspend (() -> Boolean, ModeMonitor) -> SilentModeResult,
     private val readOff: suspend (() -> Boolean) -> Boolean,
     private val now: () -> Long = { System.nanoTime() / 1_000_000L },
+    private val noise: (Long) -> List<ListeningNoise> = { emptyList() },
+    private val roomValid: (Long, Long) -> Boolean = { _, _ -> false },
 ) {
     private val available = AtomicBoolean(true)
     private val ordinaryAvailable = AtomicBoolean(true)
@@ -25,7 +31,33 @@ class PlaybackMeterMode internal constructor(
     private var attempted = false
     private var beats = 0
     private var reports = 0L
+    @Volatile private var toneSender: ToneInfoSender? = null
     @Volatile private var lastProof: Long? = null
+    private fun confirmed() = lastProof?.let { now() - it in 0L..1_750L } == true
+
+    // A heartbeat alone cannot certify quiet. Require a live eight-band room window too.
+    fun listeningRoom(): RoomLevel? = if (!confirmed()) null else spl()?.takeIf {
+        it.ageMs?.let { age -> age in 0L..500L } == true && it.bandsDb.size == 8
+    }?.room
+
+    /** Up to 128 distinct reports received at or after [sinceMs] on the elapsed realtime clock,
+     * oldest first. An empty snapshot never establishes quiet. */
+    fun listeningNoise(sinceMs: Long): List<ListeningNoise> =
+        if (listeningRoom() != null && current()) noise(sinceMs) else emptyList()
+
+    /** Check the inclusive group interval in Android elapsed realtime after pending reports arrive. */
+    fun listeningRoomValid(fromMs: Long, throughMs: Long): Boolean =
+        listeningRoom() != null && current() && roomValid(fromMs, throughMs)
+
+    /** Send nominal model coordinates before a relative trial. True only confirms local submission. */
+    suspend fun sendToneInfo(hz: Double, level: Double, right: Boolean): Boolean = withContext(Dispatchers.IO) {
+        val sender = toneSender ?: return@withContext false
+        val caller = currentCoroutineContext()
+        fun fresh() = caller.isActive && sender === toneSender && listeningRoom() != null
+        fresh() && sender(hz, level, right, ::fresh)
+    }
+
+    internal val completed get() = ordinaryOff && result == SilentModeResult.RESTORED && beats > 0 && reports > 0
     val canRestoreVolume get() = ordinaryOff && (!attempted || result == SilentModeResult.RESTORED ||
         result == SilentModeResult.ENABLE_FAILED)
 
@@ -40,6 +72,7 @@ class PlaybackMeterMode internal constructor(
     }
 
     internal fun close() {
+        toneSender = null
         ordinaryAvailable.set(false)
         available.set(false)
     }
@@ -49,13 +82,12 @@ class PlaybackMeterMode internal constructor(
             false -> "Profile differs."
             null -> "Profile comparison unavailable."
         }
-        val off = ordinaryOff && result == SilentModeResult.RESTORED && beats > 0 && reports > 0
         val cleanup = listOf(
             if (canRestoreVolume) "Mode inactive." else "Mode off unverified. Keep playback paused.",
             profile,
             if (stopped) "Timer stop acknowledged." else "Timer stop unverified.",
         ).joinToString("\n")
-        return PlaybackMeterReport("${summary()}\n$profile\n$timer", cleanup, off && stopped && sameProfile == true)
+        return PlaybackMeterReport("${summary()}\n$profile\n$timer", cleanup, completed && stopped && sameProfile == true)
     }
 
     internal fun summary() = when {
@@ -63,6 +95,20 @@ class PlaybackMeterMode internal constructor(
         !attempted -> "Hearing-test mode untouched."
         canRestoreVolume -> "Mode off verified · $beats live confirmations · $reports SPL0 reports."
         else -> "Mode off unverified. Keep playback paused."
+    }
+
+    private suspend fun switchAndVerify(
+        allowed: () -> Boolean, monitor: ModeMonitor,
+    ) {
+        try {
+            result = switch(allowed, monitor)
+        } finally {
+            // Stop during entry can interrupt the first verification, before monitor runs.
+            // The ATT owner already tried to exit. Only a fresh read on that same route counts.
+            if (result == null) withContext(NonCancellable) {
+                if (current() && readOff(current) && current()) result = SilentModeResult.ENABLE_FAILED
+            }
+        }
     }
 
     suspend fun run(
@@ -74,13 +120,22 @@ class PlaybackMeterMode internal constructor(
         val baseline = checkNotNull(spl())
         attempted = true
         var failure: Exception? = null
-        result = switch(::permitted) { heartbeat ->
+        switchAndVerify(::permitted) { heartbeat, sendTone ->
+            // A timed-out heartbeat must silence the player before its last chance to send Off.
+            // The guard finishes before the enclosing coroutineScope returns.
+            var stopped = false
+            fun stopOnce() {
+                if (stopped) return
+                stopped = true
+                lastProof = null
+                stop()
+            }
             try {
                 coroutineScope {
                     val guard = launch(Dispatchers.IO) {
                         while (isActive) {
-                            delay(850)
-                            check(permitted() && heartbeat())
+                            delay(1_000)
+                            check(permitted() && heartbeat(::stopOnce))
                             beats++
                             val live = checkNotNull(spl())
                             check(live.sameProvider(baseline))
@@ -93,8 +148,10 @@ class PlaybackMeterMode internal constructor(
                         }
                     }
                     try {
-                        measure { lastProof?.let { now() - it in 0L..1_750L } == true }
+                        toneSender = sendTone
+                        measure(::confirmed)
                     } finally {
+                        toneSender = null
                         guard.cancel()
                     }
                 }
@@ -102,8 +159,7 @@ class PlaybackMeterMode internal constructor(
                 // Let the ATT owner verify Off before the player considers a volume restore.
                 failure = e
             } finally {
-                lastProof = null
-                stop()
+                stopOnce()
             }
         }
         failure?.let { throw it }
@@ -135,7 +191,10 @@ suspend fun AppleDevice.checkPlaybackMeter(
         if (!att.modeIsOff(::canCompare)) return@withHearingBackup PlaybackMeterReport("Couldn’t verify that test mode is off.")
         fun current() = att.ownsSession(owner) && route() && sensors.noiseReady(expected, ownPlayback = true)
         val mode = PlaybackMeterMode(::current, { synchronized(sensors) { sensors.currentSplNoise() } },
-            { permitted, watch -> att.withSilentMode(permitted, watch) }, att::modeIsOff)
+            { permitted, watch ->
+                aacp.duringAcousticCheck(access.socket) { att.withSilentMode(permitted, null, watch) }
+                    ?: SilentModeResult.UNAVAILABLE
+            }, att::modeIsOff)
         var stopped = false
         val timer = sensors.checkHostMeter(modePlayback = true, allowed = ::current,
             onConfirmedStop = { stopped = true }, compare = { feed ->

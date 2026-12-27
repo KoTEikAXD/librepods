@@ -232,6 +232,12 @@ class NativeSpatialAudioSettingTest {
             verify(client, never()).requestPermission()
             compose.runOnIdle {
                 bridge.value = BridgeState(connected = true, backend = "root")
+                head.value = NativeHeadTrackingState(reason = "global_disabled")
+            }
+            compose.onNodeWithText("Turn on spatial audio in Android sound settings first.").assertIsDisplayed()
+            compose.onAllNodes(isToggleable()).assertCountEquals(0)
+            assertTrue(writes.isEmpty())
+            compose.runOnIdle {
                 head.value = NativeHeadTrackingState(spatialEnabled = true, spatialAvailable = true, spatialSupported = true)
             }
             awaitSpatialToggle(true)

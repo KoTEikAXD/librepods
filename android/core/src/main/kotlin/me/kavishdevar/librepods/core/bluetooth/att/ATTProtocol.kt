@@ -1,6 +1,8 @@
 package me.kavishdevar.librepods.core.bluetooth.att
 
 import me.kavishdevar.librepods.core.bluetooth.att.types.HearingDiagnosticUuids
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -20,8 +22,18 @@ internal fun UUID.attBytes(): ByteArray = ByteArray(16) { index ->
 internal data class ATTCharacteristic(val handle: Int, val writeOpcode: Int?)
 
 private val SILENT_MODE_UUID = UUID.fromString("a4120001-95c5-4d6f-9098-0f0b41457e0a").attBytes()
+private val TONE_INFO_UUID = UUID.fromString("a4120003-95c5-4d6f-9098-0f0b41457e0a").attBytes()
 private val SAVED_DIAGNOSTICS_UUID = HearingDiagnosticUuids.savedResults.attBytes()
 private val SELF_CHECK_UUID = HearingDiagnosticUuids.selfCheck.attBytes()
+
+/** A4120003 is a write command. The controller adds its own fourth word downstream. */
+internal fun toneInfoCommand(handle: Int, hz: Double, level: Double, right: Boolean): ByteArray? {
+    // The second float is the nominal relative level in the test model, never a PCM peak.
+    if (handle !in 1..65535 || hz !in 250.0..8000.0 || level !in -35.0..35.0) return null
+    return ByteBuffer.allocate(3 + 12).order(ByteOrder.LITTLE_ENDIAN)
+        .put(0x52).putShort(handle.toShort())
+        .putFloat(hz.toFloat()).putFloat(level.toFloat()).putInt(if (right) 2 else 1).array()
+}
 
 private fun ByteArray.hasDiscoveryData(request: ByteArray, operation: String): Boolean {
     if (noATTAttribute(this, request)) return false
@@ -88,12 +100,15 @@ internal fun discoverATTSettings(
     onSilentMode: (Int) -> Unit = {},
     onSavedDiagnostics: (Int) -> Unit = {},
     onSpeakerCheck: (Int) -> Unit = {},
+    onToneInfo: (Int) -> Unit = {},
     exchange: (ByteArray, Int) -> ByteArray,
 ): Map<ATTHandle, ATTCharacteristic> {
     val service = UUID.fromString("7798082b-b7b7-45a6-9933-563492efe04e").attBytes()
     val found = mutableMapOf<ATTHandle, ATTCharacteristic>()
     var modeSeen = false
     var mode: Int? = null
+    var toneSeen = false
+    var tone: Int? = null
     var diagnosticsSeen = false
     var diagnostics: Int? = null
     var checkSeen = false
@@ -103,6 +118,11 @@ internal fun discoverATTSettings(
             // Duplicate or unsupported declarations disable this optional operation only.
             mode = value.takeIf { !modeSeen && properties and 6 == 6 }
             modeSeen = true
+        }
+        if (uuid.contentEquals(TONE_INFO_UUID)) {
+            // Restrict this optional command to the single write-only 9B47 declaration.
+            tone = value.takeIf { !toneSeen && properties == 0x04 }
+            toneSeen = true
         }
         if (uuid.contentEquals(SAVED_DIAGNOSTICS_UUID)) {
             diagnostics = value.takeIf { !diagnosticsSeen && properties and 2 != 0 }
@@ -126,6 +146,7 @@ internal fun discoverATTSettings(
         }
     }
     mode?.let(onSilentMode)
+    tone?.let(onToneInfo)
     diagnostics?.let(onSavedDiagnostics)
     check?.let(onSpeakerCheck)
     return found
@@ -177,6 +198,11 @@ internal class ATTBearer(
     fun command(pdu: ByteArray, canSend: () -> Boolean): Boolean = lock.withLock {
         if (!isCurrent || pdu.size < 3 || pdu[0] != 0x52.toByte() || pdu.u16(1) == 0 || pdu.size > mtu || !canSend()) return false
         try { transmit(pdu, canSend); isCurrent && canSend() }
+        catch (error: ATTFailure) {
+            // Admission can expire while waiting for the write lock. Keep the bearer for mode Off.
+            if (!error.notSent) retire(error.retryable)
+            false
+        }
         catch (error: Exception) { retire(error is java.io.IOException); false }
     }
 

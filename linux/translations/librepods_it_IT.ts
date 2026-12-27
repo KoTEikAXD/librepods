@@ -4,6 +4,58 @@
 <context>
     <name>Main</name>
     <message>
+        <source>Personalized Volume</source>
+        <translation>Volume personalizzato</translation>
+    </message>
+    <message>
+        <source>Allow Off Listening Mode</source>
+        <translation>Consenti modalità di ascolto non attiva</translation>
+    </message>
+    <message>
+        <source>Sleep Detection</source>
+        <translation>Rilevamento sonno</translation>
+    </message>
+    <message>
+        <source>Press Speed</source>
+        <translation>Velocità pressione</translation>
+    </message>
+    <message>
+        <source>Hold Duration</source>
+        <translation>Durata pressione prolungata</translation>
+    </message>
+    <message>
+        <source>Swipe for Volume</source>
+        <translation>Scorri per regolare il volume</translation>
+    </message>
+    <message>
+        <source>Volume Swipe Duration</source>
+        <translation>Durata scorrimento volume</translation>
+    </message>
+    <message>
+        <source>On</source>
+        <translation>Attivo</translation>
+    </message>
+    <message>
+        <source>Default</source>
+        <translation>Predefinita</translation>
+    </message>
+    <message>
+        <source>Slower</source>
+        <translation>Più lenta</translation>
+    </message>
+    <message>
+        <source>Slowest</source>
+        <translation>Lentissima</translation>
+    </message>
+    <message>
+        <source>Longer</source>
+        <translation>Più lunga</translation>
+    </message>
+    <message>
+        <source>Longest</source>
+        <translation>Lunghissima</translation>
+    </message>
+    <message>
         <source>Connected</source>
         <translation>Connesso</translation>
     </message>
@@ -36,8 +88,12 @@
         <translation>Rilevamento conversazione</translation>
     </message>
     <message>
-        <source>Hearing Aid</source>
-        <translation>Apparecchio acustico</translation>
+        <source>Hearing Aid · On</source>
+        <translation>Apparecchio acustico · Attivo</translation>
+    </message>
+    <message>
+        <source>Hearing Aid · Off</source>
+        <translation>Apparecchio acustico · Non attivo</translation>
     </message>
     <message>
         <source>Settings</source>

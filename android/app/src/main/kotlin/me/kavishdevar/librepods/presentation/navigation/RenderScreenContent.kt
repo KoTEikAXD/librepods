@@ -12,7 +12,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -124,7 +127,12 @@ fun RenderScreenContent(
     val navigate: (Screen) -> Unit = { target ->
         if (backStack.lastOrNull() == screen && target !in backStack) backStack.add(target)
     }
-    val navigateBack: (() -> Unit)? = if (backStack.indexOf(screen) > 0) {
+    // Outgoing pages remain visible until the slide finishes. Removing a page from
+    // the stack must not rebuild its header or drop its back button during that slide.
+    val isRoot by remember(backStack, screen) {
+        derivedStateOf(structuralEqualityPolicy()) { backStack.firstOrNull() == screen }
+    }
+    val navigateBack: (() -> Unit)? = if (!isRoot) {
         { backStack.popIfCurrent(screen) }
     } else if (screen is DeviceScreen) {
         {
@@ -189,7 +197,7 @@ fun RenderScreenContent(
                 navigateToRename = { navigate(Screen.Rename(screen.macAddress)) },
                 navigateToHearingProtection = { navigate(Screen.HearingProtection(screen.macAddress)) },
                 navigateToHearingAid = { navigate(Screen.HearingAid(screen.macAddress)) },
-                navigateToSeal = { navigate(Screen.AcousticSeal(screen.macAddress)) },
+                navigateToSeal = { guided -> navigate(Screen.AcousticSeal(screen.macAddress, guided)) },
                 navigateToDiagnostics = { navigate(Screen.AirPodsDiagnostics(screen.macAddress)) },
                 navigateToLeftLongPress = { navigate(Screen.LongPress(screen.macAddress, "left")) },
                 navigateToRightLongPress = { navigate(Screen.LongPress(screen.macAddress, "right")) },
@@ -320,7 +328,7 @@ fun RenderScreenContent(
             val appleViewModel: AppleViewModel = viewModel(
                 key = "${screen.macAddress.value}:${device.connectionNumber}", factory = factory
             )
-            if (screen is Screen.AcousticSeal) AcousticSealScreen(appleViewModel, navigateBack)
+            if (screen is Screen.AcousticSeal) AcousticSealScreen(appleViewModel, navigateBack, screen.guided)
             else AirPodsDiagnosticsScreen(appleViewModel, navigateBack)
         }
 

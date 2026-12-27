@@ -186,7 +186,7 @@
     <string name="permissions_required">Các quyền sau là cần thiết để sử dụng ứng dụng. Vui lòng cấp chúng để tiếp tục.</string>
     <string name="shake_your_head_or_nod">Lắc đầu hoặc gật đầu!</string>
     <string name="troubleshooting_steps">Các bước khắc phục sự cố</string>
-    <string name="hearing_test_value_instruction">Vui lòng nhập giá trị mất thính lực tính bằng dbHL</string>
+    <string name="hearing_test_value_instruction">Nhập ngưỡng nghe từ −10 đến 90 dB HL. Khi bạn nhấn Xong hoặc rời khỏi ô nhập, thay đổi sẽ được gửi đến AirPods.</string>
     <string name="about">Giới thiệu</string>
     <string name="model_name">Tên sản phẩm</string>
     <string name="model_number">Số kiểu</string>

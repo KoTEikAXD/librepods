@@ -9,10 +9,12 @@ constexpr bool keep_packet_baseline=ELD_KEEP_GAME_PACKET_BASELINE!=0;
 Pixel17PacketPolicy* radio=nullptr;
 std::vector<uint16_t> sent;
 void send(uint16_t handle,uint16_t mask) { sent.push_back(mask); radio->command(handle,mask,true); }
-void event(Pixel17PacketPolicy& p,std::initializer_list<uint8_t> bytes) { p.event(bytes.begin(),bytes.size()); }
+void event(Pixel17PacketPolicy& p,std::initializer_list<uint8_t> bytes,uint64_t now=2) {
+    p.event(bytes.begin(),bytes.size(),now);
+}
 void connected(Pixel17PacketPolicy& p) { event(p,{3,11,0,0x34,0x02,6,5,4,3,2,1,1,0}); }
-void changed(Pixel17PacketPolicy& p,uint16_t mask) {
-    event(p,{0x1d,5,0,0x34,0x02,uint8_t(mask),uint8_t(mask>>8)});
+void changed(Pixel17PacketPolicy& p,uint16_t mask,uint64_t now=2) {
+    event(p,{0x1d,5,0,0x34,0x02,uint8_t(mask),uint8_t(mask>>8)},now);
 }
 void accepted(Pixel17PacketPolicy& p) { event(p,{0x0f,4,0,1,0x0f,4}); }
 void foreign_connected(Pixel17PacketPolicy& p) { event(p,{3,11,0,0x35,0x02,7,5,4,3,2,1,1,0}); }
@@ -37,6 +39,8 @@ void stock_hook_preserves_android_commands() {
     b.event_name=kPixel17PacketEvent; b.send=send;
     b.view_size=[](const void*) -> size_t { return 0; };
     b.view_byte=[](const void*,size_t) -> uint8_t { return 0; };
+    assert(!pixel17_packet_prepare(b));
+    b.now_us=[]() -> uint64_t { return 2; };
     assert(pixel17_packet_prepare(b));
     const auto& hook=pixel17_stock_priority_hook_spec();
     *hook.original=reinterpret_cast<void*>(&native_vendor);
@@ -150,10 +154,23 @@ int main() {
         assert(p.status(100).error==Pixel17HciStatus::Timeout);
         assert(p.restore(owner(),200,101,send)==Pixel17PacketRestoreResult::Refused);
         assert(!p.begin(owner(),200,101,send,true));
-        changed(p,0xee1c); // Late success still belongs to this physical request.
+        changed(p,0xee1c,102); // Late success still belongs to this physical request.
         assert(!p.status(102).ready && p.status(102).dirty);
-        assert(p.restore(owner(),200,102,send)==Pixel17PacketRestoreResult::Accepted); accepted(p); changed(p,0xcc18);
+        assert(p.restore(owner(),200,102,send)==Pixel17PacketRestoreResult::Accepted); accepted(p); changed(p,0xcc18,103);
         assert(!p.status(103).pending && !p.status(103).dirty);
+    }
+    for(uint64_t at:{0,99,100,101}) for(bool poll_first:{false,true}) {
+        Pixel17PacketPolicy p; init(p);
+        assert(p.begin(owner(),100,1,send,true)); accepted(p);
+        if(poll_first) assert(p.status(at).pending);
+        changed(p,0xee1c,at);
+        const auto result=p.status(102);
+        assert(!result.pending && result.dirty && result.current==0xee1c);
+        assert(result.ready==(at==99));
+        assert(result.error==(at==99 ? Pixel17HciStatus::Ok : Pixel17HciStatus::Timeout));
+        assert(p.restore(owner(),200,102,send)==Pixel17PacketRestoreResult::Accepted);
+        accepted(p); changed(p,0xcc18,103);
+        assert(!p.status(103).dirty && !p.status(103).pending && sent.size()==2);
     }
     {
         Pixel17PacketPolicy p; init(p);
@@ -190,7 +207,7 @@ int main() {
     {
         Pixel17PacketPolicy p; init(p);
         const uint8_t bytes[]={0x1d,5,0,0x34,2,0x1c,0xee};
-        for(size_t n=0;n<sizeof(bytes);++n) p.event(bytes,n);
+        for(size_t n=0;n<sizeof(bytes);++n) p.event(bytes,n,2);
         assert(p.begin(owner(),100,1,send,true));
         assert(p.status(2).baseline==0xcc18);
         // A completion on another handle and a status for another opcode do nothing.

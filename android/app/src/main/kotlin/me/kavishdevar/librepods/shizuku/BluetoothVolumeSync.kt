@@ -27,6 +27,7 @@ internal class BluetoothVolumeSync(
     internal interface Audio {
         fun syncEnabled(address: String): Boolean
         fun snapshot(): Snapshot
+        fun currentVolume(): Int = snapshot().volume
         fun setVolume(index: Int)
         fun setAbsolute(route: Route)
     }
@@ -100,7 +101,15 @@ internal class BluetoothVolumeSync(
                 !closed && routeGeneration == generation && observations[selected] === observation
             }
             if (!current) observation.abandonRamp()
-            return current
+            return current && now() < deadline
+        }
+        fun canWrite(expectedVolume: Int): Boolean {
+            // The owner check can cross processes while a swipe changes Android's media level.
+            if (audio.currentVolume() != expectedVolume) {
+                observation.abandon()
+                return false
+            }
+            return eligible()
         }
         fun read(): Snapshot? {
             if (!eligible()) return null
@@ -120,6 +129,20 @@ internal class BluetoothVolumeSync(
                 return null
             }
             return value
+        }
+        fun enableAbsoluteWhileMuted(maximum: Int): Boolean {
+            if (!audio.syncEnabled(selected)) return false
+            val confirmed = read() ?: return false
+            val route = confirmed.routes.single()
+            if (confirmed.volume != 0 || confirmed.maximum != maximum || route.behavior !in setOf(0, 3)) {
+                observation.abandon()
+                return false
+            }
+            if (route.behavior == 0) {
+                if (!canWrite(0)) return false
+                audio.setAbsolute(route)
+            }
+            return true
         }
         try {
             val initial = read() ?: run { observation.variableSince = null; return false }
@@ -176,7 +199,7 @@ internal class BluetoothVolumeSync(
             if (before.routes.single().behavior == 0) {
                 // Muting before restoring host gain avoids a burst from the earbuds' independent volume.
                 if (before.volume != 0) {
-                    if (!eligible()) return false
+                    if (!canWrite(before.volume)) return false
                     audio.setVolume(0)
                 }
                 val muted = awaitVolume(0, before.volume, 0, allowAbsolute = true) ?: return false
@@ -185,14 +208,7 @@ internal class BluetoothVolumeSync(
                 observation.pendingCeiling = ceiling
                 observation.pendingMaximum = initial.maximum
                 observation.attemptedVolume = 0
-                if (muted.routes.single().behavior == 0) {
-                    if (!audio.syncEnabled(selected)) return false
-                    val confirmed = read() ?: return false
-                    if (confirmed.volume != 0 || confirmed.maximum != initial.maximum ||
-                        confirmed.routes.single().behavior !in setOf(0, 3)) { observation.abandon(); return false }
-                    if (!eligible()) return false
-                    if (confirmed.routes.single().behavior == 0) audio.setAbsolute(confirmed.routes.single())
-                }
+                if (muted.routes.single().behavior == 0 && !enableAbsoluteWhileMuted(initial.maximum)) return false
                 if (!awaitMutedAbsolute(initial.maximum, observation, ::read)) return false
                 rampFrom = 0
             }
@@ -202,7 +218,7 @@ internal class BluetoothVolumeSync(
                 val current = read() ?: return false
                 if (current.volume != index - 1 || current.maximum != initial.maximum ||
                     current.routes.single().behavior != 3) { observation.abandon(); return false }
-                if (!eligible()) return false
+                if (!canWrite(current.volume)) return false
                 observation.attemptedVolume = index
                 try {
                     audio.setVolume(index)
@@ -272,14 +288,18 @@ internal class ShizukuVolumeSyncAudio(private val context: Context,
             .getMethod("asInterface", IBinder::class.java).invoke(null, binder(Context.AUDIO_SERVICE)))
     }
     private val integer = Int::class.javaPrimitiveType!!
-    override fun syncEnabled(address: String): Boolean = BluetoothVolumeSupport { binder("bluetooth_manager") }.isEnabled()
+    override fun syncEnabled(address: String): Boolean =
+        BluetoothVolumeSupport { binder("bluetooth_manager") }.isEnabled(address)
+    private fun streamVolume(remote: Any) =
+        serviceType.getMethod("getStreamVolume", integer).invoke(remote, AudioManager.STREAM_MUSIC) as Int
+    override fun currentVolume(): Int = streamVolume(service())
     override fun snapshot(): BluetoothVolumeSync.Snapshot {
         val remote = service()
         val routes = serviceType.getMethod("getDevicesForAttributes", AudioAttributes::class.java)
             .invoke(remote, attributes) as List<*>
         return BluetoothVolumeSync.Snapshot(
             serviceType.getMethod("getMode").invoke(remote) as Int,
-            serviceType.getMethod("getStreamVolume", integer).invoke(remote, AudioManager.STREAM_MUSIC) as Int,
+            streamVolume(remote),
             serviceType.getMethod("getStreamMaxVolume", integer).invoke(remote, AudioManager.STREAM_MUSIC) as Int,
             routes.map { token ->
                 checkNotNull(token)

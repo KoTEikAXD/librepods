@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package me.kavishdevar.librepods.utils
+import me.kavishdevar.librepods.BuildConfig
 import org.junit.Assert.*
 import org.junit.Test
 class NativeGameModePolicyTest {
@@ -7,11 +8,11 @@ class NativeGameModePolicyTest {
     private val owner = NativeGameModePolicy.Owner(peer, 3, 4)
     private val host = NativeGameModePolicy.Host(peer, 3, 1000, 2, 1500, 1500, true, true, true, true, true, false)
     @Test fun receiverTargetPreferenceHonorsTheRangeOrUsesTheBuildDefault() {
-        assertEquals(15, NativeGameModePolicy.configuredTargetMs(15))
+        assertEquals(if (BuildConfig.GAME_RECEIVER_TARGET_LOCKED) 60 else 15,
+            NativeGameModePolicy.configuredTargetMs(15))
         assertEquals(60, NativeGameModePolicy.configuredTargetMs(60))
         for (invalid in listOf(14, 61, 150, null))
-            assertEquals(me.kavishdevar.librepods.BuildConfig.GAME_RECEIVER_TARGET_MS,
-                NativeGameModePolicy.configuredTargetMs(invalid))
+            assertEquals(BuildConfig.GAME_RECEIVER_TARGET_MS, NativeGameModePolicy.configuredTargetMs(invalid))
     }
     @Test fun missingControllerFlushKeepsApplyUnavailableWithoutPreventingOwnedCleanup() {
         assertFalse(NativeGameModePolicy.canApply(owner,4,host.copy(flushReady=false),1500))

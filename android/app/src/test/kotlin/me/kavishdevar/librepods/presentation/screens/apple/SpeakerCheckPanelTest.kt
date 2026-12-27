@@ -4,6 +4,7 @@ package me.kavishdevar.librepods.presentation.screens.apple
 import android.app.Application
 import android.graphics.Bitmap
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
@@ -22,7 +23,8 @@ import java.io.File
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.bluetooth.att.types.HearingSelfCheckBaseline
 import me.kavishdevar.librepods.core.bluetooth.att.types.SpeakerReading
-import me.kavishdevar.librepods.presentation.components.apple.HearingHealthSettings
+import me.kavishdevar.librepods.presentation.components.apple.hearingHealthSection
+import me.kavishdevar.librepods.presentation.components.primitives.styledListSection
 import me.kavishdevar.librepods.presentation.design.DesignSystem
 import me.kavishdevar.librepods.presentation.design.LibrePodsTheme
 import me.kavishdevar.librepods.utils.SpeakerChecks
@@ -71,12 +73,13 @@ class SpeakerCheckPanelTest {
             LibrePodsTheme(designSystem = design, darkTheme = design == DesignSystem.Apple) {
                 CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, scale)) {
                     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surfaceContainer) {
-                        Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                            if (!open.value) {
-                                HearingHealthSettings(true, true, {}, {}, {}, { open.value = true }, true)
-                            } else {
+                        if (!open.value) {
+                            val section = hearingHealthSection(true, true, {}, {}, {}, { open.value = true }, true)
+                            LazyColumn(Modifier.padding(16.dp)) { styledListSection(section) }
+                        } else {
+                            Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(16.dp)) {
                                 SpeakerCheckPanel(data.value, false, null) { error("Unexpected action") }
                                 HearingDiagnosticsPanel(DiagnosticView.Idle) { error("Unexpected read") }
                             }

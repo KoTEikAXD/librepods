@@ -19,6 +19,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import me.kavishdevar.librepods.core.bluetooth.att.types.parseTransparencySettingsResponse
+import me.kavishdevar.librepods.core.devices.AirPodsModel
+import me.kavishdevar.librepods.core.devices.HearingModes
 import me.kavishdevar.librepods.presentation.design.DesignSystem
 import me.kavishdevar.librepods.presentation.design.LibrePodsTheme
 import org.junit.Assert.*
@@ -50,12 +52,12 @@ class TransparencyControlsTest {
     private fun toggle(index: Int) = compose.onAllNodes(
         SemanticsMatcher.keyIsDefined(SemanticsProperties.ToggleableState))[index]
 
-    private fun show() {
+    private fun show(canEnable: Boolean = true) {
         compose.setContent {
             LibrePodsTheme(designSystem = DesignSystem.Apple) {
                 Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                     TransparencyControls(source.value, session.value, revision = revision.value,
-                        writable = writable.value, canEnable = true,
+                        writable = writable.value, canEnable = canEnable,
                         transportAvailable = true,
                         onEdit = { transform ->
                             val expected = source.value.copyOf()
@@ -123,6 +125,22 @@ class TransparencyControlsTest {
             assertEquals(1, finished)
             assertArrayEquals(baseline, edits.first().expected)
             assertTrue(parseTransparencySettingsResponse(edits.last().requested)!!.netAmplification > .2f)
+        }
+    }
+
+    @Test fun originalProCanEnableEditAndDisableWithoutClinicalReports() {
+        source.value = record().also { put(it, 0, 0f) }
+        show(canEnable = HearingModes.empty().canEnableCustomTransparency(AirPodsModel.AIRPODS_PRO_1))
+        toggle(0).performClick().assertIsOn()
+        beginDrag()
+        thumb().performTouchInput { up() }
+        compose.runOnIdle {
+            assertTrue(parseTransparencySettingsResponse(source.value)!!.netAmplification > .2f)
+        }
+        val adjusted = source.value.copyOf()
+        toggle(0).performClick().assertIsOff()
+        compose.runOnIdle {
+            assertArrayEquals(adjusted.copyOfRange(4, 104), edits.last().requested.copyOfRange(4, 104))
         }
     }
 

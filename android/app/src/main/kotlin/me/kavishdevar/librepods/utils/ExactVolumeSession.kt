@@ -38,6 +38,19 @@ internal object ExactVolumeSession {
 
     private fun proof(peer: ByteArray) = VolumeProof.parse(NativeBridge.volumeProof(peer))
 
+    // At 9/25 there is no lowering or restore between ears. Reassert exactly
+    // the previously acknowledged level, never take a caller-supplied target.
+    @Synchronized fun reconfirmListeningLevel(peer: ByteArray): Boolean {
+        if (!BuildConfig.HEARING_BENCH || peer.size != 6 || current?.trip?.active == true) return false
+        val host = adapter ?: return false
+        val prior = proof(peer) ?: return false
+        if (!prior.canReconfirmListening(SystemClock.elapsedRealtime())) return false
+        val route = Route(host, peer)
+        if (!route.matches() || !route.idleForListening() || proof(peer) != prior) return false
+        route.send(prior.level)
+        return true
+    }
+
     @Synchronized fun request(owner: Long, peer: ByteArray, action: Int, target: Int?): LongArray {
         if (!BuildConfig.HEARING_BENCH || owner <= 0 || peer.size != 6 || action !in 0..2)
             return blocked("invalid request")
@@ -127,6 +140,9 @@ internal object ExactVolumeSession {
 
         fun idleAt(level: Int) = !audio.isMusicActive && audio.mode == AudioManager.MODE_NORMAL &&
             maximum > 0 && index == (level * maximum / 127.0).roundToInt()
+
+        fun idleForListening() = maximum == 25 && index == 9 && idleAt(46) &&
+            audio.activePlaybackConfigurations.isEmpty() && audio.activeRecordingConfigurations.isEmpty()
 
         fun matches() = runCatching {
             val host = owner.get() ?: return@runCatching false

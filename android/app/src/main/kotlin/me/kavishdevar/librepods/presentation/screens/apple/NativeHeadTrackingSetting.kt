@@ -34,14 +34,20 @@ internal fun NativeHeadTrackingSettingContent(
         2 -> R.string.spatial_setup_right
         else -> null
     }
-    if (!state.calibrated && state.enabled != true) {
+    val ready = connected && !state.audioBusy
+    val recovery = state.trackingRecoveryOff
+    if (recovery || !state.calibrated && state.enabled != true) {
         StyledListItemContent(content = {
             Text(title, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
         }, supportingContent = {
-            Text(stringResource(if (connected) setupSide ?: R.string.spatial_calibration_entry_description else R.string.spatial_audio_connect),
+            Text(stringResource(when {
+                !connected -> R.string.spatial_audio_connect
+                recovery -> R.string.head_tracking_recovery_off
+                else -> setupSide ?: R.string.spatial_calibration_entry_description
+            }),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }, orientation = StyledListItemOrientation.Vertical, enabled = connected && !state.busy,
-            index = index, count = count, onClick = setup)
+        }, orientation = StyledListItemOrientation.Vertical, enabled = ready,
+            index = index, count = count, onClick = { if (recovery) change(false) else setup() })
     } else {
         val description = when {
             !connected -> R.string.spatial_audio_connect
@@ -60,7 +66,7 @@ internal fun NativeHeadTrackingSettingContent(
         }
         StyledToggleContent(Modifier, label = title, description = listOfNotNull(stringResource(description), readings).joinToString("\n"),
             checked = state.enabled == true,
-            enabled = connected && !state.busy && state.enabled != null && (state.available || state.enabled == true),
+            enabled = ready && state.enabled != null && (state.available || state.enabled == true),
             onCheckedChange = change, index = index, count = count)
     }
 }

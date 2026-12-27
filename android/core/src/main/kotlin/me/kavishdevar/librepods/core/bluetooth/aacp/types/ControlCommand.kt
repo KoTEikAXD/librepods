@@ -28,6 +28,8 @@ data class ControlCommand(
                 ?: throw IllegalArgumentException("Unknown ControlCommandIdentifier: ${data[0].toHexString()}")
 
             val value = data.copyOfRange(1, data.size)
+            if (identifier == ControlCommandIdentifier.OWNS_CONNECTION)
+                require(value[0].toInt() in 0..2 && value.drop(1).all { it == 0.toByte() }) { "Invalid ownership report" }
             val trimmed = value.dropLastWhile { it == 0x00.toByte() }.toByteArray()
             return ControlCommand(identifier, if (trimmed.isEmpty()) byteArrayOf(0x00) else trimmed)
         }

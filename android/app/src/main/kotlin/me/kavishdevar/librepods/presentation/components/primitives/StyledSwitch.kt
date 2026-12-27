@@ -53,7 +53,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.dropShadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.graphicsLayer
@@ -63,11 +65,13 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.util.fastCoerceIn
 import androidx.compose.ui.util.lerp
 import com.kyant.backdrop.backdrops.layerBackdrop
@@ -80,7 +84,6 @@ import com.kyant.backdrop.shadow.Shadow
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import me.kavishdevar.librepods.presentation.design.LocalAccessibilitySettings
-import kotlin.math.abs
 
 @Composable
 fun StyledSwitch(
@@ -116,6 +119,11 @@ fun StyledSwitch(
     val animatedFraction = remember { Animatable(if (checked) 1f else 0f) }
     val trackWidthPx = remember { mutableFloatStateOf(0f) }
     val density = LocalDensity.current
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val direction = if (rtl) -1f else 1f
+    // Both gestures and drawing use the distance between thumb centers.
+    val thumbSpan = with(density) { thumbWidth.roundToPx() + 2 * 2.dp.roundToPx() }
+    fun travel() = (trackWidthPx.floatValue - thumbSpan).coerceAtLeast(0f)
     val scope = rememberCoroutineScope()
     val progressAnimationSpec = spring(0.5f, 300f, 0.001f)
     val progressAnimation = remember { Animatable(0f) }
@@ -129,7 +137,7 @@ fun StyledSwitch(
     val switchBackdrop = if (glassActive) rememberLayerBackdrop() else null
     val targetColor = if (checked) onColor else offColor
     val animatedTrackColor by animateColorAsState(targetColor)
-    val totalDrag = remember { mutableFloatStateOf(0f) }
+    val dragging = remember { mutableStateOf(false) }
     val dragChecked = remember { mutableStateOf(checked) }
     val dragCanceled = remember { mutableStateOf(false) }
     // Draggable calls onDragStopped for cancellation too; a canceled press is not a tap.
@@ -147,7 +155,6 @@ fun StyledSwitch(
             }
         }
     }
-    val tapThreshold = 10f
     val isFirstComposition = remember { mutableStateOf(true) }
     LaunchedEffect(checked) {
         if (!isFirstComposition.value) {
@@ -156,7 +163,9 @@ fun StyledSwitch(
                     val targetFrac = if (checked) 1f else 0f
                     animatedFraction.animateTo(targetFrac, progressAnimationSpec)
                 }
-                if (progressAnimation.value > 0f) return@coroutineScope
+                // Only a live drag owns the glass effect. A second tap can interrupt
+                // the previous animation halfway through and still needs to settle.
+                if (dragging.value) return@coroutineScope
                 launch {
                     progressAnimation.animateTo(1f, tween(175, easing = FastOutSlowInEasing))
                     progressAnimation.animateTo(0f, tween(175, easing = FastOutSlowInEasing))
@@ -184,8 +193,7 @@ fun StyledSwitch(
         Box(
             modifier = Modifier
                 .then(if (switchBackdrop != null) Modifier.layerBackdrop(switchBackdrop) else Modifier)
-                .clip(RoundedCornerShape(trackHeight / 2))
-                .background(animatedTrackColor)
+                .drawBehind { drawRoundRect(animatedTrackColor, cornerRadius = CornerRadius(size.height / 2)) }
                 .width(trackWidth)
                 .height(trackHeight)
                 .onSizeChanged { trackWidthPx.floatValue = it.width.toFloat() }
@@ -195,7 +203,8 @@ fun StyledSwitch(
                 modifier = Modifier
                     .padding(horizontal = 2.dp)
                     .graphicsLayer {
-                        translationX = if (checked) 0f else (trackWidthPx.floatValue - with(density) { (trackWidth - thumbWidth).toPx() + 4.dp.toPx()} )
+                        translationX = if (checked) 0f else direction *
+                            (trackWidthPx.floatValue - size.width - 2 * 2.dp.roundToPx()).coerceAtLeast(0f)
                     }
                     .width(trackWidth - thumbWidth)
                     .height(trackWidth)
@@ -228,16 +237,16 @@ fun StyledSwitch(
             modifier = Modifier
                 .padding(horizontal = 2.dp)
                 .graphicsLayer {
-                    translationX = animatedFraction.value * (trackWidthPx.floatValue - with(density) { thumbWidth.toPx() + 4.dp.toPx() })
+                    translationX = direction * animatedFraction.value * travel()
                 }
                 .then(if (enabled) Modifier.draggable(
                     rememberDraggableState { delta ->
-                        if (trackWidthPx.floatValue > 0f) {
-                            val newFraction = (animatedFraction.value + delta / trackWidthPx.floatValue).fastCoerceIn(-0.3f, 1.3f)
+                        val distance = travel()
+                        if (distance > 0f) {
+                            val newFraction = (animatedFraction.value + delta / distance).fastCoerceIn(-0.3f, 1.3f)
                             scope.launch {
                                 animatedFraction.snapTo(newFraction)
                             }
-                            totalDrag.floatValue += abs(delta)
                             val newChecked = newFraction >= 0.5f
                             if (newChecked != dragChecked.value) {
                                 dragChecked.value = newChecked
@@ -249,43 +258,27 @@ fun StyledSwitch(
                         }
                     },
                     Orientation.Horizontal,
+                    reverseDirection = rtl,
                     interactionSource = dragInteractions,
-                    startDragImmediately = true,
+                    // Let the list claim vertical motion. The track's toggleable handles taps.
                     onDragStarted = {
-                        totalDrag.floatValue = 0f
+                        dragging.value = true
                         dragChecked.value = currentChecked
                         scope.launch {
                             progressAnimation.animateTo(1f, progressAnimationSpec)
                         }
                     },
                     onDragStopped = {
-                            if (dragCanceled.value) {
-                                coroutineScope {
-                                    launch { progressAnimation.animateTo(0f, progressAnimationSpec) }
-                                    launch { animatedFraction.animateTo(if (dragChecked.value) 1f else 0f, progressAnimationSpec) }
-                                }
-                            } else if (totalDrag.floatValue < tapThreshold) {
-                                val newChecked = !currentChecked
-                                onUserChange(newChecked)
-                                val snappedFraction = if (newChecked) 1f else 0f
-                                coroutineScope {
-                                    launch { progressAnimation.animateTo(0f, progressAnimationSpec) }
-                                    launch { animatedFraction.animateTo(snappedFraction, progressAnimationSpec) }
-                                }
-                            } else {
-                                val snappedFraction = if (animatedFraction.value >= 0.5f) 1f else 0f
-                                if ((snappedFraction >= 0.5f) != dragChecked.value) {
-                                    val newChecked = snappedFraction >= 0.5f
-                                    if (currentEnabled) {
-                                        haptics.performHapticFeedback(if (newChecked) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff)
-                                        currentOnCheckedChange(newChecked)
-                                    }
-                                }
-                                coroutineScope {
-                                    launch { progressAnimation.animateTo(0f, progressAnimationSpec) }
-                                    launch { animatedFraction.animateTo(snappedFraction, progressAnimationSpec) }
-                                }
-                            }
+                        dragging.value = false
+                        val target = if (dragCanceled.value) dragChecked.value else animatedFraction.value >= 0.5f
+                        if (target != dragChecked.value && currentEnabled) {
+                            haptics.performHapticFeedback(if (target) HapticFeedbackType.ToggleOn else HapticFeedbackType.ToggleOff)
+                            currentOnCheckedChange(target)
+                        }
+                        coroutineScope {
+                            launch { progressAnimation.animateTo(0f, progressAnimationSpec) }
+                            launch { animatedFraction.animateTo(if (target) 1f else 0f, progressAnimationSpec) }
+                        }
                     }
                 ) else Modifier)
                 .then(if (switchBackdrop != null) Modifier.drawBackdrop(
@@ -337,11 +330,11 @@ fun StyledSwitch(
                             color = Color.Black.copy(alpha = if (!enabled) 0.06f else if (isDarkTheme) 0.25f else 0.16f),
                         ),
                     )
-                    .background(
-                        Color.White.copy(alpha = if (enabled) 0.9f else 0.72f)
-                            .compositeOver(animatedTrackColor.compositeOver(backgroundColor)),
-                        RoundedCornerShape(thumbHeight / 2),
-                    )
+                    .drawBehind {
+                        val color = Color.White.copy(alpha = if (enabled) 0.9f else 0.72f)
+                            .compositeOver(animatedTrackColor.compositeOver(backgroundColor))
+                        drawRoundRect(color, cornerRadius = CornerRadius(size.height / 2))
+                    }
                     .border(0.65.dp, Color.White.copy(alpha = if (enabled) 0.5f else 0.25f),
                         RoundedCornerShape(thumbHeight / 2)))
                 .width(thumbWidth)

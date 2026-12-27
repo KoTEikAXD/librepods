@@ -6,6 +6,14 @@ internal data class VolumeProof(
     val generation: Long, val serial: Long, val confirmedMs: Long, val level: Int,
     val request: Int, val accepted: Int, val label: Int, val pending: Boolean,
 ) {
+    // Both sides of the private transport enforce the same cap. A missing,
+    // unacknowledged or different level must never authorize a volume write.
+    fun canReconfirmListening(now: Long) =
+        generation > 0 && serial in 1 until Long.MAX_VALUE && !pending && level == 46 &&
+            confirmedMs > 0 && now - confirmedMs > 300_000L &&
+            (request == -1 && accepted == -1 && label == -1 ||
+                request == level && accepted == level && label in 0..15)
+
     companion object {
         fun parse(fields: LongArray?): VolumeProof? {
             if (fields == null || fields.size != 8 || fields[0] <= 0 ||

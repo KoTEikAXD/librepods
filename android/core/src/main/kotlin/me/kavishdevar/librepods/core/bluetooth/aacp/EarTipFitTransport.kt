@@ -98,7 +98,7 @@ internal class EarTipFitTransport<T : Any>(
                         test.stopPending = false
                     }
                 }
-                log(if (stopped) "stop" else "stop-failed")
+                if (stopped) log("stop") else synchronized(this) { fail(test, "stop-failed") }
             }
         } finally {
             synchronized(this) {
@@ -106,7 +106,7 @@ internal class EarTipFitTransport<T : Any>(
                     active = null
                     // There is no request ID. Drain late replies after cancellation or failure.
                     if (test.sentAt != Long.MAX_VALUE)
-                        retryAt = nowNanos() + if (success) 500_000_000L else 5_000_000_000L
+                        retryAt = nowNanos() + if (success && !test.invalidated) 500_000_000L else 5_000_000_000L
                 }
             }
         }

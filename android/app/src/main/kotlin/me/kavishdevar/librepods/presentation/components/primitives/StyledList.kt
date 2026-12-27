@@ -68,13 +68,13 @@ fun StyledList(
                 )
             }
         }
-        val scrollState = rememberScrollState()
+        val shape = RoundedCornerShape(if (m3eEnabled) 24.dp else 28.dp)
         Column(
             modifier = modifier
                 .fillMaxWidth()
-                .background(if (m3eEnabled) Color.Transparent else colors.containerColor, RoundedCornerShape(if (m3eEnabled) 24.dp else 28.dp))
-                .clip(RoundedCornerShape(if (m3eEnabled) 24.dp else 28.dp))
-                .then(if (scrollEnabled) Modifier.verticalScroll(scrollState) else Modifier)
+                .clip(shape)
+                .then(if (m3eEnabled) Modifier else Modifier.background(colors.containerColor))
+                .then(if (scrollEnabled) Modifier.verticalScroll(rememberScrollState()) else Modifier)
         ) {
             if (m3eEnabled && description != null) {
                 Text(

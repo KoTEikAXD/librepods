@@ -3,6 +3,16 @@
 // Observe the control callback pair after AVCT reassembly, before AVRC
 // consumes the reply. Never modify, suppress or synthesize control packets.
 namespace volume {
+// com.android.bt 373041820 on mustang. Only the three named AVCT callbacks
+// below were compared. This match does not authorize PCM recovery, Game
+// timing or any of the image-specific offsets in pixel17_runtime.cpp.
+bool verified_observer_image(const Image& image) {
+    static constexpr uint8_t expected[32] = {
+        0xe0,0x89,0x74,0x5d,0xeb,0x7d,0x54,0x39,0xec,0x1d,0xe2,0x75,0x0c,0xe6,0x35,0x3d,
+        0x6c,0x15,0x83,0xcb,0xd6,0x4b,0x76,0x30,0x42,0xf1,0x1c,0xb6,0xa1,0xde,0x06,0x16};
+    return image_matches(image, expected);
+}
+
 ExactVolumeLedger ledger;
 std::mutex guard;
 void *open_cb = nullptr, *send_cb = nullptr, *receive_cb = nullptr;

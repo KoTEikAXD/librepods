@@ -36,7 +36,7 @@ public:
     size_t stock_begin(uint16_t handle, uint8_t priority, Pixel17StockCallback);
     Pixel17StockCallback stock_complete(size_t slot, const Pixel17VendorReply*);
     void command(uint16_t handle, uint16_t mask, bool owned);
-    void event(const uint8_t*, size_t);
+    void event(const uint8_t*, size_t, uint64_t received_us);
     bool begin(const Pixel17HciOwner&, uint64_t deadline_us, uint64_t now_us,
                void (*send)(uint16_t, uint16_t), bool verified_profile);
     Pixel17PacketRestoreResult restore(const Pixel17HciOwner&, uint64_t deadline_us, uint64_t now_us,
@@ -77,6 +77,7 @@ struct Pixel17PacketBindings {
     void (*send)(uint16_t, uint16_t) = nullptr;
     void (*changed)() = nullptr;
     const char* event_name = nullptr;
+    uint64_t (*now_us)() = nullptr;
 };
 struct Pixel17PacketSymbols {
     ImageSymbol command, event, allocate, enqueue;

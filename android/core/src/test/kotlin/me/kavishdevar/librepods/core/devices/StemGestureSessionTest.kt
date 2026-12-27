@@ -31,6 +31,24 @@ class StemGestureSessionTest {
         assertEquals(listOf(15, 15, 0), writes)
     }
 
+    @Test fun unavailableAppShortcutKeepsTheSharedPreviousFallbackAndOppositeShortcutAcrossHandoffs() {
+        val capabilities = AirPodsModel.AIRPODS_4_ANC.stemCapabilities
+        val context = local.copy(foregroundAppPackage = "reader.app", capabilities = capabilities)
+        val settings = AppleSettings(leftTriplePressAction = StemAction.DIGITAL_ASSISTANT,
+            rightTriplePressAction = StemAction.TOGGLE_CONVERSATION_AWARENESS,
+            stemAppRules = mapOf("reader.app" to StemAppRule(leftTriplePressAction = StemAction.TOGGLE_HEARING_AID)))
+        val owner = StemGestureSession<Any>()
+        owner.updateContext(socket, 1, context, settings, write)
+        assertTrue(owner.configure(socket, 1, settings, write))
+        assertTrue(owner.canRearmMask(socket, 1, 0, capabilities))
+        val before = owner.bindingRevision
+        assertTrue(owner.updateContext(socket, 1, context.copy(ownerGeneration = 1), settings, write))
+        assertNotEquals(before, owner.bindingRevision)
+        assertEquals(listOf(4, 4), writes)
+        assertEquals(StemAction.PREVIOUS_TRACK, owner.action(socket, 1, StemPressType.TRIPLE_PRESS, StemPressBud.LEFT))
+        assertEquals(StemAction.TOGGLE_CONVERSATION_AWARENESS, owner.action(socket, 1, StemPressType.TRIPLE_PRESS, StemPressBud.RIGHT))
+    }
+
     @Test fun initializationCanClearDelegationBeforeEligibilityArrives() {
         val owner = StemGestureSession<Any>()
         assertTrue(owner.configure(socket, 1, choice, write))

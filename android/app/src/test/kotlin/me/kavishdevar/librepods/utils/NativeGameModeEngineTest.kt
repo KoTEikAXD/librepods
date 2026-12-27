@@ -309,6 +309,71 @@ class NativeGameModeEngineTest {
         assertEquals(1, f.prefills)
     }
 
+    @Test fun changingTheTargetDuringNormalRefillKeepsOneHoldAndConfirmsOnlyTheLastChoice() = runBlocking {
+        val f = Fixture(gameTargetMs = 30).apply { enableJournal(); freshStart() }
+        repeat(5) { assertFalse(f.step().active) }
+        assertEquals("prepare", f.effects.last())
+        f.step(targetMs = 45)
+        assertEquals("target:150", f.effects.last())
+        val saved = f.savedRestore
+        f.report(450)
+        f.step(targetMs = 15)
+        assertEquals(NativeGameModePolicy.Clock(9, 105), f.clocks.single())
+        f.completeClock()
+        f.step(targetMs = 30)
+        // The latest choice still needs the old low report to expire, then its own fresh reply.
+        repeat(5) { assertFalse(f.step(targetMs = 60).active) }
+        assertEquals(listOf("target:150"), f.effects.filter { it.startsWith("target:") })
+        f.now += NativeGameModePolicy.REPORT_WINDOW_MS
+        assertFalse(f.step(targetMs = 60).active)
+        assertEquals(listOf("prepare", "target:150", "clock:12", "target:60"),
+            f.effects.filterNot { it.startsWith("heartbeat:") })
+        assertFalse(f.step(targetMs = 60).active)
+        f.report(600)
+        val active = f.step(targetMs = 60)
+        assertTrue(active.active)
+        assertEquals(60, active.receiverTargetMs)
+        assertEquals(saved, f.savedRestore)
+    }
+
+    @Test fun refusedFirstPrefillClearsOnlyAnUnsentNewReceiverWrite() = runBlocking {
+        for (inherited in listOf(false, true)) for (attempted in listOf(false, true)) {
+            val f = Fixture().apply {
+                enableJournal()
+                if (inherited) pauseAndResume() else freshStart()
+            }
+            repeat(5) { f.step() }
+            assertEquals("prepare", f.effects.last())
+            f.targetResult = { target ->
+                assertEquals(150, target)
+                assertNotNull(f.savedRestore)
+                GameTargetWrite(false, f.now, mayHaveReachedRemote = attempted)
+            }
+            val failed = f.step()
+            assertEquals(NativeGameModeController.Issue.REQUEST_FAILED, failed.issue)
+            assertTrue(f.value.restored)
+            assertEquals(inherited || attempted, failed.remoteRestorePending)
+            assertEquals(inherited || attempted, f.savedRestore != null)
+            f.targetResult = null
+            repeat(30) { assertEquals(inherited || attempted, f.step().remoteRestorePending) }
+            assertEquals(listOf("target:150"), f.effects.filter { it.startsWith("target:") })
+        }
+    }
+
+    @Test fun locallyRefusedRepairKeepsTheActiveReceiverWrite() = runBlocking {
+        val f = Fixture().apply {
+            enableJournal()
+            value = value.copy(expiredSourceUnits = 0)
+            assertTrue(start().active)
+        }
+        val saved = checkNotNull(f.savedRestore)
+        f.value = f.value.copy(expiredSourceUnits = 3)
+        f.targetResult = { GameTargetWrite(false, f.now, mayHaveReachedRemote = false) }
+        assertTrue(f.step().remoteRestorePending)
+        assertEquals(saved, f.savedRestore)
+        assertTrue(f.value.restored)
+    }
+
     @Test fun delayedColdAttachStillRefillsAndAZeroNeedsASecondFreshReceipt() = runBlocking {
         for (initial in listOf(0, 110, 1500)) {
             val f = Fixture().apply { enableJournal(); freshStart(); report(initial); now += 5_000 }

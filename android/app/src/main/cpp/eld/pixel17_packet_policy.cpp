@@ -61,9 +61,10 @@ void event_hook(void* self,const void* view) {
         if(size>=2 && size<=13) {
             const auto code=bindings.view_byte(view,0);
             if(code==3 || code==5 || code==0x0f || code==0x1d) {
+                const auto received_us=code==0x1d ? bindings.now_us() : 0;
                 uint8_t bytes[13]{};
                 for(size_t i=0;i<size;++i) bytes[i]=bindings.view_byte(view,i);
-                policy.event(bytes,size);
+                policy.event(bytes,size,received_us);
                 if(bindings.changed) bindings.changed();
             }
         }
@@ -139,7 +140,7 @@ void Pixel17PacketPolicy::command(uint16_t handle,uint16_t mask,bool owned) {
     if(owned && !owned_) { poisoned_=true; status_.error=Pixel17HciStatus::UnexpectedStatus; }
     if(owned_) armed_=false;
 }
-void Pixel17PacketPolicy::event(const uint8_t* p,size_t size) {
+void Pixel17PacketPolicy::event(const uint8_t* p,size_t size,uint64_t received_us) {
     if(!p || size<2 || size!=size_t(p[1])+2) return;
     std::lock_guard<std::mutex> lock(mutex_);
     if(p[0]==3 && size==13 && p[2]==0 && p[11]==1) {
@@ -202,6 +203,8 @@ void Pixel17PacketPolicy::event(const uint8_t* p,size_t size) {
     if(!completion) return;
     physical_=false;
     if(!owned_) return;
+    // A late readback settles the physical command for cleanup, never Game admission.
+    if(!received_us || received_us>=deadline_) status_.error=Pixel17HciStatus::Timeout;
     status_.pending=false; status_.ready=false;
     if(l->epoch!=epoch_ || std::memcmp(l->peer,owner_.peer,6)) {
         status_.error=Pixel17HciStatus::StaleOwner; return;
@@ -259,7 +262,7 @@ Pixel17PacketStatus Pixel17PacketPolicy::status(uint64_t now) {
     return status_;
 }
 bool pixel17_packet_prepare(Pixel17PacketBindings b) {
-    if(prepared.load() || !b.view_size || !b.view_byte || !b.send || !b.event_name ||
+    if(prepared.load() || !b.view_size || !b.view_byte || !b.send || !b.now_us || !b.event_name ||
        (std::strcmp(b.event_name,kPixel17PacketEvent) && std::strcmp(b.event_name,kPixel17PacketEventRef))) return false;
     bindings=b; prepared.store(true,std::memory_order_release); return true;
 }

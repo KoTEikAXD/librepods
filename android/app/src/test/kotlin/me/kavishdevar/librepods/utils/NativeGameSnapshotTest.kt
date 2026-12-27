@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 package me.kavishdevar.librepods.utils
 
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import me.kavishdevar.librepods.core.devices.AppleState
 import me.kavishdevar.librepods.utils.NativeGameModeController.AudioRecoveryResult
 import org.junit.Assert.*
 import org.junit.Test
@@ -200,10 +202,12 @@ class NativeGameSnapshotTest {
 
     private inner class Restart {
         val peer = byteArrayOf(1, 2, 3, 4, 5, 6)
+        val state = MutableStateFlow(AppleState(controlSession = 7))
         var server = "original"
         var interruptions = 0
         var paused = false
         var resumed = false
+        var beforePlay: Restart.() -> Unit = {}
         var queries = 0
         var admitRestart = true
         var staleStop = false
@@ -220,6 +224,7 @@ class NativeGameSnapshotTest {
 
         suspend fun run(change: Restart.(Int) -> Unit = {}): AudioRecoveryResult {
             val epoch = interruptions
+            val sameMediaOwner = captureRecoveryMediaOwner(state) ?: return AudioRecoveryResult.NOT_AVAILABLE
             return restartVerifiedAudio(peer, 110_000_000, query = {
                 change(++queries)
                 when (queries) {
@@ -231,14 +236,17 @@ class NativeGameSnapshotTest {
                 }
             }, ownsServer = { it == server }, restartPlayback = { current, awaitSuspend ->
                 paused = current()
-                if (paused) awaitSuspend()
+                if (paused) {
+                    awaitSuspend()
+                    beforePlay()
+                }
                 resumed = paused && current()
                 resumed
             }, preflight = { sample, process ->
                 assertEquals(100L, sample.startedMs)
                 assertEquals("original", process)
                 admitRestart
-            }, routeCurrent = { interruptions == epoch })
+            }, routeCurrent = { interruptions == epoch && sameMediaOwner() })
         }
     }
 
@@ -246,6 +254,38 @@ class NativeGameSnapshotTest {
         val route = Restart()
         assertEquals(AudioRecoveryResult.RESTARTED, route.run())
         assertEquals(4, route.queries)
+        assertTrue(route.resumed)
+    }
+
+    @Test fun manualRestartCannotPauseWhileAKnownPeerHasTheMusic() = runBlocking {
+        val route = Restart()
+        route.state.value = route.state.value.copy(stemPeerSelected = true, peerMediaGeneration = 1)
+        assertTrue(route.state.value.localControlPermitted)
+        assertEquals(AudioRecoveryResult.NOT_AVAILABLE, route.run())
+        assertFalse(route.paused)
+        assertEquals(0, route.queries)
+    }
+
+    @Test fun peerPlaybackAfterStopRevokesPlayEvenAfterAQuickHandback() = runBlocking {
+        for (handback in listOf(false, true)) {
+            val route = Restart()
+            route.beforePlay = {
+                assertTrue(paused)
+                state.value = state.value.copy(stemPeerSelected = true, peerMediaGeneration = 1)
+                if (handback) state.value = state.value.copy(stemPeerSelected = false)
+                assertTrue(state.value.localControlPermitted)
+            }
+            assertEquals(AudioRecoveryResult.UNCONFIRMED, route.run())
+            assertFalse(route.resumed)
+            assertEquals(2, route.queries)
+        }
+    }
+
+    @Test fun primarySwapAndLocalStemRearmDoNotStrandThePausedPlayer() = runBlocking {
+        val route = Restart()
+        assertEquals(AudioRecoveryResult.RESTARTED, route.run {
+            if (it == 2) state.value = state.value.copy(stemPrimaryGeneration = 1, stemRouteGeneration = 1)
+        })
         assertTrue(route.resumed)
     }
 

@@ -7,7 +7,7 @@
 int main(int argc, char *argv[]) {
     QCoreApplication app(argc, argv);
 
-    if (argc != 2 || LocalCommands::noisePacket(argv[1]).isEmpty()) {
+    if (argc != 2 || LocalCommands::noiseMode(argv[1]) == LocalCommands::NoiseControlMode::Unknown) {
         QTextStream(stderr) << "Usage: librepods-ctl <command>\n"
                             << "Commands:\n"
                             << "  noise:off           Disable noise control\n"
@@ -42,7 +42,8 @@ int main(int argc, char *argv[]) {
     }
     const auto reply = socket.readAll();
     if (reply == LocalCommands::accepted) return 0;
-    if (reply == LocalCommands::disconnected || reply == LocalCommands::writeFailed || reply == LocalCommands::invalid)
+    if (reply == LocalCommands::disconnected || reply == LocalCommands::writeFailed ||
+        reply == LocalCommands::invalid || reply == LocalCommands::unavailable)
         QTextStream(stderr) << reply;
     else
         QTextStream(stderr) << "Unexpected reply from LibrePods\n";

@@ -51,11 +51,7 @@ internal class NativeQuickControls(private val device: AppleDevice, private val 
                             val written = device.aacp.sendControlCommand(id.value, byteArrayOf(value.toByte()),
                                 quietListeningMode = id == ControlCommandIdentifier.LISTENING_MODE,
                                 expectedSocket = owner.socket, isValid = ::current)
-                            if (written && owns(owner)) {
-                                if (id in ordinary) accepted[id] = Choice(value, owner.connection)
-                                if (id == ControlCommandIdentifier.EAR_DETECTION_CONFIG)
-                                    device.updateSettings { it.copy(earDetectionEnabled = value == 2L) }
-                            }
+                            if (written && owns(owner) && id in ordinary) accepted[id] = Choice(value, owner.connection)
                             written
                         }
                     }

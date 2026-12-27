@@ -10,11 +10,11 @@ internal fun validRawAacpPacket(data: ByteArray): Boolean = data.size in 6..65_5
 internal fun validAacpMessage(data: ByteArray): Boolean = validRawAacpPacket(data) &&
     data[0] == 4.toByte() && data[2] == 4.toByte()
 
-/** Only reviewed activity reports can change playback or count as speech during a check. */
+/** Report 12 may precede stage 2 on 9B47. It does not by itself establish speech. */
 internal fun conversationStage(packet: ByteArray): Int? {
     if (packet.size != 10 || !validAacpMessage(packet) || packet[4].toInt() != 0x4b ||
         packet[6].toInt() != 2 || packet[7].toInt() != 0 || packet[8].toInt() != 1) return null
-    return packet[9].toInt().takeIf { it in 1..4 || it in 6..9 }
+    return packet[9].toInt().takeIf { it in 1..4 || it in 6..10 || it == 12 }
 }
 
 /** v1, little-endian payload length 1. This byte has no verified unit. */

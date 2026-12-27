@@ -8,6 +8,7 @@ internal class SealTestVolume(
     private val original: Int,
     maximum: Int,
     private val read: () -> Int?,
+    private val canRestore: () -> Boolean = { true },
     private val write: (Int) -> Unit,
 ) {
     // Match the verified 12/25 Pixel run. Never round up on an odd-length scale.
@@ -75,8 +76,11 @@ internal class SealTestVolume(
             if (level != target) return true // Preserve an explicit volume change.
         }
         // Allow already submitted Bluetooth audio to drain before changing the level again.
-        repeat(12) {
+        val drainChecks = 12
+        repeat(drainChecks) { check ->
             delay(25)
+            // The audio-service idle checks can race a new route or a manual change.
+            if (check == drainChecks - 1 && !canRestore()) return false
             when (read()) {
                 null -> return false
                 target -> Unit

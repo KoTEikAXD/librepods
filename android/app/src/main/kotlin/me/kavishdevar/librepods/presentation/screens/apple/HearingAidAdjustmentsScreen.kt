@@ -33,10 +33,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.key
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifier
 import me.kavishdevar.librepods.core.bluetooth.att.ATTHandle
@@ -45,7 +47,7 @@ import me.kavishdevar.librepods.core.bluetooth.att.types.parseHearingAidSettings
 import me.kavishdevar.librepods.core.bluetooth.att.types.sendHearingAidSettings
 import me.kavishdevar.librepods.core.bluetooth.att.types.hearingAidSettingsWritable
 import me.kavishdevar.librepods.core.devices.ConnectionState
-import me.kavishdevar.librepods.core.devices.confirmedGainSwipe
+import me.kavishdevar.librepods.core.devices.selectedGainSwipe
 import me.kavishdevar.librepods.core.devices.SettingsReadStatus
 import me.kavishdevar.librepods.presentation.components.primitives.StyledScaffold
 import me.kavishdevar.librepods.presentation.components.primitives.StyledSlider
@@ -86,9 +88,8 @@ fun HearingAidAdjustmentsScreen(
             key(viewModel) {
                 HearingAidAdjustmentControls(live.displayed, state.controlSession, live.revision,
                     enabled = connection == ConnectionState.CONNECTED && state.hearingEditorIdle() &&
-                        state.hearingModes.enrolled == true && state.hearingModes.clinicalReportsKnown,
-                    gainSwipe = state.confirmedGainSwipe.takeIf { connection == ConnectionState.CONNECTED },
-                    gainSwipeUnconfirmed = state.gainSwipeUnconfirmed,
+                        state.hearingModes.canAdjustHearingAid,
+                    gainSwipe = state.selectedGainSwipe.takeIf { connection == ConnectionState.CONNECTED },
                     onGainSwipe = { viewModel.setControlCommand(ControlCommandIdentifier.HPS_GAIN_SWIPE, it) },
                     onEdit = { editor.edit(live.revision, it) }, onFinished = { editor.flush() },
                     onCanceled = { editor.cancel(live.revision) }, readStatus = state.hearingAidReadStatus,
@@ -103,8 +104,7 @@ fun HearingAidAdjustmentsScreen(
 internal fun HearingAidAdjustmentControls(data: ByteArray, session: Long, revision: Long = 0,
     enabled: Boolean, gainSwipe: Boolean?, onGainSwipe: (Boolean) -> Unit,
     onEdit: ((ByteArray) -> ByteArray?) -> Unit, onFinished: () -> Unit = {}, onCanceled: () -> Unit = {},
-    readStatus: SettingsReadStatus = SettingsReadStatus.WAITING, connected: Boolean = true,
-    gainSwipeUnconfirmed: Boolean = false) {
+    readStatus: SettingsReadStatus = SettingsReadStatus.WAITING, connected: Boolean = true) {
     val original = remember(data.toList()) { parseHearingAidSettingsResponse(data) }
     val writable = enabled && hearingAidSettingsWritable(data)
     fun edit(transform: (HearingAidSettings) -> HearingAidSettings) {
@@ -118,6 +118,14 @@ internal fun HearingAidAdjustmentControls(data: ByteArray, session: Long, revisi
         }
     }
     if (original == null) {
+        if (connected && (readStatus == SettingsReadStatus.WAITING || readStatus == SettingsReadStatus.READING)) {
+            // Avoid flashing text during a quick read, but explain a prolonged empty screen.
+            val showLoading by produceState(false, session) {
+                delay(500)
+                value = true
+            }
+            if (!showLoading) return
+        }
         Text(stringResource(settingsReadMessage(readStatus, connected)), style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
         return
@@ -129,9 +137,8 @@ internal fun HearingAidAdjustmentControls(data: ByteArray, session: Long, revisi
             startImageVector = LocalIcons.current.SpeakerMin, endImageVector = LocalIcons.current.SpeakerMax,
             onValueChange = { value -> edit { it.withAmplification(amplification = value) } },
             onValueChangeFinished = onFinished, onValueChangeCanceled = onCanceled)
-        if (gainSwipe == null || gainSwipeUnconfirmed) {
-            Text(stringResource(if (gainSwipeUnconfirmed) R.string.hearing_swipe_unconfirmed
-                else R.string.hearing_swipe_unavailable), style = MaterialTheme.typography.bodyMedium)
+        if (gainSwipe == null) {
+            Text(stringResource(R.string.hearing_swipe_unavailable), style = MaterialTheme.typography.bodyMedium)
         } else {
             StyledToggle(enabled = writable, label = stringResource(R.string.swipe_to_control_amplification),
                 checked = gainSwipe, onCheckedChange = onGainSwipe,

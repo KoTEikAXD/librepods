@@ -8,6 +8,8 @@
     <string name="stem_ui_saving">Saving…</string>
     <string name="stem_ui_invalid_gesture">This control is unavailable. Go back and choose a stem control.</string>
     <string name="stem_ui_conversation_awareness">Toggle Conversation Awareness</string>
+    <string name="stem_ui_hearing_aid">Toggle Hearing Aid</string>
+    <string name="stem_ui_hearing_aid_description">Set up Hearing Aid first. Turning it on switches to Transparency. Media Assist stays unchanged.</string>
     <string name="stem_ui_action_unavailable">Unavailable on these AirPods</string>
     <string name="stem_ui_unavailable_summary">%1$s · Unavailable</string>
 </resources>

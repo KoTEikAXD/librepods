@@ -14,11 +14,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import me.kavishdevar.librepods.presentation.design.DesignSystem
 import me.kavishdevar.librepods.presentation.design.LibrePodsTheme
@@ -46,9 +48,9 @@ class StyledSliderDragTest {
     private fun thumb() = compose.onNodeWithTag("styled-slider-thumb", useUnmergedTree = true)
 
     private fun show(designSystem: DesignSystem = DesignSystem.Apple, finished: (() -> Unit)? = null, canceled: (() -> Unit)? = null,
-        controlledValue: (Float) -> Float = { it }) {
+        direction: LayoutDirection = LayoutDirection.Ltr, controlledValue: (Float) -> Float = { it }) {
         compose.setContent {
-            CompositionLocalProvider(LocalHapticFeedback provides object : HapticFeedback {
+            CompositionLocalProvider(LocalLayoutDirection provides direction, LocalHapticFeedback provides object : HapticFeedback {
                 override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) { haptics += hapticFeedbackType }
             }) {
                 LibrePodsTheme(designSystem = designSystem) {
@@ -63,6 +65,12 @@ class StyledSliderDragTest {
                 }
             }
         }
+    }
+
+    @Test fun draggingTowardTheLeftInRtlIncreasesTheValue() {
+        show(direction = LayoutDirection.Rtl)
+        thumb().performTouchInput { down(center); moveBy(Offset(-40f, 0f)); up() }
+        compose.runOnIdle { assertTrue(value.floatValue > .2f) }
     }
 
     @Test fun manySmallDeltasEscapeTheCentreSnapAndReturnToIt() {

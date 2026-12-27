@@ -57,7 +57,8 @@ class AppSettingsContactTest {
             }
         }
         compose.onNodeWithText(context.getString(R.string.appearance)).performScrollTo().performClick()
-        compose.onNodeWithText(context.getString(R.string.use_highest_refresh_rate)).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.swipe_anywhere_to_go_back)).performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Use highest refresh rate available").assertDoesNotExist()
         compose.onNodeWithText(context.getString(R.string.island_settings)).performScrollTo().performClick()
         compose.onNodeWithText(context.getString(R.string.firmware_notification_settings))
             .performScrollTo().assertIsDisplayed().performClick()

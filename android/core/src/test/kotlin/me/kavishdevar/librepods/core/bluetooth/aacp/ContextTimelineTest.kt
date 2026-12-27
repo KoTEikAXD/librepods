@@ -44,7 +44,7 @@ class ContextTimelineTest {
     @Test fun unknownActivityCannotReplaceTheLastReviewedStage() {
         trace.start(10)
         trace.observe(activity, 20)
-        for (stage in listOf(0, 5, 10, 255)) {
+        for (stage in listOf(0, 5, 11, 255)) {
             trace.observe(activity.copyOf().apply { this[9] = stage.toByte() }, 22)
         }
         trace.observe(flag, 30)

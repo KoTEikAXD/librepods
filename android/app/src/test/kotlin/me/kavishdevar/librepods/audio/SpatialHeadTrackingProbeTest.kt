@@ -3,6 +3,7 @@ package me.kavishdevar.librepods.audio
 import android.app.Application
 import android.content.Context
 import android.os.Bundle
+import android.os.SystemClock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -13,6 +14,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.delay
@@ -25,6 +27,7 @@ import me.kavishdevar.librepods.core.devices.AirPodsModel
 import me.kavishdevar.librepods.core.devices.AppleDevice
 import me.kavishdevar.librepods.core.devices.AppleMetadata
 import me.kavishdevar.librepods.core.devices.AppleState
+import me.kavishdevar.librepods.core.utils.MotionSample
 import me.kavishdevar.librepods.shizuku.BridgeState
 import me.kavishdevar.librepods.shizuku.ShizukuAudioClient
 import org.junit.Assert.*
@@ -105,6 +108,10 @@ class SpatialHeadTrackingProbeTest {
 
     @Test fun sourceIdentityChangesDuringCalibrationStopAndReleaseOnlyTheProbeOwner() = runBlocking {
         val changes = listOf<(Target) -> Unit>(
+            { it.states.value = it.states.value.copy(controlSession = 2L) },
+            { it.states.value = it.states.value.copy(stemOwnerGeneration = 1L) },
+            { it.states.value = it.states.value.copy(stemPrimaryGeneration = 2L) },
+            { it.states.value = it.states.value.copy(stemPrimarySwitching = true) },
             { it.states.value = it.states.value.copy(budRoleRaw = listOf(2)) },
             { it.states.value = it.states.value.copy(budRoleRaw = listOf(1, 0)) },
             { it.metadata.value = it.metadata.value.copy(model = AirPodsModel.AIRPODS_3) },
@@ -249,7 +256,9 @@ class SpatialHeadTrackingProbeTest {
         val started = CopyOnWriteArrayList<Any>()
         val stopped = CopyOnWriteArrayList<Any>()
         val clientsCreated = AtomicInteger()
-        val probe = SpatialHeadTrackingProbe(context, source, dispatcher) {
+        val probe = SpatialHeadTrackingProbe(context, source.map { report ->
+            report?.let { MotionSample(it, SystemClock.elapsedRealtimeNanos()) }
+        }, dispatcher) {
             clientsCreated.incrementAndGet(); bridge
         }
         init {

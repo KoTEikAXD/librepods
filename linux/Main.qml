@@ -2,12 +2,14 @@ pragma ComponentBehavior: Bound
 
 import QtQuick 2.15
 import QtQuick.Controls 2.15
+import QtQml 2.15
+import me.kavishdevar.DeviceInfo 1.0
 
 ApplicationWindow {
     id: mainWindow
     visible: !airPodsTrayApp.hideOnStart
-    width: 400
-    height: 300
+    width: 480
+    height: 400
     title: "LibrePods"
     objectName: "mainWindowObject"
 
@@ -62,9 +64,13 @@ ApplicationWindow {
 
     Component {
         id: mainPage
-        Item {
+        ScrollView {
+            id: mainScroll
+            contentWidth: mainColumn.width
+            contentHeight: mainColumn.implicitHeight
             Column {
-                anchors.fill: parent
+                id: mainColumn
+                width: Math.max(implicitWidth, mainScroll.availableWidth)
                 spacing: 20
                 padding: 20
 
@@ -129,37 +135,51 @@ ApplicationWindow {
                 }
 
                 SegmentedControl {
+                    readonly property var modes: airPodsTrayApp.deviceInfo.listeningModes
+                    readonly property var labels: [qsTr("Off"), qsTr("Noise Cancellation"), qsTr("Transparency"), qsTr("Adaptive")]
                     anchors.horizontalCenter: parent.horizontalCenter
-                    model: [qsTr("Off"), qsTr("Noise Cancellation"), qsTr("Transparency"), qsTr("Adaptive")]
-                    currentIndex: airPodsTrayApp.deviceInfo.noiseControlMode
-                    onCurrentIndexChanged: airPodsTrayApp.setNoiseControlModeInt(currentIndex)
-                    visible: airPodsTrayApp.airpodsConnected
+                    model: modes.map(mode => labels[mode])
+                    currentIndex: modes.indexOf(airPodsTrayApp.deviceInfo.noiseControlMode)
+                    onActivated: index => airPodsTrayApp.setNoiseControlModeInt(modes[index])
+                    visible: airPodsTrayApp.airpodsConnected && modes.length > 0
                 }
 
                 Slider {
-                    visible: airPodsTrayApp.deviceInfo.adaptiveModeActive
+                    id: adaptiveSlider
+                    property string dragAddress
+                    visible: airPodsTrayApp.airpodsConnected && airPodsTrayApp.deviceInfo.adaptiveSupported
+                             && airPodsTrayApp.deviceInfo.adaptiveModeActive
                     from: 0
                     to: 100
                     stepSize: 1
-                    value: airPodsTrayApp.deviceInfo.adaptiveNoiseLevel
-
-                    Timer {
-                        id: debounceTimer
-                        interval: 500
-                        onTriggered: if (!parent.pressed) airPodsTrayApp.setAdaptiveNoiseLevel(parent.value)
+                    snapMode: Slider.SnapAlways
+                    Accessible.name: levelLabel.text
+                    Binding on value {
+                        when: !adaptiveSlider.dragAddress
+                        value: airPodsTrayApp.deviceInfo.adaptiveNoiseLevel
+                        restoreMode: Binding.RestoreNone
                     }
 
-                    onPressedChanged: if (!pressed) airPodsTrayApp.setAdaptiveNoiseLevel(value)
-                    onValueChanged: if (pressed) debounceTimer.restart()
+                    onPressedChanged: {
+                        if (pressed) {
+                            dragAddress = airPodsTrayApp.deviceInfo.bluetoothAddress
+                        } else {
+                            if (visible && dragAddress === airPodsTrayApp.deviceInfo.bluetoothAddress)
+                                airPodsTrayApp.setAdaptiveNoiseLevel(value)
+                            dragAddress = ""
+                        }
+                    }
+                    onMoved: if (!pressed) airPodsTrayApp.setAdaptiveNoiseLevel(value)
 
                     Label {
+                        id: levelLabel
                         text: qsTr("Adaptive Noise Level: ") + parent.value
                         anchors.top: parent.bottom
                     }
                 }
 
                 Switch {
-                    visible: airPodsTrayApp.airpodsConnected
+                    visible: airPodsTrayApp.airpodsConnected && airPodsTrayApp.deviceInfo.adaptiveSupported
                     text: qsTr("Conversational Awareness")
                     checked: airPodsTrayApp.deviceInfo.conversationalAwareness
                     onToggled: airPodsTrayApp.setConversationalAwareness(checked)
@@ -172,12 +192,14 @@ ApplicationWindow {
             }
 
             RoundButton {
+                parent: mainScroll
                 anchors.top: parent.top
                 anchors.right: parent.right
                 anchors.margins: 10
                 font.family: iconFont.name
                 font.pixelSize: 18
                 text: "\uf958"
+                Accessible.name: qsTr("Settings")
                 onClicked: stackView.push(settingsPage)
             }
         }
@@ -190,10 +212,14 @@ ApplicationWindow {
             title: qsTr("Settings")
 
             ScrollView {
+                id: settingsScroll
                 anchors.fill: parent
+                contentWidth: settingsColumn.width
+                contentHeight: settingsColumn.implicitHeight
 
                 Column {
-                    width: parent.width
+                    id: settingsColumn
+                    width: Math.max(implicitWidth, settingsScroll.availableWidth)
                     spacing: 20
                     padding: 20
 
@@ -232,7 +258,7 @@ ApplicationWindow {
                     }
 
                     Switch {
-                        visible: airPodsTrayApp.airpodsConnected
+                        visible: airPodsTrayApp.airpodsConnected && airPodsTrayApp.deviceInfo.oneBudANCSupported
                         text: qsTr("One Bud ANC Mode")
                         checked: airPodsTrayApp.deviceInfo.oneBudANCMode
                         onToggled: airPodsTrayApp.setOneBudANCMode(checked)
@@ -241,6 +267,37 @@ ApplicationWindow {
                             visible: parent.hovered
                             text: qsTr("Enable ANC when using one AirPod\n(More noise reduction, but uses more battery)")
                             delay: 500
+                        }
+                    }
+
+                    Repeater {
+                        id: playback
+                        readonly property var timing: [qsTr("Default"), qsTr("Slower"), qsTr("Slowest")]
+                        readonly property var duration: [qsTr("Default"), qsTr("Longer"), qsTr("Longest")]
+                        model: airPodsTrayApp.airpodsConnected ? [
+                            { key: DeviceInfo.PersonalizedVolume, label: qsTr("Personalized Volume") },
+                            { key: DeviceInfo.AllowOff, label: qsTr("Allow Off Listening Mode") },
+                            { key: DeviceInfo.SleepDetection, label: qsTr("Sleep Detection") },
+                            { key: DeviceInfo.PressSpeed, label: qsTr("Press Speed"), choices: timing },
+                            { key: DeviceInfo.HoldDuration, label: qsTr("Hold Duration"), choices: timing },
+                            { key: DeviceInfo.SwipeVolume, label: qsTr("Swipe for Volume") },
+                            { key: DeviceInfo.SwipeDuration, label: qsTr("Volume Swipe Duration"), choices: duration }
+                        ] : []
+                        delegate: Column {
+                            id: setting
+                            required property var modelData
+                            readonly property var reported: airPodsTrayApp.deviceInfo.playbackSettings[String(modelData.key)]
+                            visible: reported !== undefined
+                            spacing: 5
+                            Label { text: setting.modelData.label }
+                            SegmentedControl {
+                                Accessible.name: setting.modelData.label
+                                model: setting.modelData.choices || [qsTr("Off"), qsTr("On")]
+                                currentIndex: setting.reported === undefined ? -1
+                                              : setting.modelData.choices ? setting.reported : 2 - setting.reported
+                                onActivated: index => airPodsTrayApp.setPlaybackSetting(
+                                    setting.modelData.key, setting.modelData.choices ? index : 2 - index)
+                            }
                         }
                     }
 

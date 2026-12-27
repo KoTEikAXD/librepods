@@ -35,7 +35,6 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.os.ParcelUuid
-import android.os.ext.SdkExtensions
 import android.provider.Settings
 import android.telecom.TelecomManager
 import android.telecom.VideoProfile
@@ -49,8 +48,6 @@ import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ProcessLifecycleOwner
-import androidx.health.connect.client.permission.HealthPermission
-import androidx.health.connect.client.records.HeartRateRecord
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CancellationException
@@ -99,7 +96,6 @@ import me.kavishdevar.librepods.shizuku.BluetoothVolumeSync
 import me.kavishdevar.librepods.core.data.apple.BuddyState
 import me.kavishdevar.librepods.core.data.StemAction
 import me.kavishdevar.librepods.utils.AssistantLauncher
-import me.kavishdevar.librepods.core.data.heartrate.HeartRateSample
 import me.kavishdevar.librepods.core.devices.AppleDevice
 import me.kavishdevar.librepods.core.devices.AppleSettings
 import me.kavishdevar.librepods.core.devices.AppleState
@@ -117,14 +113,13 @@ import me.kavishdevar.librepods.presentation.activities.MainActivity
 import me.kavishdevar.librepods.presentation.overlays.IslandType
 import me.kavishdevar.librepods.presentation.overlays.IslandListeningMode
 import me.kavishdevar.librepods.presentation.overlays.IslandWindow
+import me.kavishdevar.librepods.presentation.overlays.ListeningModeSnapshot
 import me.kavishdevar.librepods.presentation.utils.BatteryReadings
 import me.kavishdevar.librepods.presentation.widgets.BatteryWidget
+import me.kavishdevar.librepods.presentation.widgets.NoiseControlWidget
 import me.kavishdevar.librepods.utils.MediaController
 import java.util.concurrent.ConcurrentHashMap
-import java.time.ZoneOffset
-import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
-import kotlin.time.toJavaInstant
 import rikka.shizuku.Shizuku
 import me.kavishdevar.librepods.shizuku.ShizukuAudioClient
 import me.kavishdevar.librepods.utils.BluetoothIdentitySettings
@@ -218,14 +213,17 @@ class LibrePodsService: Service() {
         captureBusy = { microphoneOwners.isNotEmpty() || bleCaptureBlocked },
         settingsRefreshActive = { settingsRefresher.anyActive() },
         isAudioConnected = ::isNearbyDeviceAudioConnected,
-        attachControl = { onDeviceConnected(it) },
     )
     private val batteryTracker: PairedBatteryTracker = PairedBatteryTracker({ destroying }, { bleCaptureBlocked }, devices, { islandWindow })
-    private fun caseSearchIdle(device: AppleDevice): Boolean =
-        !destroying && devices.value[device.macAddress] === device &&
+    private fun caseSearchIdle(device: AppleDevice): Boolean {
+        val current = devices.value
+        return !destroying && current[device.macAddress] === device &&
             nearbyScanStatus.value == NearbyScanStatus.ACTIVE && !bleCaptureBlocked && pairingModel == null &&
-            microphoneOwners.isEmpty() && microphoneStarts.isEmpty() && !device.aacp.firmwareOperation.value.busy &&
+            microphoneOwners.isEmpty() && microphoneStarts.isEmpty() &&
+            // Firmware transfers and acoustic checks on other pairs share the same adapter.
+            current.values.none { it is AppleDevice && (it.settingsOperationPending || it.aacp.firmwareOperation.value.busy) } &&
             hasNearbyDevicesPermissions(this) && !callBlocksSettingsRefresh()
+    }
 
     internal fun nearbySignals(device: AppleDevice): Flow<NearbySignal?> =
         batteryTracker.nearbySignals(device, idle = { caseSearchIdle(device) }) { source ->
@@ -262,8 +260,8 @@ class LibrePodsService: Service() {
     private data class VolumeOwner(val device: AppleDevice, val session: Long, val generation: Long) {
         fun current(): Boolean {
             val live = device.state.value
-            return live.controlSession == session && live.stemOwnerGeneration == generation &&
-                live.localControlPermitted && !live.recordingState.isRecording && !live.microphoneState.isActive
+            return live.controlSession == session && live.wearMediaGeneration == generation &&
+                !live.recordingState.isRecording && !live.microphoneState.isActive
         }
     }
     private val backgroundAudioBinderReceived = Shizuku.OnBinderReceivedListener { ensureBackgroundAudioAccess() }
@@ -283,15 +281,15 @@ class LibrePodsService: Service() {
     private val audioModeListener = AudioManager.OnModeChangedListener { mode ->
         if (mode != AudioManager.MODE_NORMAL) {
             // VoIP can keep the same output and never notify TelephonyManager.
+            retireVolumeVisit()
             wearMedia.retireAll()
             MediaController.retireConversationForCall()
-        }
+        } else checkBluetoothVolumeSync()
         refreshStemContexts()
     }
     private val nativeAudioCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
-            retireWearMediaForOtherRoute()
-            checkBluetoothVolumeSync()
+            retireMediaForOtherRoute()
             updateConnectedAudioOutputs()
             devices.value.values.filterIsInstance<AppleDevice>().forEach { device ->
                 if (hasNativeAudioOutput(device.bluetoothDevice))
@@ -299,14 +297,19 @@ class LibrePodsService: Service() {
             }
         }
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
-            retireWearMediaForOtherRoute()
-            checkBluetoothVolumeSync()
+            // The same pair can already be selected again when the removal arrives.
+            retireMediaForOtherRoute { address ->
+                removedDevices.none { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP && it.address.equals(address, true) }
+            }
             updateConnectedAudioOutputs()
         }
     }
 
-    private fun retireWearMediaForOtherRoute() {
-        wearMedia.retireForOtherRoute()
+    private fun retireMediaForOtherRoute(matchesEvent: (String?) -> Boolean = { true }) {
+        fun current(address: String?) = matchesEvent(address) && MediaController.isMediaRoute(address)
+        wearMedia.retireForOtherRoute(::current)
+        MediaController.retireConversationForOtherRoute(::current)
+        checkBluetoothVolumeSync(matchesEvent)
         refreshStemContexts()
     }
 
@@ -327,10 +330,6 @@ class LibrePodsService: Service() {
     @Suppress("unused")
     private val recordingRepository by lazy {
         (application as LibrePodsApplication).recordingRepository
-    }
-
-    private val healthConnectClient by lazy {
-        (application as LibrePodsApplication).healthConnectClient
     }
 
     private val islandWindow: IslandWindow by lazy {
@@ -371,11 +370,15 @@ class LibrePodsService: Service() {
     private val telephonyCallback = object: TelephonyCallback(), TelephonyCallback.CallStateListener {
         override fun onCallStateChanged(state: Int) {
             if (destroying) return
+            val wasIdle = telephonyCallState == TelephonyManager.CALL_STATE_IDLE
             telephonyCallState = state
-            if (state != TelephonyManager.CALL_STATE_IDLE) MediaController.retireConversationForCall()
+            if (state != TelephonyManager.CALL_STATE_IDLE) {
+                if (wasIdle) retireVolumeVisit()
+                MediaController.retireConversationForCall()
+                wearMedia.retireAll()
+                nearbyConnector.retireIntent()
+            } else if (!wasIdle) checkBluetoothVolumeSync()
             refreshStemContexts()
-            if (state != TelephonyManager.CALL_STATE_IDLE) wearMedia.retireAll()
-            if (state != TelephonyManager.CALL_STATE_IDLE) nearbyConnector.retireIntent()
             if (state == TelephonyManager.CALL_STATE_RINGING) {
                 isCallRinging = true
                 synchronized(this@LibrePodsService) {
@@ -425,8 +428,19 @@ class LibrePodsService: Service() {
         nearbyPairing?.refreshTheme()
     }
 
+    private fun observeWidgetTargets() {
+        serviceScope.launch {
+            widgetConfigRepository.widgetConfigs.collect { targets ->
+                NoiseControlWidget.configure(this@LibrePodsService, targets)
+                NoiseControlWidget.publish(this@LibrePodsService, devices.value)
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        // A killed process leaves the notification behind without its in-memory owner.
+        clearHeartRateAlert()
         BluetoothIdentitySettings.initialize(this)
         if (!hasNearbyDevicesPermissions(this)) {
             stopSelf()
@@ -437,6 +451,7 @@ class LibrePodsService: Service() {
         startPrivilegedAccess()
         startBackgroundAudioAccess()
         observeAppSettings()
+        observeWidgetTargets()
 
         registerBluetoothReceivers()
         updateConnectedAudioOutputs(initial = true)
@@ -524,7 +539,6 @@ class LibrePodsService: Service() {
         when (intent?.action) {
             STOP_MICROPHONE -> audioControllers.values.forEach { it.stop() }
             STOP_COMMUNICATION -> communicationControllers.values.forEach { it.setEnabled(false) }
-            // TODO: make this a sealed class or something, instead of stringly typed. also, make this different for widget so other apps can use it too
             "ACTION_SET_ANC_MODE" -> {
                 val ancMode = intent.getIntExtra("ANC_MODE", -1)
                 if (ancMode in 1..4) serviceScope.launch {
@@ -534,7 +548,9 @@ class LibrePodsService: Service() {
                                 val widgetId = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID,
                                     AppWidgetManager.INVALID_APPWIDGET_ID)
                                 if (widgetId <= AppWidgetManager.INVALID_APPWIDGET_ID) null
-                                else widgetConfigRepository.getWidgetConfig(widgetId)?.let { devices.value[it.macAddress] }
+                                else widgetConfigRepository.getWidgetConfig(widgetId)?.takeIf {
+                                    !intent.hasExtra("MAC_ADDRESS") || intent.getStringExtra("MAC_ADDRESS") == it.macAddress.value
+                                }?.let { devices.value[it.macAddress] }
                             }
                             intent.hasExtra("MAC_ADDRESS") -> intent.getStringExtra("MAC_ADDRESS")
                                 ?.let { runCatching { MacAddress(it) }.getOrNull() }
@@ -551,6 +567,8 @@ class LibrePodsService: Service() {
                     if (!destroying && hasNearbyDevicesPermissions(this@LibrePodsService) &&
                         device is AppleDevice && devices.value[device.macAddress] === device &&
                         device.connectionState.value == ConnectionState.CONNECTED) {
+                        val snapshot = ListeningModeSnapshot(device.metadata.value, device.state.value, device.settings.value)
+                        if (snapshot.mode == null || ancMode !in snapshot.modes) return@launch
                         Log.i(TAG, "Setting ANC mode to $ancMode for device ${device.macAddress.toRedactedString()}")
                         device.aacp.queueUiControl(ControlCommandIdentifier.LISTENING_MODE, byteArrayOf(ancMode.toByte()))
                     } else {
@@ -568,6 +586,7 @@ class LibrePodsService: Service() {
         batteryTracker.clearNearbySignals()
         unregisterCallListener()
         BatteryWidget.publish(this, emptySet())
+        NoiseControlWidget.publish(this, emptyMap())
         audioBridge.close()
         if (Build.VERSION.SDK_INT >= 37) {
             runCatching { Shizuku.removeBinderReceivedListener(backgroundAudioBinderReceived) }
@@ -636,12 +655,20 @@ class LibrePodsService: Service() {
         }
     }
 
+    @Synchronized private fun retireVolumeVisit() {
+        if (destroying || !startedWithPermissions) return
+        bluetoothVolumeSync.selectRoute(null)
+        audioBridge.selectVolumeSyncRoute(null)
+    }
+
+    private fun checkBluetoothVolumeSync() = checkBluetoothVolumeSync { true }
+
     /** Active A2DP changes need checking even when Android retains both output endpoints. */
-    private fun checkBluetoothVolumeSync() {
+    private fun checkBluetoothVolumeSync(matchesEvent: (String?) -> Boolean) {
         if (destroying || !startedWithPermissions) return
         audioBridge.connect()
         // Retire the previous route's transient state even while its repair is still running.
-        selectBluetoothVolumeSyncRoute()
+        selectBluetoothVolumeSyncRoute(matchesEvent)
         if (bluetoothVolumeSyncJob?.isActive == true) return
         val operation = serviceScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             repeat(2) { attempt ->
@@ -677,7 +704,7 @@ class LibrePodsService: Service() {
         operation.start()
     }
 
-    @Synchronized private fun selectBluetoothVolumeSyncRoute(): VolumeOwner? {
+    @Synchronized private fun selectBluetoothVolumeSyncRoute(matchesEvent: (String?) -> Boolean = { true }): VolumeOwner? {
         val route = runCatching {
             getSystemService(AudioManager::class.java).getAudioDevicesForAttributes(
                 AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
@@ -688,11 +715,14 @@ class LibrePodsService: Service() {
         }
         val device = route?.let { output -> devices.value.values.filterIsInstance<AppleDevice>()
             .singleOrNull { it.macAddress.value.equals(output.address, ignoreCase = true) } }
-        val state = device?.state?.value
-        val owner = if (device != null && state != null && state.localControlPermitted)
-            VolumeOwner(device, state.controlSession, state.stemOwnerGeneration) else null
+        val owner = device?.let { pair ->
+            val state = pair.state.value
+            state.wearMediaGeneration?.takeIf { state.controlSession > 0 }?.let { VolumeOwner(pair, state.controlSession, it) }
+        }
         // The output can stay selected across a handoff, or change without a handoff.
         val address = if (device != null && owner == null) null else route?.address
+        // A delayed removal can arrive after this same output is already back.
+        if (address != null && !matchesEvent(address)) retireVolumeVisit()
         val control = owner?.let { BluetoothVolumeSync.Control(it.session, it.generation) }
         bluetoothVolumeSync.selectRoute(address, control = control)
         audioBridge.selectVolumeSyncRoute(address, control)
@@ -780,7 +810,7 @@ class LibrePodsService: Service() {
         val address = device.macAddress
         if (audioDevices[address] === device) return
         detachExperimentalAudio(address)
-        val controller = ExperimentalAudioController(this, device) { active ->
+        val controller = ExperimentalAudioController(this, device, ::callBlocksSettingsRefresh) { active ->
             setMicrophoneActive(address, active)
         }
         audioDevices[address] = device
@@ -1100,10 +1130,14 @@ class LibrePodsService: Service() {
                     A2DP_ACTIVE_DEVICE_CHANGED -> {
                         val active = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
                         devices.value.values.filterIsInstance<AppleDevice>().forEach {
-                            if (it.bluetoothDevice != active) it.observeMticPlayback(null)
+                            if (it.bluetoothDevice != active) {
+                                it.observeMticPlayback(null)
+                                observeStemPlayback(it, false)
+                            }
                         }
-                        retireWearMediaForOtherRoute()
-                        checkBluetoothVolumeSync()
+                        // The live route may already have returned when the earlier switch arrives.
+                        val reported = intent.hasExtra(BluetoothDevice.EXTRA_DEVICE)
+                        retireMediaForOtherRoute { !reported || active?.address.equals(it, ignoreCase = true) }
                         return
                     }
                     Intent.ACTION_SCREEN_ON, Intent.ACTION_SCREEN_OFF -> {
@@ -1153,17 +1187,21 @@ class LibrePodsService: Service() {
                     when (action) {
                         BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED -> {
                             val device = devices.value[MacAddress(bluetoothDevice.address)] as? AppleDevice ?: return
-                            if (device.audioDiagnostics.isEnabled) device.observeMticPlayback(a2dpPlayingEdge(intent))
+                            val edge = a2dpPlayingEdge(intent)
+                            if (device.audioDiagnostics.isEnabled) device.observeMticPlayback(edge)
+                            if (edge != null) observeStemPlayback(device, edge)
+                            if (edge == true) checkBluetoothVolumeSync()
                         }
                         BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED -> {
                             if (intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1) in setOf(
                                     BluetoothProfile.STATE_DISCONNECTING, BluetoothProfile.STATE_DISCONNECTED)) {
                                 bluetoothVolumeSync.forget(bluetoothDevice.address)
                                 audioBridge.forgetVolumeSync(bluetoothDevice.address)
-                            }
-                            checkBluetoothVolumeSync()
+                                retireMediaForOtherRoute { !bluetoothDevice.address.equals(it, true) }
+                            } else checkBluetoothVolumeSync()
                             (devices.value[MacAddress(bluetoothDevice.address)] as? AppleDevice)?.let {
                                 it.observeMticPlayback(null)
+                                observeStemPlayback(it, false)
                                 nearbyDeferral.observeMedia(it, intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1))
                                 islandWindow.updatePairedBattery(it)
                             }
@@ -1410,6 +1448,12 @@ class LibrePodsService: Service() {
                         attachExperimentalAudio(device)
                         deviceJobs[address] = listOf(observeConversationAwareness(device), observeStemActions(device), observeStemContext(device), observeRoutingEvents(device), observeAppleState(device), observeAppleSettings(device), observeAppleMetadata(device),
                             observeCaseSearch(device),
+                            serviceScope.launch(Dispatchers.IO) {
+                                exportHeartRate(device.state, connected = {
+                                    !destroying && devices.value[address] === device &&
+                                        device.connectionState.value == ConnectionState.CONNECTED
+                                }) { healthConnectClient(applicationContext) }
+                            },
                             serviceScope.launch {
                                 firmwareNotifications.observe(device) { !destroying && devices.value[address] === device }
                             },
@@ -1422,6 +1466,7 @@ class LibrePodsService: Service() {
                                         islandWindow.updatePairedBattery(device)
                                         islandWindow.updateAdaptiveStrength(device)
                                         updateWidgets()
+                                        updateDeviceNotification(device)
                                     }
                                 }
                             })
@@ -1453,6 +1498,26 @@ class LibrePodsService: Service() {
         }
     }
 
+    // Bluetooth broadcasts are serialized on main. A normal handoff already rearms the mask
+    // from AACP. Only a two-host session with an unidentified peer needs this extra edge.
+    private var stemPlaybackCheck: Pair<MacAddress, Job>? = null
+    internal fun observeStemPlayback(device: AppleDevice, playing: Boolean) {
+        if (!playing && stemPlaybackCheck?.first != device.macAddress) return
+        stemPlaybackCheck?.second?.cancel()
+        stemPlaybackCheck = null
+        if (!playing) return
+        val start = device.state.value
+        if (!start.unresolvedStemPair || !start.stemControlPermitted) return
+        val socket = device.aacp.captureAudioSocket() ?: return
+        stemPlaybackCheck = device.macAddress to serviceScope.launch(Dispatchers.IO) {
+            // A2DP START can precede the player's active callback. Check once after it settles.
+            delay(150)
+            if (!device.matchesStemPlayback(playing = true)) return@launch
+            if (ownsStemControlConnection(device) && !callBlocksSettingsRefresh() && isActive)
+                device.rearmStemsForLocalPlayback(socket, start)
+        }
+    }
+
     private fun ownsStemControlConnection(device: AppleDevice): Boolean = runCatching {
         if (destroying || devices.value[device.macAddress] !== device) return@runCatching false
         if (device.connectionState.value != ConnectionState.CONNECTED ||
@@ -1469,7 +1534,8 @@ class LibrePodsService: Service() {
         val foregroundContext = combine(LibrePodsAccessibilityService.readyCameraPackage,
             LibrePodsAccessibilityService.foregroundPackage) { camera, app -> camera?.takeIf { it == app } to app }
         val stemOwner = device.state.map {
-            Triple(it.controlSession, it.stemControlPermitted, it.stemActionGeneration)
+            // A swap defers even the release writes. Finish them when the primary settles under peer ownership.
+            Triple(it.controlSession, it.stemActionGeneration, if (it.stemPrimarySwitching) null else it.stemControlPermitted)
         }.distinctUntilChanged()
         combine(settingsContext, stemOwner,
             device.connectionState, foregroundContext, stemContextRevision
@@ -1515,7 +1581,7 @@ class LibrePodsService: Service() {
         currentStemEvent(device, event) && LibrePodsAccessibilityService.foregroundPackage.value == foregroundPackage &&
             device.hostStemAction(event, foregroundPackage) == action
 
-    private suspend fun performStemAction(device: AppleDevice, event: AppleEvent.StemPress) {
+    private suspend fun CoroutineScope.performStemAction(device: AppleDevice, event: AppleEvent.StemPress) {
         val foregroundPackage = LibrePodsAccessibilityService.foregroundPackage.value
         when (val action = device.hostStemAction(event, foregroundPackage)) {
             StemAction.DIGITAL_ASSISTANT -> withContext(Dispatchers.Main.immediate) {
@@ -1533,6 +1599,18 @@ class LibrePodsService: Service() {
             }
             StemAction.TOGGLE_CONVERSATION_AWARENESS -> device.toggleStemConversationAwareness(event) {
                 currentStemAction(device, event, action, foregroundPackage)
+            }
+            // Confirmation may reopen the control channel. Keep collecting other gestures meanwhile.
+            StemAction.TOGGLE_HEARING_AID -> launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    device.toggleStemHearingAid(event) {
+                        isActive && currentStemAction(device, event, action, foregroundPackage)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Log.w(STEM_ACTIONS_TAG, "Hearing Aid shortcut failed: ${error.javaClass.simpleName}")
+                }
             }
             StemAction.PLAY_PAUSE, StemAction.NEXT_TRACK, StemAction.PREVIOUS_TRACK -> {
                 if (currentStemAction(device, event, action, foregroundPackage)) dispatchStemMediaKey(action)
@@ -1568,9 +1646,14 @@ class LibrePodsService: Service() {
             StemAction.PREVIOUS_TRACK -> KeyEvent.KEYCODE_MEDIA_PREVIOUS
             else -> return
         }
-        val audio = getSystemService(AudioManager::class.java)
-        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
-        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+        try {
+            val audio = getSystemService(AudioManager::class.java)
+            audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+            audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+        } catch (error: RuntimeException) {
+            // A failed call may already have reached the player. Never replay a toggle.
+            Log.w(STEM_ACTIONS_TAG, "Could not dispatch stem media key", error)
+        }
     }
 
     /** Another host took the audio route through the buds: show the "Moved to …" island (upstream parity). */
@@ -1598,11 +1681,16 @@ class LibrePodsService: Service() {
         val id = ControlCommandIdentifier.CONVERSATION_DETECT_CONFIG
         val choice = state.requestedControls[id] ?: state.controlStates[id]
         return !destroying && devices.value[device.macAddress] === device &&
-            telephonyCallState == TelephonyManager.CALL_STATE_IDLE && state.localControlPermitted &&
+            telephonyCallState == TelephonyManager.CALL_STATE_IDLE && state.wearMediaGeneration != null &&
             (!state.liveWearReport || state.componentState.any { it.status == ComponentStatus.IN_EAR }) &&
             choice?.firstOrNull() != 2.toByte() &&
             device.connectionState.value in setOf(ConnectionState.CONNECTED, ConnectionState.CONNECTING)
     }
+
+    private fun AppleEvent.ConversationAwareness.matchesSource(
+        device: AppleDevice, state: AppleState, socket: BluetoothSocket?
+    ): Boolean = sourceSocket === socket && sourceSession == state.controlSession &&
+        ownerGeneration == state.wearMediaGeneration && device.aacp.ownsAudioSocket(sourceSocket)
 
     fun observeConversationAwareness(device: AppleDevice): Job = serviceScope.launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
         var owner: BluetoothSocket? = null
@@ -1629,29 +1717,31 @@ class LibrePodsService: Service() {
                 val wearPause = lastWear == EarPresence.FULL && wear == EarPresence.PARTIAL &&
                     settings.hostAutoPause && state.effectiveEarDetection(settings)
                 lastWear = wear
-                // A short handoff can end before this observer runs. Its generation survives.
-                if (!eligible || owner !== socket || ownerSession != state.controlSession ||
-                    ownerGeneration != state.stemOwnerGeneration || wearPause) {
+                // A known peer can take playback and return it without a routing request.
+                // Use the same media generation as ear detection through the delayed Play.
+                val ownerChanged = owner !== socket || ownerSession != state.controlSession ||
+                    ownerGeneration != state.wearMediaGeneration
+                if (!eligible || ownerChanged || wearPause) {
                     owner?.let { MediaController.cancelConversation(it) }
                     owner = null
                 }
-                if (event == null || !eligible || event.sourceSocket !== socket ||
-                    event.sourceSession != state.controlSession || event.ownerGeneration != state.stemOwnerGeneration ||
-                    !device.aacp.ownsAudioSocket(event.sourceSocket)) continue
+                if (event == null || !eligible || !event.matchesSource(device, state, socket)) continue
                 owner = event.sourceSocket
                 ownerSession = event.sourceSession
-                ownerGeneration = state.stemOwnerGeneration
+                ownerGeneration = event.ownerGeneration
                 fun currentConversation(): Boolean {
                     val current = device.state.value
                     return conversationAllowed(device, current) &&
                         current.controlSession == event.sourceSession &&
-                        current.stemOwnerGeneration == event.ownerGeneration &&
+                        current.wearMediaGeneration == event.ownerGeneration &&
                         device.aacp.ownsAudioSocket(event.sourceSocket)
                 }
                 try {
                     when (event.stage) {
-                        1, 2, 3 -> MediaController.startSpeaking(event.stage, event.sourceSocket,
-                            device.macAddress.value, settings, ::currentConversation)
+                        1, 2, 3, 12 -> MediaController.startSpeaking(event.stage, event.sourceSocket,
+                            device.macAddress.value, settings, event.receivedAtMs, ::currentConversation)
+                        // 9B47 cancels detection on a source change. Release our duck without sending Play.
+                        10 -> MediaController.cancelConversation(event.sourceSocket)
                         4, 6, 7, 8, 9 -> MediaController.stopSpeaking(event.sourceSocket, ::currentConversation) {
                             device.settings.value.conversationAwarenessPauseMusicEnabled
                         }
@@ -1664,6 +1754,13 @@ class LibrePodsService: Service() {
         } finally {
             owner?.let { MediaController.cancelConversation(it) }
         }
+    }
+
+    private fun AppleState.notificationChangedSince(previous: AppleState): Boolean {
+        if (!battery.hasSameDisplayValues(previous.battery) || componentState != previous.componentState) return true
+        val allowOff = ControlCommandIdentifier.ALLOW_OFF_OPTION
+        return controlStates != previous.controlStates || listeningMode != previous.listeningMode ||
+            !requestedControls[allowOff].contentEquals(previous.requestedControls[allowOff])
     }
 
     fun observeAppleState(device: AppleDevice): Job = serviceScope.launch(Dispatchers.IO) {
@@ -1690,6 +1787,7 @@ class LibrePodsService: Service() {
                         device.state.value.battery == state.battery) {
                         nearbyPairing?.updatePairingBattery(device.bluetoothDevice, state.battery)
                         islandWindow.updatePairedBattery(device)
+                        updateWidgets()
                     }
                 }
             }
@@ -1697,6 +1795,7 @@ class LibrePodsService: Service() {
                 withContext(Dispatchers.Main.immediate) {
                     if (!destroying && devices.value[device.macAddress] === device) {
                         islandWindow.updateAdaptiveStrength(device)
+                        NoiseControlWidget.publish(this@LibrePodsService, devices.value)
                     }
                 }
             }
@@ -1775,13 +1874,6 @@ class LibrePodsService: Service() {
                 }
             }
 
-            if (!state.battery.hasSameDisplayValues(previousState.battery)) {
-                if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "battery state: ${state.battery}")
-                updateWidgets()
-
-                updateDeviceNotification(device = device)
-            }
-
             if (state.componentState != previousState.componentState) {
                 if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "component state: ${state.componentState}")
 
@@ -1793,24 +1885,10 @@ class LibrePodsService: Service() {
                         transport = modeTransport
                     )
                 }
-
-                updateDeviceNotification(device = device)
             }
 
-            if (state.controlStates != previousState.controlStates) {
-                if (Log.isLoggable(TAG, Log.DEBUG)) Log.d(TAG, "control states: ${state.controlStates}")
-
+            if (!destroying && devices.value[device.macAddress] === device && state.notificationChangedSince(previousState)) {
                 updateDeviceNotification(device = device)
-            }
-
-            if (state.currentHeartRate?.timestamp != previousState.currentHeartRate?.timestamp) {
-                state.currentHeartRate?.let { heartRateSample ->
-                    processHeartRateSample(
-                        device = device,
-                        heartRateSample = heartRateSample,
-                        interval = state.heartRateInterval
-                    )
-                }
             }
 
             previousState = state
@@ -1830,6 +1908,7 @@ class LibrePodsService: Service() {
             withContext(Dispatchers.Main.immediate) {
                 if (!destroying && devices.value[device.macAddress] === device && device.settings.value == settings) {
                     islandWindow.updateAdaptiveStrength(device)
+                    NoiseControlWidget.publish(this@LibrePodsService, devices.value)
                     updateDeviceNotification(device = device)
                 }
             }
@@ -1846,6 +1925,8 @@ class LibrePodsService: Service() {
                 if (!destroying && devices.value[device.macAddress] === device && device.metadata.value == metadata) {
                     islandWindow.updatePairedBattery(device)
                     islandWindow.updateAdaptiveStrength(device)
+                    NoiseControlWidget.publish(this@LibrePodsService, devices.value)
+                    if (metadata != previousMetadata) updateDeviceNotification(device)
                 }
             }
             if (metadata != previousMetadata) {
@@ -1945,6 +2026,35 @@ class LibrePodsService: Service() {
         }
     }
 
+    private fun RemoteViews.bindListeningModes(device: AppleDevice, modes: List<Int>, snapshot: ListeningModeSnapshot) {
+        setViewVisibility(R.id.notification_noise_control_row, if (modes.isEmpty()) View.GONE else View.VISIBLE)
+        NOTIFICATION_LISTENING_MODE_BUTTONS.forEach { (viewId, mode) ->
+            setViewVisibility(viewId, if (mode in modes) View.VISIBLE else View.GONE)
+            if (mode !in modes) return@forEach
+            setOnClickPendingIntent(
+                viewId,
+                PendingIntent.getService(
+                    this@LibrePodsService,
+                    mode,
+                    Intent(this@LibrePodsService, LibrePodsService::class.java).apply {
+                        action = "ACTION_SET_ANC_MODE"
+                        identifier = device.macAddress.value
+                        putExtra("MAC_ADDRESS", device.macAddress.toString())
+                        putExtra("ANC_MODE", mode)
+                    },
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+            )
+            val selected = mode == snapshot.mode
+            setInt(
+                viewId, "setBackgroundResource",
+                if (selected) R.drawable.shape_notification_mode_button_selected
+                else R.drawable.shape_notification_mode_button
+            )
+            setFloat(viewId, "setAlpha", if (selected) 1f else 0.7f)
+        }
+    }
+
     fun updateDeviceNotification(
         device: Device<*, *, *>
     ) {
@@ -1966,38 +2076,16 @@ class LibrePodsService: Service() {
                     val state = device.state.value
                     val metadata = device.metadata.value
                     val batteryText = BatteryReadings(state.battery).notificationText(this)
-                    val currentMode = (state.requestedControls[ControlCommandIdentifier.LISTENING_MODE]
-                        ?: state.controlStates[ControlCommandIdentifier.LISTENING_MODE])?.firstOrNull()?.toInt()
-                    val showOff = state.offListeningModeAvailable(device.settings.value, metadata)
+                    val snapshot = ListeningModeSnapshot(metadata, state, device.settings.value)
+                    val modes = if (device.connectionState.value == ConnectionState.CONNECTED && snapshot.mode != null)
+                        snapshot.modes else emptyList()
 
                     // Android caps notification actions at three and left-aligns them, so the listening-mode
                     // buttons live in a custom expanded view: evenly spaced, centered, and with room for Off.
                     val expandedView = RemoteViews(packageName, R.layout.notification_noise_control).apply {
                         setTextViewText(R.id.notification_title, metadata.name)
                         setTextViewText(R.id.notification_battery, batteryText)
-                        setViewVisibility(R.id.notification_off_button, if (showOff) View.VISIBLE else View.GONE)
-                        NOTIFICATION_LISTENING_MODE_BUTTONS.forEach { (viewId, mode) ->
-                            setOnClickPendingIntent(
-                                viewId,
-                                PendingIntent.getService(
-                                    this@LibrePodsService,
-                                    notificationId + mode,
-                                    Intent(this@LibrePodsService, LibrePodsService::class.java).apply {
-                                        action = "ACTION_SET_ANC_MODE"
-                                        putExtra("MAC_ADDRESS", device.macAddress.toString())
-                                        putExtra("ANC_MODE", mode)
-                                    },
-                                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                                )
-                            )
-                            val selected = mode == currentMode
-                            setInt(
-                                viewId, "setBackgroundResource",
-                                if (selected) R.drawable.shape_notification_mode_button_selected
-                                else R.drawable.shape_notification_mode_button
-                            )
-                            setFloat(viewId, "setAlpha", if (selected) 1f else 0.7f)
-                        }
+                        bindListeningModes(device, modes, snapshot)
                     }
 
                     val updatedNotificationBuilder =
@@ -2099,11 +2187,11 @@ class LibrePodsService: Service() {
             it is AppleDevice && it.connectionState.value == ConnectionState.CONNECTED
         } as? AppleDevice
         BatteryWidget.publish(this, device?.state?.value?.battery.orEmpty())
+        NoiseControlWidget.publish(this, devices.value)
     }
 
     @Synchronized private fun clearHeartRateAlert(device: AppleDevice? = null) {
-        val owner = heartRateAlertOwner ?: return
-        if (device != null && owner !== device) return
+        if (device != null && heartRateAlertOwner !== device) return
         heartRateAlertOwner = null
         getSystemService(NotificationManager::class.java).cancel(999)
     }
@@ -2124,47 +2212,16 @@ class LibrePodsService: Service() {
             .setContentTitle(getString(R.string.high_heart_rate))
             .setContentText(getString(R.string.high_heart_rate_notification_text, sample.bpm))
             .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setOnlyAlertOnce(true)
+            .setTimeoutAfter(12_000) // Match the sensor's silence limit even if the service dies.
             .setOngoing(true)
             .build()
-        getSystemService(NotificationManager::class.java).notify(999, notification)
-        heartRateAlertOwner = device
-    }
-
-    private fun processHeartRateSample(device: AppleDevice, heartRateSample: HeartRateSample, interval: Duration) {
-        if (destroying || devices.value[device.macAddress] !== device ||
-            device.connectionState.value != ConnectionState.CONNECTED) return
-        serviceScope.launch(Dispatchers.IO) {
-            if (SdkExtensions.getExtensionVersion(Build.VERSION_CODES.UPSIDE_DOWN_CAKE) >= 7) {
-                if (checkSelfPermission(HealthPermission.getWritePermission(HeartRateRecord::class)) != PackageManager.PERMISSION_GRANTED) return@launch
-                val healthConnectHeartRateSample = HeartRateRecord.Sample(
-                    time = heartRateSample.timestamp.toJavaInstant(),
-                    beatsPerMinute = heartRateSample.bpm.toLong()
-                )
-
-                val zoneOffset =
-                    ZoneOffset.systemDefault().rules.getOffset(heartRateSample.timestamp.toJavaInstant())
-
-                val heartRateRecord = HeartRateRecord(
-                    startTime = (heartRateSample.timestamp - interval).toJavaInstant(),
-                    endTime = heartRateSample.timestamp.toJavaInstant(),
-                    startZoneOffset = zoneOffset,
-                    endZoneOffset = zoneOffset,
-                    samples = listOf(healthConnectHeartRateSample),
-                    metadata = androidx.health.connect.client.records.metadata.Metadata.autoRecorded(
-                        device = androidx.health.connect.client.records.metadata.Device(type = androidx.health.connect.client.records.metadata.Device.TYPE_HEARABLE)
-                    )
-                )
-
-                if (healthConnectClient != null) {
-                    serviceScope.launch(Dispatchers.IO) {
-                        try {
-                            healthConnectClient!!.insertRecords(listOf(heartRateRecord))
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Error inserting heart rate record", e)
-                        }
-                    }
-                }
-            }
+        try {
+            getSystemService(NotificationManager::class.java).notify(999, notification)
+            heartRateAlertOwner = device
+        } catch (_: SecurityException) {
+            // Revoking notifications must not stop the device's state and settings observers.
+            clearHeartRateAlert(device)
         }
     }
 

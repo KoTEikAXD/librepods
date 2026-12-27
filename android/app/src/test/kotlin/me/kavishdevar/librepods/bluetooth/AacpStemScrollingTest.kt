@@ -82,6 +82,50 @@ class AacpStemScrollingTest {
         assertEquals(false, device.stemGestureControlState.value.requestedButtonSend)
     }
 
+    @Test fun unsupportedSavedClickReleasesOnlyItsSideAndLeavesTheStoredAssignmentAlone() {
+        val saved = AppleSettings(leftTriplePressAction = StemAction.TOGGLE_HEARING_AID,
+            rightTriplePressAction = StemAction.TOGGLE_CONVERSATION_AWARENESS)
+        withTransport(saved, AirPodsModel.AIRPODS_4_ANC) { device, socket, output ->
+            assertTrue(context(device, socket, false))
+            assertTrue(device.configureHoldActions(socket))
+            assertEquals(listOf(0x39 to 4), requests(output))
+            val triple = StemPressType.TRIPLE_PRESS
+            assertEquals(StemAction.PREVIOUS_TRACK, device.hostStemAction(event(device, socket, triple, StemPressBud.LEFT)))
+            assertEquals(StemAction.TOGGLE_CONVERSATION_AWARENESS, device.hostStemAction(event(device, socket, triple, StemPressBud.RIGHT)))
+            assertEquals(saved, device.settings.value)
+        }
+    }
+
+    @Test fun aSwapDuringPeerTakeoverReleasesTheMaskAndNeverReplaysTheOldPreviousAction() =
+        withTransport(AppleSettings(rightTriplePressAction = StemAction.TOGGLE_CONVERSATION_AWARENESS)) { device, socket, output ->
+            val triple = StemPressType.TRIPLE_PRESS
+            fun packet(code: Byte, vararg payload: Byte) =
+                device.aacp.processPacket(byteArrayOf(4, 0, 4, 0, code, 0) + payload, socket)
+            fun refresh() = assertTrue(context(device, socket, false))
+            refresh()
+            assertTrue(device.configureHoldActions(socket))
+            val previous = event(device, socket, triple)
+            assertEquals(StemAction.PREVIOUS_TRACK, device.hostStemAction(previous))
+            output.bytes.reset()
+            packet(0x47)
+            packet(9, 6, 2, 0, 0, 0)
+            refresh()
+            assertTrue(requests(output).isEmpty())
+            packet(0x49)
+            refresh()
+            assertEquals(listOf(5 to 0, 0x39 to 0), requests(output))
+            assertTrue(device.setStemAction("left", triple, StemAction.TOGGLE_HEARING_AID))
+            val blocked = event(device, socket, triple)
+            packet(9, 6, 1, 0, 0, 0)
+            repeat(2) { refresh() }
+            assertEquals(listOf(5 to 0, 0x39 to 0, 0x39 to 4), requests(output))
+            assertNull(device.hostStemAction(previous))
+            assertNull(device.hostStemAction(blocked))
+            assertEquals(StemAction.TOGGLE_HEARING_AID, device.hostStemAction(event(device, socket, triple)))
+            assertEquals(StemAction.TOGGLE_CONVERSATION_AWARENESS,
+                device.hostStemAction(event(device, socket, triple, StemPressBud.RIGHT)))
+        }
+
     @Test fun unsupportedSavedScrollingNeverRequestsButtonSendAndCannotBeAssigned() =
         withTransport(scrolling, AirPodsModel.AIRPODS_PRO_2_USBC) { device, socket, output ->
             context(device, socket, true)

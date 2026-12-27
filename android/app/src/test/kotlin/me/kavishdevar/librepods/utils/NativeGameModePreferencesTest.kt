@@ -13,6 +13,7 @@ class NativeGameModePreferencesTest {
         val legacy = Converters.bytesToAppleSettings(byteArrayOf(0xa0.toByte()))
         for (settings in listOf(AppleSettings(), legacy)) {
             assertFalse(settings.nativeGameModeEnabled)
+            assertFalse(settings.nativeGameAdaptiveBuffer)
             assertNull(settings.nativeGameReceiverTargetMs)
             assertEquals(BuildConfig.GAME_RECEIVER_TARGET_MS,
                 NativeGameModePolicy.configuredTargetMs(settings.nativeGameReceiverTargetMs))

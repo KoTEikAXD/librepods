@@ -4,6 +4,58 @@
 <context>
     <name>Main</name>
     <message>
+        <source>Personalized Volume</source>
+        <translation>Kişiselleştirilmiş Ses Yüksekliği</translation>
+    </message>
+    <message>
+        <source>Allow Off Listening Mode</source>
+        <translation>Kapalı Dinleme Moduna İzin Ver</translation>
+    </message>
+    <message>
+        <source>Sleep Detection</source>
+        <translation>Uyku Algılama</translation>
+    </message>
+    <message>
+        <source>Press Speed</source>
+        <translation>Basma Hızı</translation>
+    </message>
+    <message>
+        <source>Hold Duration</source>
+        <translation>Basılı Tutma Süresi</translation>
+    </message>
+    <message>
+        <source>Swipe for Volume</source>
+        <translation>Ses Ayarı İçin Kaydır</translation>
+    </message>
+    <message>
+        <source>Volume Swipe Duration</source>
+        <translation>Ses Ayarı Kaydırma Süresi</translation>
+    </message>
+    <message>
+        <source>On</source>
+        <translation>Açık</translation>
+    </message>
+    <message>
+        <source>Default</source>
+        <translation>Saptanmış</translation>
+    </message>
+    <message>
+        <source>Slower</source>
+        <translation>Daha Yavaş</translation>
+    </message>
+    <message>
+        <source>Slowest</source>
+        <translation>En Yavaş</translation>
+    </message>
+    <message>
+        <source>Longer</source>
+        <translation>Daha Uzun</translation>
+    </message>
+    <message>
+        <source>Longest</source>
+        <translation>En Uzun</translation>
+    </message>
+    <message>
         <source>Connected</source>
         <translation>Bağlı</translation>
     </message>
@@ -36,8 +88,12 @@
         <translation>Konuşma Farkındalığı</translation>
     </message>
     <message>
-        <source>Hearing Aid</source>
-        <translation>İşitme Cihazı</translation>
+        <source>Hearing Aid · On</source>
+        <translation>İşitme Cihazı · Açık</translation>
+    </message>
+    <message>
+        <source>Hearing Aid · Off</source>
+        <translation>İşitme Cihazı · Kapalı</translation>
     </message>
     <message>
         <source>Settings</source>

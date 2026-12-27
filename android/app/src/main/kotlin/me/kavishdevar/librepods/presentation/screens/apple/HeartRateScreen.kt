@@ -1,6 +1,7 @@
 package me.kavishdevar.librepods.presentation.screens.apple
 
 import android.text.format.DateFormat
+import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -12,7 +13,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -35,18 +35,20 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import androidx.health.connect.client.permission.HealthPermission
-import androidx.health.connect.client.records.HeartRateRecord
-import com.google.accompanist.permissions.isGranted
-import com.google.accompanist.permissions.rememberPermissionState
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.data.apple.BuddyState
+import me.kavishdevar.librepods.core.devices.AirPodsSpecs
 import me.kavishdevar.librepods.core.devices.AppleSettings
+import me.kavishdevar.librepods.core.devices.BaseCapability
 import me.kavishdevar.librepods.presentation.components.primitives.StyledIconButton
 import me.kavishdevar.librepods.presentation.components.primitives.StyledListItem
 import me.kavishdevar.librepods.presentation.components.primitives.StyledListItemOrientation
@@ -56,6 +58,7 @@ import me.kavishdevar.librepods.presentation.components.primitives.StyledToggle
 import me.kavishdevar.librepods.presentation.icons.LocalIcons
 import me.kavishdevar.librepods.presentation.design.DesignSystem
 import me.kavishdevar.librepods.presentation.design.LocalDesignSystem
+import me.kavishdevar.librepods.presentation.utils.rememberHeartRatePermission
 import me.kavishdevar.librepods.presentation.viewmodel.AppleUiState
 import me.kavishdevar.librepods.presentation.viewmodel.AppleViewModel
 import java.time.Instant
@@ -91,6 +94,9 @@ fun HeartRateScreen(
 ) {
     val state = uiState.state
     val settings = uiState.settings
+    val supported = BaseCapability.HRM in AirPodsSpecs.getSpec(uiState.metadata.model).baseCapabilities
+    val monitoring = state.hrmState != BuddyState.INACTIVE
+    val canStart = supported && state.canStartHeartRate
 
     val scrollState = rememberScrollState()
 
@@ -99,14 +105,12 @@ fun HeartRateScreen(
         navigateBack = navigateBack,
         actionButtons = listOf(
             { scaffoldBackdrop ->
-                val icon = when (state.hrmState) {
-                    BuddyState.INACTIVE -> LocalIcons.current.Play
-                    BuddyState.WAITING -> LocalIcons.current.Circle
-                    BuddyState.ACTIVE -> LocalIcons.current.Pause
-                }
+                val icon = if (monitoring) LocalIcons.current.Pause else LocalIcons.current.Play
+                val label = stringResource(R.string.heart_rate_monitoring)
                 if (LocalDesignSystem.current == DesignSystem.Material) {
                     FilledTonalIconToggleButton(
-                        checked = state.hrmState != BuddyState.INACTIVE,
+                        checked = monitoring,
+                        enabled = monitoring || canStart,
                         onCheckedChange = { if (it) startHr() else stopHr() },
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
@@ -118,14 +122,16 @@ fun HeartRateScreen(
                         ) {
                             Icon(
                                 imageVector = it,
-                                contentDescription = "Start/Stop",
+                                contentDescription = label,
                                 modifier = Modifier.size(IconButtonDefaults.mediumIconSize),
                             )
                         }
                     }
                 } else {
                     StyledIconButton(
-                        onClick = { if (state.hrmState == BuddyState.INACTIVE) startHr() else stopHr() },
+                        modifier = Modifier.semantics { toggleableState = ToggleableState(monitoring) },
+                        enabled = monitoring || canStart,
+                        onClick = { if (monitoring) stopHr() else startHr() },
                         backdrop = scaffoldBackdrop,
                     ) {
                         AnimatedContent(
@@ -133,7 +139,7 @@ fun HeartRateScreen(
                         ) {
                             Icon(
                                 imageVector = it,
-                                contentDescription = "Start/Stop",
+                                contentDescription = label,
                                 modifier = Modifier.size(16.dp),
                                 tint = MaterialTheme.colorScheme.onBackground
                             )
@@ -151,7 +157,8 @@ fun HeartRateScreen(
         ) {
             Spacer(modifier = Modifier.height(topPadding))
 
-            val healthPermissions = rememberPermissionState(HealthPermission.getWritePermission(HeartRateRecord::class))
+            val context = LocalContext.current
+            val health = if (supported) rememberHeartRatePermission() else null
 
             val defaultSpatialSpecFloat = MaterialTheme.motionScheme.defaultSpatialSpec<Float>()
 
@@ -164,7 +171,18 @@ fun HeartRateScreen(
                 label = "hrm_state"
             ) { buddyState ->
                 when (buddyState) {
-                    BuddyState.INACTIVE -> {}
+                    BuddyState.INACTIVE -> {
+                        Text(
+                            text = stringResource(when {
+                                !supported -> R.string.not_supported
+                                state.controlSession <= 0 -> R.string.airpods_not_connected
+                                !canStart -> R.string.not_available
+                                else -> R.string.no_heart_rate_data
+                            }),
+                            modifier = Modifier.fillMaxWidth(),
+                            textAlign = TextAlign.Center
+                        )
+                    }
                     BuddyState.WAITING -> {
                         Text(
                             text = stringResource(R.string.waiting_ellipsis),
@@ -176,61 +194,31 @@ fun HeartRateScreen(
                     }
 
                     BuddyState.ACTIVE -> {
+                        val sample = state.currentHeartRate ?: return@AnimatedContent
                         StyledListItem(
                             onClick = null,
                             content = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    val bpm = state.currentHeartRate?.bpm ?: 0
-
-                                    // make this reusable
-                                    bpm.toString().forEachIndexed { index, digit ->
-                                        AnimatedContent(
-                                            targetState = digit,
-                                            transitionSpec = {
-                                                (
-                                                    slideInVertically(
-                                                        animationSpec = fastSpatialSpecIntOffset,
-                                                        initialOffsetY = { it }
-                                                    ) + fadeIn(fastSpatialSpecFloat)
-                                                ) togetherWith
-                                                 (
-                                                     slideOutVertically(
-                                                        animationSpec = fastSpatialSpecIntOffset,
-                                                        targetOffsetY = { -it }
-                                                    ) + fadeOut(fastSpatialSpecFloat)
-                                                 )
-                                            },
-                                            label = "bpm_digit_$index"
-                                        ) { value ->
-                                            Text(
-                                                text = value.toString(),
-                                                style = MaterialTheme.typography.headlineMediumEmphasized
-                                            )
-                                        }
-                                    }
-
+                                AnimatedContent(
+                                    targetState = sample.bpm,
+                                    transitionSpec = {
+                                        (slideInVertically(fastSpatialSpecIntOffset) { it } + fadeIn(fastSpatialSpecFloat)) togetherWith
+                                            (slideOutVertically(fastSpatialSpecIntOffset) { -it } + fadeOut(fastSpatialSpecFloat))
+                                    },
+                                    label = "bpm"
+                                ) { bpm ->
                                     Text(
-                                        text = " bpm",
+                                        text = "$bpm bpm",
                                         style = MaterialTheme.typography.headlineMediumEmphasized
                                     )
                                 }
                             },
                             supportingContent = {
                                 val locale = LocalLocale.current.platformLocale
-                                val timePattern = DateFormat.getBestDateTimePattern(
-                                    locale,
-                                    "jms"
-                                )
-                                val formatter = DateTimeFormatter.ofPattern(timePattern)
-
+                                val formatter = remember(locale) {
+                                    DateTimeFormatter.ofPattern(DateFormat.getBestDateTimePattern(locale, "jms"), locale)
+                                }
                                 val timeString = formatter.format(
-                                    Instant.ofEpochMilli(
-                                        state.currentHeartRate?.timestamp?.toEpochMilliseconds()
-                                            ?: 0
-                                    )
-                                        .atZone(ZoneId.systemDefault())
+                                    Instant.ofEpochMilli(sample.timestamp.toEpochMilliseconds()).atZone(ZoneId.systemDefault())
                                 )
 
                                 Text(
@@ -251,7 +239,7 @@ fun HeartRateScreen(
                                 ) {
                                     Icon(
                                         imageVector = LocalIcons.current.VitalSigns,
-                                        contentDescription = "vital signs",
+                                        contentDescription = null,
                                         modifier = Modifier.size(24.dp),
                                         tint = MaterialTheme.colorScheme.onPrimaryContainer
                                     )
@@ -263,10 +251,16 @@ fun HeartRateScreen(
                 }
             }
 
-            AnimatedVisibility(visible = !healthPermissions.status.isGranted) {
+            AnimatedVisibility(visible = health?.granted == false) {
                 StyledListItem(
                     contentText = stringResource(R.string.permission_healthconnect),
-                    onClick = { healthPermissions.launchPermissionRequest() },
+                    onClick = {
+                        try {
+                            if (health?.granted == false) health.request()
+                        } catch (expectedLaunchFailure: Exception) {
+                            Toast.makeText(context, R.string.permission_request_failed, Toast.LENGTH_LONG).show()
+                        }
+                    },
                     supportingText = stringResource(R.string.permission_description_healthconnect),
                     leadingContent = {
                         Box(
@@ -281,7 +275,7 @@ fun HeartRateScreen(
                         ) {
                             Icon(
                                 imageVector = LocalIcons.current.VitalSigns,
-                                contentDescription = "vital signs",
+                                contentDescription = null,
                                 modifier = Modifier.size(24.dp),
                                 tint = MaterialTheme.colorScheme.onSurface
                             )
@@ -295,11 +289,12 @@ fun HeartRateScreen(
                 label = stringResource(R.string.heart_rate_alert),
                 description = stringResource(R.string.hrm_alert_description),
                 checked = settings.hrmAlertEnabled,
+                enabled = settings.hrmAlertEnabled || monitoring || canStart,
                 onCheckedChange = { enabled ->
                     updateSettings {
                         it.copy(hrmAlertEnabled = enabled)
                     }
-                    if (enabled && state.hrmState == BuddyState.INACTIVE) {
+                    if (enabled && !monitoring && canStart) {
                         startHr()
                     }
                 },
@@ -341,17 +336,6 @@ fun HeartRateScreen(
                 color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.padding(horizontal = 16.dp)
             )
-
-            // TODO: graph or something
-//            Column(
-//                modifier = Modifier
-//                    .fillMaxWidth()
-//                    .heightIn(min = 350.dp)
-//                    .background(
-//                        MaterialTheme.colorScheme.surfaceContainerHigh,
-//                        RoundedCornerShape(28.dp)
-//                    )
-//            ) { }
 
             Spacer(modifier = Modifier.height(bottomPadding))
         }

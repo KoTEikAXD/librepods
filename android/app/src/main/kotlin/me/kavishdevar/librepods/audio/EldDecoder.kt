@@ -46,7 +46,7 @@ internal class EldDecoder(
     }
 
     override fun decode(unit: ByteArray, shouldStop: () -> Boolean) {
-        require(unit.isNotEmpty() && unit.size <= 255)
+        require(unit.size in 2..255)
         val index = inputIndex(shouldStop) ?: return
         val input = checkNotNull(codec.getInputBuffer(index)) { "Missing decoder input buffer" }
         input.clear()

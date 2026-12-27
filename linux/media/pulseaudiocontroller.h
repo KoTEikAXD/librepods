@@ -2,8 +2,16 @@
 #define PULSEAUDIOCONTROLLER_H
 
 #include <QString>
+#include <QDeadlineTimer>
 #include <QObject>
 #include <pulse/pulseaudio.h>
+
+struct PlaybackProfile {
+    enum State { Missing, InUse, Stereo, Off } state = Missing;
+    QString stereoName;
+
+    static PlaybackProfile fromCard(const pa_card_info &card, const QString &previous);
+};
 
 class PulseAudioController : public QObject
 {
@@ -15,18 +23,21 @@ public:
 
     bool initialize();
     QString getDefaultSink();
-    void lowerForConversation(const QString &deviceAddress);
+    void lowerForConversation(const QString &deviceAddress, int stage, QDeadlineTimer fresh);
     void restoreAfterConversation();
     bool setCardProfile(const QString &cardName, const QString &profileName);
     QString getCardNameForDevice(const QString &macAddress);
-    bool isProfileAvailable(const QString &cardName, const QString &profileName);
+    PlaybackProfile playbackProfile(const QString &cardName, const QString &previous = {});
 
 private:
+    QDeadlineTimer pendingSpeech;
+    uint32_t pendingIndex = PA_INVALID_INDEX;
     QString conversationSink;
     uint32_t conversationIndex = PA_INVALID_INDEX;
     pa_cvolume originalVolume{};
     pa_cvolume loweredVolume{};
-    uint32_t getSinkVolume(const QString &name, pa_cvolume &volume);
+    uint32_t getUnmutedSinkVolume(const QString &name, pa_cvolume &volume);
+    bool ownsConversationVolume();
     bool setSinkVolume(uint32_t index, const pa_cvolume &volume);
 
     pa_threaded_mainloop *m_mainloop;

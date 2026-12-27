@@ -29,10 +29,13 @@ import me.kavishdevar.librepods.presentation.components.primitives.StyledList
 import me.kavishdevar.librepods.presentation.components.primitives.styledListItem
 import me.kavishdevar.librepods.services.LibrePodsAccessibilityService
 
-@StringRes
-internal fun StemSwipeAction.stemSwipeLabel(): Int = when (this) {
-    StemSwipeAction.VOLUME -> R.string.stem_swipe_volume
-    StemSwipeAction.SCROLL_SCREEN -> R.string.stem_swipe_scroll
+@Composable
+internal fun StemSwipeAction.stemSwipeSummary(supportsScrolling: Boolean): String = when (this) {
+    StemSwipeAction.VOLUME -> stringResource(R.string.stem_swipe_volume)
+    StemSwipeAction.SCROLL_SCREEN -> {
+        val label = stringResource(R.string.stem_swipe_scroll)
+        if (supportsScrolling) label else stringResource(R.string.stem_ui_unavailable_summary, label)
+    }
 }
 
 @Composable
@@ -93,7 +96,7 @@ internal fun StemSwipeActionContent(
             key = listOf(packageName, saved, settings.stemSwipeAction, editable, supportsScrolling, accessibilityAvailable)) {
             if (packageName != null) styledListItem(modifier = Modifier.testTag("stem-swipe-INHERIT"),
                 contentText = stringResource(R.string.stem_app_rule_default),
-                supportingText = stringResource(settings.stemSwipeAction.stemSwipeLabel()),
+                supportingText = settings.stemSwipeAction.stemSwipeSummary(supportsScrolling),
                 selected = saved == null, enabled = editable, onClick = { onAction(null) })
             styledListItem(modifier = Modifier.testTag("stem-swipe-VOLUME"),
                 contentText = stringResource(R.string.stem_swipe_volume), selected = saved == StemSwipeAction.VOLUME,

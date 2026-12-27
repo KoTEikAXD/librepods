@@ -112,6 +112,26 @@ class StemGestureSettingsScreenTest {
         assertTrue(writes.isEmpty())
     }
 
+    @Test fun singleBudNoiseCancellationRequiresSeparateBudsAndNoiseControl() {
+        val model = mutableStateOf(AirPodsModel.UNKNOWN)
+        val writes = mutableListOf<Pair<ControlCommandIdentifier, Boolean>>()
+        compose.setContent { LibrePodsTheme(designSystem = DesignSystem.Apple) {
+            AccessibilitySettingsContent(ui.copy(metadata = AppleMetadata(model = model.value)),
+                null, {}, { _, _ -> }, { id, enabled -> writes += id to enabled })
+        } }
+        val toggle = compose.onNodeWithText(context.getString(R.string.noise_cancellation_single_airpod))
+        for (unsupported in listOf(AirPodsModel.UNKNOWN, AirPodsModel.AIRPODS_3, AirPodsModel.AIRPODS_4,
+            AirPodsModel.AIRPODS_MAX_LIGHTNING, AirPodsModel.AIRPODS_MAX_USBC, AirPodsModel.AIRPODS_MAX_2)) {
+            compose.runOnIdle { model.value = unsupported }
+            toggle.assertDoesNotExist()
+        }
+        compose.runOnIdle { model.value = AirPodsModel.AIRPODS_PRO_1 }
+        toggle.assertExists()
+        compose.runOnIdle { model.value = AirPodsModel.AIRPODS_4_ANC }
+        toggle.performScrollTo().performClick()
+        compose.runOnIdle { assertEquals(listOf(ControlCommandIdentifier.ONE_BUD_ANC_MODE to true), writes) }
+    }
+
     @Test fun accessibilityKeepsLegacyTimingForModelsWithoutStemConfiguration() {
         compose.setContent { LibrePodsTheme(designSystem = DesignSystem.Apple) {
             AccessibilitySettingsContent(ui.copy(metadata = AppleMetadata(model = AirPodsModel.AIRPODS_PRO_1)),

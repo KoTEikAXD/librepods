@@ -77,6 +77,15 @@ class SealHistoryTest {
         assertFalse(summary(d2 + test(3, 1f, 2f) + test(4, 3f, 3f)).falling)
     }
 
+    @Test fun clockRollbackOrdersDailyMediansByDateButKeepsFilterComparisonsInTestOrder() {
+        val tests = listOf(test(1, 3f, 1f), test(3, 2f, 1f), test(2, 1f, 1f))
+        val fit = tests.compareFits(true, ZoneOffset.UTC).single()
+        assertEquals(listOf(3f, 1f, 2f), fit.dailyScores)
+        assertFalse(fit.falling)
+        assertEquals(tests.last().timeMillis, fit.latestTime)
+        assertEquals(tests.first().timeMillis, fit.referenceTime)
+    }
+
     @Test fun repeatedMismatchRequiresFreshDataOnBothSidesAndTheSameSizes() {
         val a = test(1, -.001f, 0f)
         val b = test(2, -1f, .1f)

@@ -85,7 +85,7 @@
     <string name="reports_ms">%1$s ms</string>
     <string name="reports_caution">These ranges assume 48 kHz playback. Counts reflect differences in packet and frame numbering and can wrap. They cannot measure audible latency or packet loss.</string>
     <string name="reports_raw_timing">The timing fields for this stream and codec have no verified interpretation.</string>
-    <string name="reports_audio_details">Stream %1$d · Codec %2$d · Raw duration %3$d\nSilent packets %4$d · Loud packets %5$d\nSwap requests %6$d · Completed %7$d</string>
+    <string name="reports_audio_details">Stream %1$d · Codec %2$d · Raw duration %3$d\nAudio counts · Low %4$d · High %5$d\nAirPods can round down or reset these counts.\nSwap requests %6$d · Completed %7$d</string>
     <string name="reports_dynamic_title">Charge management</string>
     <string name="reports_dynamic">Requests %1$d · Sessions %2$d · Missing UTC %3$d</string>
     <string name="reports_charge_time">%1$d min · Power source code %2$d</string>

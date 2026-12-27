@@ -5,9 +5,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.platform.LocalContext
 import androidx.navigation3.runtime.NavBackStack
 import androidx.navigation3.runtime.NavEntry
@@ -32,18 +33,18 @@ fun AppNavGraph(
     refreshStemDiscovery: RefreshStemDiscovery? = null,
     findSelection: MutableState<AppleDevice?>? = null,
 ) {
-    val devices by devicesState
-    val latestDevices by rememberUpdatedState(devices)
-    val context = LocalContext.current
-
-    val appDataRepository by lazy { (context.applicationContext as LibrePodsApplication).appDataRepository }
-    val recordingRepository by lazy { (context.applicationContext as LibrePodsApplication).recordingRepository }
-    val heartRateRepository by lazy { (context.applicationContext as LibrePodsApplication).heartRateRepository }
-
-    val currentDevice: Device<*, *, *>? = devices[backStack.lastOrNull()?.let { (it as? DeviceScreen)?.macAddress }]
+    val application = LocalContext.current.applicationContext as LibrePodsApplication
+    val appDataRepository = application.appDataRepository
+    // Let NavDisplay own stack changes within one device. The connection observer only
+    // needs to change when we switch to another device or leave its settings.
+    val currentDevice by remember(backStack, devicesState) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            (backStack.lastOrNull() as? DeviceScreen)?.let { devicesState.value[it.macAddress] as? AppleDevice }
+        }
+    }
 
     LaunchedEffect(currentDevice) {
-        val device = currentDevice as? AppleDevice ?: return@LaunchedEffect
+        val device = currentDevice ?: return@LaunchedEffect
 
         var wasConnected = false
 
@@ -76,20 +77,20 @@ fun AppNavGraph(
         appDataRepository.settings.value.swipeAnywhereForBack
     })
 
-    val top = backStack.lastOrNull()
     SwipeBackNavDisplay(
         backStack = backStack,
         swipeEnabled = swipeEnabled,
-        onBack = { if (top != null) backStack.popIfCurrent(top) },
+        // SwipeBackNavDisplay checks the entire originating stack before dispatching.
+        onBack = { if (backStack.size > 1) backStack.removeAt(backStack.lastIndex) },
         entryProvider = { screen ->
             NavEntry(screen) {
                 RenderScreenContent(
                     screen = screen,
                     backStack = backStack,
-                    devices = latestDevices,
+                    devices = devicesState.value,
                     appDataRepository = appDataRepository,
-                    recordingRepository = recordingRepository,
-                    heartRateRepository = heartRateRepository,
+                    recordingRepository = application.recordingRepository,
+                    heartRateRepository = application.heartRateRepository,
                     showReleaseNotes = showReleaseNotes,
                     updatesShown = updatesShown,
                     onboardingComplete = onboardingComplete,

@@ -4,10 +4,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSerializable
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.navigation3.runtime.NavBackStack
 import kotlinx.serialization.serializer
 import me.kavishdevar.librepods.core.bluetooth.MacAddress
@@ -42,7 +44,10 @@ fun NavigationRoot(
 
     val connectedDevice = devices.values.firstOrNull { it.connectionState.collectAsState().value == ConnectionState.CONNECTED }
 
-    val findSelection = remember(backStack.lastOrNull()) { mutableStateOf<AppleDevice?>(null) }
+    val onList by remember(backStack) {
+        derivedStateOf(structuralEqualityPolicy()) { backStack.lastOrNull() == Screen.DeviceList }
+    }
+    val findSelection = remember(onList) { mutableStateOf<AppleDevice?>(null) }
     AutoOpenConnectedDevice(backStack, connectedDevice?.macAddress, showOnboarding, firmwareDevice,
         finding = findSelection.value?.let { devices[it.macAddress] === it } == true)
 

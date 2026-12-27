@@ -47,7 +47,7 @@ The separate short route property `04 00 04 00 53 00 02 00 01 01` or
 ### Confirmation
 
 1. Capture the control socket and session before admission. Recheck both
-   under the settings lock. Require complete live reports. Enabling also
+   under the settings lock. Start with complete live reports. Enabling also
    requires supported, enrolled identity, consistent current modes, inactive
    CT and a fresh fitted record. An older PME report cannot override a
    pending legacy edit.
@@ -56,17 +56,41 @@ The separate short route property `04 00 04 00 53 00 02 00 01 01` or
    Assist, keep the listening mode and change only the two PME flags.
    Explicit Off recovery preserves the other mode. Neither path writes
    the fitting.
-3. Require a newer report for every changed control or PME record. Unchanged
-   current-session records can stand. Verify enrollment and curves. During
-   a Hearing Aid transition only, both PME destinations off, the accessory
-   can zero or restore the inactive curve block. Enabling also requires
-   byte-identical fitting readback.
-4. After one second without confirmation the coordinator can refresh its
-   own AACP/ATT connection once, leaving audio connected. Require fresh
-   complete `2C`, `33` and PME reports on the replacement. Do not repeat
-   writes. Admission, transmission and verification share a 15 s deadline.
-   Calls, recording, mic use or ownership loss prevent the refresh.
-   Partial sends, timeouts and mismatches remain unconfirmed.
+3. Check enrollment and curves. During a Hearing Aid transition with both
+   PME destinations off, the accessory can zero or restore the inactive
+   curve block. Enabling also requires byte-identical fitting readback.
+
+**Hearing Aid.** The AirPods can apply a switch without echoing `2C` or
+`33`. After the full send and checks succeed, the screen and next stem
+press use the requested state on this connection. The app records the
+revision immediately before each control write so an earlier report
+cannot confirm it. New reports take precedence. Disconnecting clears the
+request. The app never reopens controls just to confirm this switch.
+Partial sends and cancelled writes cannot establish a new selection.
+The adjustment sliders and switches remain available after a silent
+toggle on the same connection. The fitting writer rereads the current
+record, rejects changes to either ear’s threshold bytes while the mode
+is unconfirmed, then checks each adjustment by readback.
+
+After an initial swipe report, a successful swipe write keeps the switch
+usable until a new report or disconnect. Conversation Boost changes two
+flags in the fitting. For a Boost-only edit, preserve the current gains
+and require unchanged thresholds. If the write succeeds and repeated
+valid reads return the unchanged fitting, show the requested Boost value
+only in the editor. A later adjustment may keep that selection if the
+fresh fitting still matches the reported baseline, both ears’ thresholds
+stay unchanged and readback verifies all edits except the silent Boost flags.
+A new report takes precedence. Missing, invalid or conflicting reads are
+errors. Audiogram edits, backups and restores still require reported state.
+
+**Media Assist.** Capture each control or PME revision immediately before
+its own write. Require a newer report for every changed record. Unchanged
+current-session records can stand. After one second
+without confirmation the coordinator can refresh its own AACP/ATT
+connection once, leaving audio connected. Require fresh complete `2C`,
+`33` and PME reports on the replacement. Do not repeat writes. Calls,
+recording, mic use or ownership loss prevent the refresh. Transmission
+and verification share a 15 s deadline.
 
 See [HearingModes](../../android/core/src/main/kotlin/me/kavishdevar/librepods/core/devices/HearingModes.kt) for the packet plan,
 the per-report revisions and the narrow curve exception.
@@ -80,7 +104,7 @@ All remaining fields are float32 LE.
 
 | Field | Left offset | Right offset | Valid values |
 | --- | ---: | ---: | --- |
-| Eight thresholds in dB HL | 4 | 52 | −10 to 90 for reading, 0 to 90 for editing |
+| Eight thresholds in dB HL | 4 | 52 | −10 to 90 for reading, editing and restore |
 | Amplification | 36 | 84 | −1.5 to 1.5 |
 | Tone | 40 | 88 | −1 to 1 |
 | Conversation Boost | 44 | 92 | Exactly 0 or 1 |
@@ -94,9 +118,22 @@ retained the complete fitting body. Replacing a negative point with zero
 can change interpolation in adjacent processor bands. The replay measured
 internal values only.
 
-LibrePods can display and compare signed thresholds. The import preview marks
-estimated 3 and 6 kHz values, shows the current fitting as dashed lines and
-computes differences separately for each ear. It has no write action.
+The [import preview](../../android/README.md#import-an-audiogram) shows
+the current fitting as dashed lines and computes differences separately for
+each ear. Manual entry and JSON mark estimated 3 and
+6 kHz values with an asterisk. Apple Health PDF import requires all 16
+points on the first chart, including those two frequencies. It checks the
+grid, ear labels and rounded numbers against the plotted lines. A dagger
+preserves Apple's noise flags. Only PDF comparisons allow 0.0001 dB for
+coordinate rounding. Fitting readback still compares the original bytes.
+
+For an enrolled Pro 3 pair on 9B47, an explicit confirmation can apply
+the reviewed thresholds. Preserve the exact Float32 for every point that
+compares equal. Reopen the verified pre-import backup, bind it to the same
+pair and session, then use the restore transaction for a single fitting
+write. Recheck all settings against the target afterward. An uncertain
+write requires a reconnect and comparison. Leave the immutable original,
+fine adjustments, activation and Media Assist records alone.
 
 CT also has 104 bytes. Its EQ ranges are 4–35 and 52–83. Own Voice at 100
 uses 0–1, with native center 0.5. For normalized CT amplification `a` and
@@ -129,7 +166,8 @@ the selected destinations per pair.
 
 For Audiogram, copy the 8000 Hz endpoint to the legacy 10000 Hz slot.
 Replace zeros in the 500–6000 Hz slots with that endpoint. Leave a zero at
-250 Hz intact. Use the same vector (0–90) in all four PME curves and clamp
+250 Hz intact. Keep signed values in the source arithmetic. Reject a derived
+vector outside 0–90. Use the same vector in all four PME curves and clamp
 both CT arrays to 0–80. Preserve the other 40 CT bytes. Compare the full
 source before and after the operation. AHPS stays read-only here. Unknown
 curves cannot imply an Audiogram match. See
@@ -148,9 +186,11 @@ subscription replay or automatic reconnect confirms a legacy flag.
 Format 1 covers AirPods Pro 3 on 9B47. Bind a snapshot to the live Bluetooth
 address, pair serial and both bud serials. The current primary can change
 across a reconnect. Never use a cached friendly name as proof of identity.
-The app stores one plain 413-byte file per pair in its private no-backup
-directory, named `hearing-original-<pair identifier>.bin`. The file contains
-the following data in order.
+The app stores plain 413-byte files in its private no-backup directory.
+`hearing-original-<pair identifier>.bin` keeps the first backup for the pair.
+`hearing-before-import-<pair identifier>.bin` holds the settings from before
+an import. The first import check can create both files. A later import
+replaces the second file only after confirmation. Both use the same layout.
 
 | Bytes | Data |
 | --- | --- |
@@ -170,16 +210,16 @@ original. The checksum detects accidental damage.
    control reports. Compare the complete fitting except the known size
    convention, both PME destination flags independently, enrollment, curves
    and support. Never reuse masked curves as a legacy preset.
-2. For restore, verify the file, pair and reviewed live state. If either the
-   saved or current fitting contains a negative threshold, allow backup and
-   comparison only. Reject the entire restore before sending any changes,
-   including changes to unrelated controls. Require a fresh
+2. For restore, verify the file, pair and reviewed live state. Validate both
+   fittings against the signed range above. Changing a fitting still requires
+   enrollment and a writable record. Require a fresh
    wear report with both buds out. Send each changed record at most once.
    Neither enrollment nor region eligibility is provisioned.
 3. Confirm control changes from new reports and ATT changes by rereading.
-   After editing stem gain swipe (`09/2F`), the switch waits for a new valid
-   report. Neither a cached value nor the end of the ten-second display
-   timeout confirms the setting. If any change remains unconfirmed, preserve the original
+   After an initial stem gain swipe (`09/2F`) report, the switch displays
+   the last successful send on this connection and accepts another edit.
+   A fresh valid report takes precedence, including a different value.
+   Only a report can confirm the setting for backups. If any restore change remains unconfirmed, preserve the original
    and compare on a **new connection** before further edits. There is no
    atomic multi-record commit.
 
@@ -207,7 +247,7 @@ accepts exactly 71 bytes.
 | AirPods 4 with ANC (`201B`) | Hearing Health → AirPods diagnostics | Three raw ANC values without a pass/fail interpretation |
 | Pro 3 (`2027`) on 9B47 | Hearing Health → AirPods diagnostics | Local history and calibration estimate |
 
-Pixel230 adds Pro 2 and AirPods 4 ANC support. Tests used simulated ATT
+For Pro 2 and AirPods 4 ANC, tests used simulated ATT
 replies. Availability on physical units still needs confirmation. These
 reads leave no local history and do not grant access to hearing backups.
 Standard AirPods 4 have no verified result layout.
@@ -276,160 +316,9 @@ full case disconnect and reconnect. Both buds supplied changed dates,
 score 0 and no speaker flag. This verifies the comparison workflow for
 a clear pair. Its sensitivity to a covered speaker outlet remains untested.
 
-### Speaker and vent checks on Pro 3
-
-The iOS 27.0.1 (24A446) hearing diagnostic reads the two result words on
-`2027`. Speaker is bit 9, rear vent bit 10 and front vent bit 11. The
-history tracks consecutive faults by component and physical ear. Reading
-the same dates again does not advance it. The separate
-`_isANCScoreSupported` branch only passes bytes 25–32 to the ANC loss
-decoder for product `201B` with record version greater than 3.
-
-The [in-case check](telemetry.md#in-case-self-check) on 9B47 uses shaped
-pseudorandom noise and three microphone paths. The `caOn` preset routes
-the responses to DSP stage 56 in selector order 2, 1, 0. Each contributes
-six averages of magnitude in dB. The 384-point transform at 24 kHz gives
-62.5 Hz spacing. The endpoints below are bin centers.
-
-| Inclusive bins | Hz |
-| --- | --- |
-| 4–5 | 250–312.5 |
-| 6–12 | 375–750 |
-| 13–23 | 812.5–1437.5 |
-| 24–45 | 1500–2812.5 |
-| 46–99 | 2875–6187.5 |
-| 100–128 | 6250–8000 |
-
-For each of the 18 inputs the stage subtracts the matching center in
-vector 7 and divides by the scale in vector 6. The fourth of six models
-checks the speaker. Its layer sizes are 18 → 10 → 5 → 2. The call sequence
-fits two ReLU layers followed by a two-way softmax. The replay models
-the vector math and final index selection because the DSP ROM is absent
-from the update.
-
-* **Number.** The DSP multiplies the second float of vector `0x83` by 100
-  and truncates it. Body offset 10 of the 806-byte diagnostic becomes
-  byte 25 (left) or 26 (right) of the saved reply. An output of 0.875
-  yields 87. The number gives no calibrated probability, percentage of
-  mesh covered or acoustic loss. Front and rear vent codes occupy 29/30
-  and 31/32 respectively.
-* **Decision.** Scalar `0x74` supplies the class index to body offset 18.
-  Class 1 sets speaker bit 9. The likely rule selects the larger output
-  before truncation. Exact ties remain unresolved. The separate `0x84`
-  getter applies a strict threshold but the saved report uses `0x83`.
-  Never reconstruct the bit by comparing the byte with 50.
-* **Freshness.** Numeric bytes can change while the result and timestamp
-  stay unchanged. Even the longer diagnostic truncates each response bin.
-  In a synthetic replay two identical stored spectra yielded speaker codes
-  24 and 65 from different full-precision inputs. Use valid, dated result
-  words for component history. A speaker fault alone cannot identify debris
-  or a particular mesh.
-
-The [in-ear fit test](#what-the-fit-reply-measures-on-9b47) measures a
-different filter. There is no established conversion between a change
-in that filter and the in-case speaker score.
-
-### Internal tone measurements on Pro 3
-
-The best candidate for the 9B47 tone analyzer is the inward microphone.
-The audio processor feeds stage 54 from graph input 1. In a firmware replay,
-only the third channel of the eight-channel `src1` receive buffer reached
-this input. The route from the physical microphone into that buffer still
-needs confirmation.
-
-The controller passes the header address, data address and size of the
-`src1` ring to `d2Sc` (`ANCIn0`) before activating it. The stored format
-is 24 kHz with eight 32-bit samples per frame. The 12,288-byte ring holds
-three blocks of 128 frames each. The reader separates the channels, then
-the graph wrapper takes them in order `0 2 3 1 4 6 5 7` (zero-based).
-The analyzer copies six blocks, spanning two turns of the ring.
-
-Stage 54 vector 1 holds one power and four distortion ratios. The diagnostic
-combines them into one code at internal offset 4. All 256 possible codes
-on each side produced identical `A4120002` replies in a firmware replay.
-The advertised HostLibHID acoustic feature is disabled on the production
-initialization path. The smaller meter reports have separate handlers.
-The [fit reply](#what-the-fit-reply-measures-on-9b47) carries a different
-filter response. None of these Pixel readings supplies calibrated in-ear SPL.
-
-The [in-case self-check](telemetry.md#in-case-self-check) uses an internal
-generator. The 9B47 Pro 3 controller supplies these settings to the DSP.
-They describe the self-check only. They are unsuitable as hearing-test
-playback levels, pressure references or audiogram corrections.
-
-| Tone (Hz) | 250 | 500 | 1000 | 2000 | 3000 | 4000 | 6000 | 8000 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Generator setting (dB) | −8.5 | −16.5 | −19.2 | −16.5 | −17.2 | −18.0 | −21.7 | −19.7 |
-
-On the ordinary analysis path, the DSP schedules the frequency change
-five blocks after the request and starts reading the result at block 12.
-At 24 kHz with 128 frames per block this leaves about 37 ms for a 32 ms
-window. Skipping block five in a replay reached the read path without
-updating the frequency. An old reading can therefore look plausible.
-There is no evidence that a physical device missed that callback.
-
-The three microphone trims control gain. In 9B47 the DSP passes base 10
-and the trim divided by 20 to a ROM routine, modeled as a power function
-in the replay. At or below −90 dB the gain is zero. A separate path reads
-three values labeled Bot, Top and Err. The DSP copies the Err value
-unchanged into stage 37 on phase 2 of 12. The controller reads the trims
-from SysCfg. It tries `sycf.01` only if opening `sycf.00` fails. These
-trims supply no verified conversion from digital units to pascals.
-
-The 9B47 LEAP program in `Ldo1` splits two filtered values between an
-Err monitor and an audio path. The monitor writes `0x49132A08` at
-instruction row 1451. The audio path reads the Mic3 trim at row 1433
-and feeds the third of eight consecutive writes to port `0x59` at row
-1555. The channel index agrees with the analyzer input. The remaining
-gap is the hardware connection between this port and the `src1` receiver.
-The monitor branches before the trim and has separate coefficients and
-unknown units. Its reading cannot substitute for tone power.
-
-For a fresh, steady tone centered on an analyzer bin, the change in
-fundamental power between two measurements is `10 log10(P2/P1)` dB.
-Keep the earbud, frequency, gain, mode and processing path fixed. At all
-eight test frequencies, a tenfold increase in synthetic sample amplitude
-gave a 20 dB increase. The ready bit alone can be set during bypass, with
-an old power value still present.
-
-HostLibHID input 5 is also a poor candidate for a level reading. The 9B47
-controller prepares a four-byte value after the report ID even though the
-descriptor allocates two. One consumer maps the integers 1 and 2 to separate
-states and gives everything else the same default. Another clears a counter
-on 1 or 2. The stop path sets the value to 4. The actual length delivered
-over WX and the meaning of those states remain unverified.
-
-Absolute sound pressure requires a reference on that same channel. With
-[Apple's real FFT scaling](https://developer.apple.com/library/archive/documentation/Performance/Conceptual/vDSP_Programming_Guide/UsingFourierTransforms/UsingFourierTransforms.html),
-the half-scale step in the analyzer gives digital RMS `sqrt(P/384)` for a
-coherent sine. The DSP's forward and inverse wrappers support that model,
-but their ROM implementation is missing. To convert RMS into pascals we
-still need the calibrated digital units per pascal at this tap for the
-frequency in question. The 136.5 dB scale in the room meter belongs to a
-different signal path.
-
-An alternative is one known reference for the same path and frequency.
-For positive powers, use `L = Lref + 10 log10(P / Pref)` with a known
-reference level in dB SPL. This cancels a fixed transform gain. It still
-requires a fresh reference measurement under the same processing conditions.
-An audiogram threshold in dB HL cannot supply that reference.
-
-The 595-byte DSP report (`0x00010000`) contains historical distributions.
-The eight u16 bins at each of `0x196`, `0x1A6` and `0x1B6` count levels
-split at 30, 40, 50, 60, 70, 80 and 90. The seven bins at `0x1D4` count
-differences between the stationary drum and stationary levels, split at
-−30, −24, −18, −12, −6 and 0. Equality goes into the higher bin. Six
-archived rows had counts with zero downlink time. The field named
-`pse_errmicavg_spl` was zero in all 25 archived 9B47 rows. One alternate
-producer writes a constant 1 there as a format marker. Neither reading
-can calibrate the level of a particular tone.
-
-When that marker is set, the producer packs 96 signed pairs from the
-adaptive filter into fields that usually carry other metrics. It retains
-odd spectral indices 1 through 191. On the 24 kHz, 384-point grid the
-closest samples to 8 kHz are 7,937.5 and 8,062.5 Hz. The capture branch
-accepts modes 1 and 6 and excludes hearing-test mode 9. A retained
-snapshot could therefore predate the test even if received during it.
+The [speaker and vent analysis](../research/hearing.md#speaker-and-vent-checks-on-pro-3)
+describes the diagnostic flags. [Internal tone measurements](../research/hearing.md#internal-tone-measurements-on-pro-3)
+do not establish the sound pressure delivered to either ear.
 
 ### Local estimate
 
@@ -513,60 +402,9 @@ cancellation, request 0 on the original connection and verify it by reading
 a second read. Neither the sensor check nor the import preview writes the
 fitting.
 
-Two silent Pixel checks received 205 and 207 valid reports with zero
-rejects. Each confirmed mode 0 and unchanged fitting afterward. The
-[private 8 kHz comparison](../../android/tools/hearing-audio-check/README.md#8-khz-comparisons-on-the-private-pixel-build)
-found equal playback-indicator sequences (byte 6, 0 → 12 → 0) in ordinary
-and hearing-test modes. The listener reported the second tone louder.
-The order was fixed. This indicator cannot verify acoustic parity.
-In an offline regular AAC-ELD replay at fixed gain, changing only the
-onset within a 480-frame packet produced either 11 or 12 at byte 6.
-The [per-channel digital check](../../android/tools/hearing-audio-check/README.md#check-both-channels)
-can separate differences at the Android encoder input from local codec
-error. It does not measure final acoustic output.
-
-The iPhone's 13/16 request is upstream of the Bluetooth volume setter.
-In the 24A446 A2DP profile with software volume enabled, a −10 dB device
-write predicts 103/127. With remote volume changes supported and enabled
-it can also suppress the write when the cached value is 101–106/127.
-The active route, property and conversion during a hearing test remain
-unconfirmed. Record the starting remote value and any acknowledged
-changes. Never infer the actual gain from a slider or a missing command.
-
-The test-only `IPhoneStimulusReferenceTest` compares the recovered iOS
-oscillator and pulse envelope with independent numeric fixtures before
-route gain and equalization. It emits no audio. The normal and occluded
-rear-vent calibration curves for Pro 3 differ at every fitting frequency,
-by up to 3.867 dB at 1 kHz. A stored vent flag or an SPL0 reading cannot
-establish the current per-ear fit or validate the Android output path.
-
-### Offline test result references
-
-The [test fixtures](../../android/core/src/test/kotlin/me/kavishdevar/librepods/core/hearing/)
-model three boundaries in iOS 27.0.1 (24A446). They accept synthetic data
-and never create a live fitting.
-
-* **Channel selection.** The one-input, two-output mixer writes unity for
-  the selected ear and zero for the other. The empty selection fills both
-  outputs. The fixture requires an explicit ear. This is the matrix supplied
-  to the audio unit, before any downstream changes.
-* **Interference.** For each model row, intersect the frequency neighborhood
-  with the levels within 12.5 of the clamped crossing, including both edges.
-  The half-width is `2.530248 − 0.07256762 × u`, where
-  `u = 6 × asinh(Hz / 600)`. Interference selects the row and sets a flag
-  that carries into empty rows. Four or more clean observations with both
-  heard and missed responses clear it. Reset the flag for each ear.
-* **Result bounds.** Project membership of the selected coordinates onto
-  the eight result frequencies. Only an interpolated value of exactly 1
-  sets the flag. A flagged value or the session minimum carries a lower
-  bound. The session maximum carries an upper bound. An unknown selection
-  stays unresolved. A lower bound above 20 dB HL in either ear takes the
-  ambiguity path in this build. A measured value above 20 alone does not.
-
-These are software routing decisions. The default modeled test range of
-−10 to 85 dB HL is separate from the fitted-record limits above. Mapping
-live interference to individual trials, confirming the estimator's row
-alignment and measuring per-ear acoustic output remain open.
+The [private Pixel comparisons](../research/hearing.md#pixel-and-iphone-comparisons)
+and [offline fixtures](../research/hearing.md#offline-test-result-references)
+check mode changes, playback and routing separately from acoustic calibration.
 
 ## Acoustic seal check
 
@@ -693,15 +531,12 @@ mode or write a profile. Its acoustic level relative to iOS is unverified.
 
 ## What the checks established
 
-| Host and setup | Observation | Boundary |
-| --- | --- | --- |
-| Pixel 7 Pro, SDK 37 | AACP and ATT opened in Basic mode. Initial stock AHPS returned `0x0E`. Apple DID, restored stock and a later Apple DID session read both 104-byte records. | A subsequent stock session failed. History and readiness varied. The captures do not establish a vendor-only rule. |
-| Note8, Android 13, Pro 3 / 9A348 | Six flag edits exercised all four Phone/Media combinations. Commands had `02` at byte 9 and reports `00`. Fourteen separate fitting writes returned the same 100-byte body with the normalized size. | The listener heard Hearing Aid changes. A separate preset comparison on AAC-LC produced no reported change despite matching CT writes. |
-| Windows, Pro 3 / 9A348 | With Transparency enabled, changing only the 64 CT EQ bytes produced an audible difference. A later listener also distinguished Audiogram and Brightness / Strong in continuous AAC-ELD. | The earlier PME On/Off comparison was inconclusive. The processing location remains unresolved. |
-| Pixel 7 Pro, AAC-ELD | [Two comparisons](../../android/PROTOCOL.md#pixel-7-pro-aac-eld-accommodations-check-2026-10-25) yielded no reported difference. | Matching the codec cannot establish Apple host processing. |
-| Pixel 10 Pro XL | The accessory zeroed unused PME curves during a Hearing Aid transition with both destinations off. A later test confirmed On and Off, six identical fitting reads and no ATT writes. | Only that inactive transition justifies the narrow confirmation exception. |
+A successful readback confirms settings. The seal check measures fit, and SPL0
+measures room noise. Neither supplies the per-ear output level required for a
+calibrated hearing test. The experimental tone comparison remains separate
+from the standard app and cannot establish hearing thresholds.
 
-Apple's `aufx/hear` host audio unit and accessory PME are distinct paths.
-The apparent effect of one setting on one host cannot identify where
-another host processes music. See the [Note8 and Windows captures](https://github.com/Ripthulhu/ntpods/blob/main/docs/NOTE8-ATT-WRITES-2026-10-24.md)
-and [preset comparison](https://github.com/Ripthulhu/ntpods/blob/main/docs/MACOS-ACCOMMODATIONS-CAPTURE-2026-10-24.md).
+See the [host comparisons](../research/hearing.md#what-the-checks-established)
+for Android and Windows listening observations and the
+[measurement evidence](../research/hearing.md#pixel-and-iphone-comparisons)
+for limits of the Pixel playback checks.

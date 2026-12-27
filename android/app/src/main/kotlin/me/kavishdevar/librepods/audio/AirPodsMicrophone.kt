@@ -49,6 +49,7 @@ class AirPodsMicrophone internal constructor(
     )
 
     private class Session(val generation: Long, val socket: BluetoothSocket, startedMs: Long, val consumer: LivePcmConsumer?) {
+        val stream = AACPManager.MicrophoneStream()
         val packets = ArrayBlockingQueue<ReceivedPacket>(32)
         val stop = AtomicBoolean(false)
         val connected = AtomicBoolean(true)
@@ -62,7 +63,7 @@ class AirPodsMicrophone internal constructor(
         @Volatile var verifiedQuietStop = false
         @Volatile var stopCompletedMs: Long? = null
         var retainTiming = true // guarded by the microphone owner
-        @Volatile var accepting = false
+        @Volatile var acceptingSinceNs: Long? = null
         @Volatile var drainUntilMs = 0L
         @Volatile var worker: Thread? = null
         @Volatile var delivery: BoundedPcmDelivery? = null
@@ -73,7 +74,12 @@ class AirPodsMicrophone internal constructor(
     private val lastTiming = MutableStateFlow<MicrophoneTiming?>(null)
     internal val timing = lastTiming.asStateFlow()
     @Volatile private var session: Session? = null
-    private data class QuietStopReceipt(val consumer: LivePcmConsumer, val generation: Long, val socket: BluetoothSocket)
+    private data class QuietStopReceipt(
+        val consumer: LivePcmConsumer,
+        val generation: Long,
+        val socket: BluetoothSocket,
+        val stream: AACPManager.MicrophoneStream?,
+    )
     @Volatile private var quietStopReceipt: QuietStopReceipt? = null
     private var generation = 0L
     @Volatile private var closed = false
@@ -106,7 +112,7 @@ class AirPodsMicrophone internal constructor(
         mutableState.value = MicrophoneState(MicrophonePhase.STARTING, next.generation)
         Log.i("AirPodsMicrophone", "Session ${next.generation}: capture start accepted, live=${consumer != null}")
         if (consumer != null) next.delivery = BoundedPcmDelivery(consumer,
-            { session === next && !next.stop.get() && next.connected.get() && aacp.ownsAudioSocket(socket) },
+            { session === next && !next.stop.get() && next.connected.get() && ownsInput(next) },
             { fail(next, it) })
         next.worker = Thread({ capture(next, destination, consumer != null) }, "AirPods microphone").apply { start() }
         return true
@@ -115,8 +121,8 @@ class AirPodsMicrophone internal constructor(
     fun stop() {
         session?.let {
             synchronized(it) {
-                if (!it.stop.get() && it.consumer == null && it.accepting) it.drainUntilMs = nowMs() + 500
-                it.accepting = false
+                if (!it.stop.get() && it.consumer == null && it.acceptingSinceNs != null) it.drainUntilMs = nowMs() + 500
+                it.acceptingSinceNs = null
                 it.stop.set(true)
             }
             it.delivery?.close()
@@ -131,14 +137,15 @@ class AirPodsMicrophone internal constructor(
         val receipt = quietStopReceipt?.takeIf { it.consumer === consumer } ?: return false
         quietStopReceipt = null
         return !closed && session == null && receipt.generation == generation &&
-            receipt.socket.isConnected && aacp.ownsAudioSocket(receipt.socket)
+            aacp.microphonePacketCallback === packetCallback && receipt.socket.isConnected && aacp.ownsAudioSocket(receipt.socket) &&
+            (receipt.stream?.let(aacp::ownsMicrophoneStream) ?: !aacp.isMicrophoneRequested())
     }
 
     /** The root call route is already quiesced; only its exact quiet uplink can skip native recovery. */
     @Synchronized
     internal fun completeCallStopRecovery(generation: Long, consumer: LivePcmConsumer): Boolean {
         val active = session?.takeIf { it.generation == generation && it.consumer === consumer } ?: return false
-        if (!canConfirmQuietLiveStop(active)) return false
+        if (active.recovery != null || !canConfirmQuietLiveStop(active)) return false
         active.recovery = true
         return true
     }
@@ -150,7 +157,7 @@ class AirPodsMicrophone internal constructor(
         return frames.takeIf {
             !closed && session === active && active.consumer === consumer &&
                 !active.stop.get() && active.connected.get() && active.failure == null &&
-                aacp.ownsAudioSocket(active.socket)
+                ownsInput(active)
         }
     }
 
@@ -172,10 +179,27 @@ class AirPodsMicrophone internal constructor(
         return session?.also { it.retainTiming = false }
     }
 
+    private fun pendingRecovery(generation: Long): Session? = session?.takeIf { active ->
+        !closed && active.generation == generation && active.connected.get() && active.recovery == null &&
+            mutableState.value.let { it.generation == generation && it.phase == MicrophonePhase.RECOVERING }
+    }
+
+    private fun ownsTransport(active: Session): Boolean =
+        aacp.microphonePacketCallback === packetCallback && aacp.ownsAudioSocket(active.socket)
+
+    // The consumer and its zero mute floor exist before Start acquires the stream.
+    private fun ownsInput(active: Session): Boolean = ownsTransport(active) &&
+        ((active.acceptingSinceNs == null && active.receivedFrames.get() == 0L) || aacp.ownsMicrophoneStream(active.stream))
+
+    private fun ownsUplink(active: Session): Boolean = ownsTransport(active) && aacp.ownsMicrophoneStream(active.stream)
+
+    internal fun ownsRecovery(generation: Long): Boolean = pendingRecovery(generation)?.let(::ownsUplink) == true
+
+    @Synchronized
     fun completeRecovery(generation: Long, success: Boolean) {
-        val active = session?.takeIf { it.generation == generation }
+        val active = pendingRecovery(generation)
         Log.i("AirPodsMicrophone", "Recovery result: session=$generation accepted=${active != null} success=$success")
-        active?.recovery = success
+        if (active != null) active.recovery = success && ownsUplink(active)
     }
 
     fun transportFor(generation: Long): BluetoothSocket? = session?.takeIf { it.generation == generation }?.socket
@@ -190,7 +214,7 @@ class AirPodsMicrophone internal constructor(
         val stoppedAt = active.stopCompletedMs ?: return false
         return !closed && session === active && active.consumer != null && active.verifiedQuietStop && active.connected.get() &&
             mutableState.value.let { it.generation == active.generation && it.phase == MicrophonePhase.RECOVERING } &&
-            aacp.ownsAudioSocket(active.socket) && nowMs() - stoppedAt >= 500 &&
+            ownsUplink(active) && nowMs() - stoppedAt >= 500 &&
             nowMs() - active.lastPacketMs.get() >= 500
     }
 
@@ -201,7 +225,7 @@ class AirPodsMicrophone internal constructor(
             }
             return
         }
-        val acceptingAtReceipt = active.accepting
+        val acceptingSinceNs = active.acceptingSinceNs
         if (active.socket !== source || !aacp.ownsAudioSocket(source)) return
         if (!MicrophonePacket.isAudio(packet)) return
         val receivedNs = nowNs()
@@ -210,11 +234,13 @@ class AirPodsMicrophone internal constructor(
         if (quietStopReceipt != null) synchronized(this) {
             if (quietStopReceipt?.generation == active.generation) quietStopReceipt = null
         }
-        if (!acceptingAtReceipt || active.stop.get()) return
+        // The socket reader timestamps each SDU before dispatch. A queued read can
+        // outlive Stop and arrive here after a new Start on the very same socket.
+        if (acceptingSinceNs == null || readAtNanos < acceptingSinceNs || active.stop.get()) return
         try {
             val units = MicrophonePacket.parse(packet)
             val queued = synchronized(active) {
-                if (!active.accepting || active.stop.get()) return
+                if (active.acceptingSinceNs == null || active.stop.get()) return
                 active.receivedPackets.incrementAndGet()
                 // Publish before queueing: a mute boundary must include pending decoder output too.
                 val endFrame = active.receivedFrames.addAndGet(units.size.toLong() * AirPodsMicrophoneClock.SAMPLES_PER_UNIT)
@@ -230,7 +256,7 @@ class AirPodsMicrophone internal constructor(
     private fun fail(active: Session, message: String) {
         if (session !== active) return
         active.failure = message
-        active.accepting = false
+        active.acceptingSinceNs = null
         active.stop.set(true)
         active.delivery?.close()
     }
@@ -242,7 +268,7 @@ class AirPodsMicrophone internal constructor(
 
     private fun finishRecording(active: Session, decoder: MicrophoneDecoder, timing: MicrophoneTimingRecorder) {
         if (active.drainUntilMs == 0L || active.receivedFrames.get() == 0L) return
-        val cancelled = { !canDecode(active) || !aacp.ownsAudioSocket(active.socket) }
+        val cancelled = { !canDecode(active) || !ownsUplink(active) }
         try {
             while (!cancelled()) {
                 val packet = active.packets.poll() ?: break
@@ -277,24 +303,26 @@ class AirPodsMicrophone internal constructor(
                 if (outputFormat == null) {
                     outputFormat = format
                     Log.i("AirPodsMicrophone", "Session ${active.generation}: PCM16 format ${format.sampleRate} Hz, ${format.channels} channel")
-                    if (!live) {
-                        check(outputDirectory.exists() || outputDirectory.mkdirs()) { "Cannot create recording directory" }
-                        // History is shared by every pair. Keep an unfinished file out of all WAV scans.
-                        outputFile = destination?.let { File(it.parentFile, "${it.name}.part") }
-                            ?: File.createTempFile("airpods-mic-", ".wav", outputDirectory)
-                        if (destination == null) pruneMicrophoneRecordings(outputDirectory, checkNotNull(outputFile))
-                        writer = PcmWaveWriter(checkNotNull(outputFile), format)
-                    }
                 }
             }, pcm@{ bytes, timestamp ->
                 if (!canDecode(active)) return@pcm
-                check(aacp.ownsAudioSocket(active.socket)) { "Microphone connection changed" }
+                check(ownsUplink(active)) { "Microphone connection changed" }
+                val format = checkNotNull(outputFormat)
                 if (live && active.delivery?.offer(bytes, timestamp) != true) return@pcm
+                if (!live && writer == null) {
+                    val directory = destination?.parentFile ?: outputDirectory
+                    check(directory.isDirectory || directory.mkdirs()) { "Cannot create recording directory" }
+                    // A format announcement alone does not guarantee any recordable audio.
+                    val file = destination?.let { File(directory, "${it.name}.part") }
+                        ?: File.createTempFile("airpods-mic-", ".wav", directory)
+                    if (destination == null) pruneMicrophoneRecordings(directory, file)
+                    outputFile = file
+                    writer = PcmWaveWriter(file, format)
+                }
                 writer?.write(bytes)
                 if (bytesDecoded == 0L) Log.i("AirPodsMicrophone", "Session ${active.generation}: first decoded PCM")
                 bytesDecoded += bytes.size
                 lastPcm = nowMs()
-                val format = checkNotNull(outputFormat)
                 val phase = if (active.stop.get()) MicrophonePhase.STOPPING else MicrophonePhase.CAPTURING
                 mutableState.value = MicrophoneState(phase, active.generation,
                     format = format, pcmDurationMs = format.durationMs(bytesDecoded),
@@ -303,18 +331,18 @@ class AirPodsMicrophone internal constructor(
             })
             decoder = currentDecoder
             check(active.connected.get() && !active.stop.get()) { "Microphone start cancelled" }
-            check(aacp.requestMicrophoneStream(active.socket) {
+            check(aacp.requestMicrophoneStream(active.socket, active.stream) {
                 // After transport admission, immediately before the write, including a synchronous reply.
                 synchronized(active) {
-                    check(!closed && !active.stop.get() && active.connected.get())
+                    check(!closed && !active.stop.get() && active.connected.get() && aacp.microphonePacketCallback === packetCallback)
                     attemptedStart = true
-                    active.accepting = true
+                    active.acceptingSinceNs = nowNs()
                 }
             }) { "Could not start the AirPods microphone" }
             Log.i("AirPodsMicrophone", "Session ${active.generation}: microphone Start sent")
             val deadline = nowMs() + 5_000
             while (!active.stop.get()) {
-                check(aacp.ownsAudioSocket(active.socket)) { "Microphone connection changed" }
+                check(ownsUplink(active)) { "Microphone connection changed" }
                 val packet = active.packets.poll(10, TimeUnit.MILLISECONDS)
                 if (packet != null) timing.record(packet.units, packet.packetClock, packet.receivedNs, nowNs())
                 packet?.units?.forEach { unit ->
@@ -343,7 +371,7 @@ class AirPodsMicrophone internal constructor(
             if (Log.isLoggable("AirPodsMicrophone", Log.DEBUG)) clock.snapshot()?.let { stats ->
                 Log.d("AirPodsMicrophone", "Session ${active.generation}: clock first_packet_ms=${stats.firstPacketMs} warmup_ms=${stats.warmupMs} steady_ms=${stats.steadyMs} aus=${stats.accessUnits} decoded_frames=${stats.decodedFrames} decoded_output_hz=${stats.decodedOutputHz} presentation_hz=${AirPodsMicrophoneClock.DECODED_PCM_RATE} timestamp_ticks=${stats.timestampTicks} intervals=${stats.timestampIntervals} repeats=${stats.repeats} backwards=${stats.backwards}")
             }
-            active.accepting = false
+            active.acceptingSinceNs = null
             active.stop.set(true)
             active.delivery?.close()
             val stopUplink = attemptedStart && active.connected.get()
@@ -368,7 +396,7 @@ class AirPodsMicrophone internal constructor(
                 }
             }
             finishSession(active, timing, attemptedStart, captureEnded - started)
-            if (closed && aacp.microphonePacketCallback === packetCallback) aacp.microphonePacketCallback = null
+            if (closed) aacp.releaseMicrophonePacketCallback(packetCallback)
         }
     }
 
@@ -379,7 +407,7 @@ class AirPodsMicrophone internal constructor(
             val current = !closed && active.connected.get() && aacp.ownsAudioSocket(active.socket)
             val neverStarted = !attemptedStart && !active.sawAudio.get() && current
             quietStopReceipt = active.consumer?.takeIf { neverStarted || canConfirmQuietLiveStop(active) }
-                ?.let { QuietStopReceipt(it, active.generation, active.socket) }
+                ?.let { QuietStopReceipt(it, active.generation, active.socket, if (neverStarted) null else active.stream) }
             savedTiming = if (active.retainTiming && current) timing.snapshot() else null
             lastTiming.value = savedTiming
             val result = terminalState(active, elapsedMs)
@@ -408,7 +436,7 @@ class AirPodsMicrophone internal constructor(
 
     private fun sendStop(active: Session) {
         active.stopCompletedMs = null
-        if (runCatching { aacp.endMicrophoneStream(active.socket) }.getOrDefault(false))
+        if (runCatching { aacp.endMicrophoneStream(active.socket, active.stream) }.getOrDefault(false))
             active.stopCompletedMs = nowMs()
         else active.failure = "Could not stop the AirPods microphone. Reconnect your AirPods."
     }
@@ -466,7 +494,7 @@ class AirPodsMicrophone internal constructor(
             closed = true
             clearReceipts()
             stop()
-            if (session == null && aacp.microphonePacketCallback === packetCallback) aacp.microphonePacketCallback = null
+            if (session == null) aacp.releaseMicrophonePacketCallback(packetCallback)
         }
     }
 }

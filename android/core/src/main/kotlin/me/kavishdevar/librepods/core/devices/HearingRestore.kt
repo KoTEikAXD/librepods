@@ -2,6 +2,8 @@
 package me.kavishdevar.librepods.core.devices
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommand
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifier.HPS_GAIN_SWIPE
 import me.kavishdevar.librepods.core.bluetooth.att.ATTHandle
@@ -9,16 +11,18 @@ import me.kavishdevar.librepods.core.bluetooth.att.ATTHandle
 /** Restore only changed, understood records. Never write enrollment or eligibility.
  * Each write consumes one freshly compared baseline and requires a new readback. */
 internal class HearingRestore(
-    private val saved: HearingBackup,
     private val reviewed: HearingBackup,
+    private val prepareTarget: () -> HearingBackup?,
 ) {
+    constructor(saved: HearingBackup, reviewed: HearingBackup) : this(reviewed, { saved })
+
     internal class Step(
         val field: HearingChange,
         val bytes: ByteArray,
         val handle: ATTHandle? = null,
     )
 
-    private fun next(live: HearingBackup, changes: Set<HearingChange>): Step {
+    private fun next(saved: HearingBackup, live: HearingBackup, changes: Set<HearingChange>): Step {
         fun transparency() = Step(HearingChange.TRANSPARENCY, saved.transparency.copyOf(), ATTHandle.TRANSPARENCY)
         return when {
             // Disable a conflicting processor before restoring the other one.
@@ -43,22 +47,32 @@ internal class HearingRestore(
 
     suspend fun run(
         read: suspend () -> HearingBackup?,
-        apply: suspend (HearingBackup, Step) -> Boolean,
+        onAttempt: () -> Unit = {},
+        apply: suspend (HearingBackup, Step, () -> Unit) -> Boolean,
     ): HearingRestoreResult {
         var attempted = false
+        fun markAttempt() {
+            attempted = true
+            onAttempt()
+        }
         fun failed() = if (attempted) HearingRestoreResult.PARTIAL else HearingRestoreResult.RECHECK
         try {
             var live = read() ?: return failed()
             if (reviewed.changesFrom(live).isNotEmpty()) return failed()
+            // An import replaces its undo file here, after the write guards and fresh comparison.
+            currentCoroutineContext().ensureActive()
+            val saved = prepareTarget() ?: return failed()
+            currentCoroutineContext().ensureActive()
             val sent = mutableSetOf<HearingChange>()
             while (true) {
                 val changes = saved.changesFrom(live)
                 if (changes.isEmpty()) return if (attempted) HearingRestoreResult.RESTORED else HearingRestoreResult.RECHECK
                 if (!saved.restorableFrom(live)) return failed()
-                val step = next(live, changes)
+                val step = next(saved, live, changes)
                 if (!sent.add(step.field)) return failed()
-                attempted = true
-                if (!apply(live, step)) return failed()
+                // ATT failures are ambiguous. AACP can mark the attempt at socket admission.
+                if (step.handle != null) markAttempt()
+                if (!apply(live, step, ::markAttempt)) return failed()
                 val after = read() ?: return failed()
                 val changed = after.changesFrom(live)
                 // Switching sources can reveal or hide the legacy curves. Never interpret a

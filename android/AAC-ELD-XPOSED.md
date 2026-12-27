@@ -195,10 +195,20 @@ signal occupies fewer than half the active frequency bands.
 
 - If both signals meet that condition, the encoder can lower the
   quiet channel’s threshold floor from 2⁻³³ to 2⁻⁴⁵.
-- With broadband sound on the other channel, a more conservative floor
-  of 2⁻⁴¹ protects weak tones. The peak band must end at or below 8 kHz
-  and its scaled energy must be at most 2⁻³³. For bands ending at or
-  below 2 kHz, the energy limit is 2⁻²⁹.
+- With broadband sound on the other channel, the precision encoder uses
+  a 2⁻⁴¹ floor for weak tones in bands ending at or below 8 kHz. The
+  scaled peak energy must be at most 2⁻³³. For bands ending at or below
+  2 kHz, the limit is 2⁻²⁹.
+
+For ordinary music beside broadband sound, the encoder uses a 2⁻⁴¹ floor
+when the peak band starts below 8 kHz and its scaled energy is at most
+2⁻²⁸. It requests a minimum signal-to-noise ratio of 24 dB in that band
+and any immediate neighbor within 21 dB of the peak. This keeps both
+sides of a tone that falls on a band boundary.
+A separate [gain limit](app/src/main/cpp/eld/owned_fdk_gain.inc)
+checks for a single quantized unit coefficient without mid/side, intensity
+or noise coding. It can reduce the encoded gain without reallocating bits.
+The precision encoder opts out of both music adjustments.
 
 These are internal codec values. The separate hearing-test precision
 setting remains independent.
@@ -209,7 +219,8 @@ setting remains independent.
 | Two isolated tones, afterburner enabled at fixed bandwidth | Reconstruction SNR rose from 39.38 / 40.38 to 58.85 / 54.64 dB. |
 | 1 kHz at −90 dBFS with a 1,370 Hz tone at 0.25 peak in the other channel | Quiet-channel signal-to-error ratio rose from 3.65 to 33.71 dB with the stereo change. |
 | 1 kHz at −100 dBFS beside seeded noise at 0.9 peak | All three previously silent pulse centers returned, with a 21.53 dB signal-to-error ratio. |
-| 4 kHz at −110 dBFS beside the same noise | All three centers returned, with an 8.99 dB signal-to-error ratio. |
+| 4 kHz at −110 dBFS beside the same noise | All three centers returned. The music encoder’s signal-to-error ratio rose from 8.99 to 18.41 dB. |
+| 8,050 Hz at −100, −105 and −110 dBFS in one stream beside the Windows noise fixture | Both channels now decode the steps in order at −100.18, −105.65 and −110.26 dBFS. |
 
 The partner channel can lose some precision on other mixes. Check both
 channel orders, silence between tones and waveform error in addition to

@@ -113,6 +113,19 @@ class AppNavigationRecoveryTest {
         assertDeviceList(stack)
     }
 
+    @Test fun settingsHeaderTravelsWithThePageUntilPopFinishes() {
+        val stack = NavBackStack<Screen>(Screen.DeviceList, Screen.AppSettings)
+        showGraph(stack)
+        compose.mainClock.autoAdvance = false
+        backButton().performClick()
+        advance(48)
+        compose.runOnIdle { assertEquals(listOf(Screen.DeviceList), stack.toList()) }
+        backButton().assertIsDisplayed()
+        advance(300)
+        backButton().assertDoesNotExist()
+        assertDeviceList(stack)
+    }
+
     @Test fun headerAndSystemBackDuringForwardTransitionsDoNotLeaveAnEmptyScene() {
         val stack = NavBackStack<Screen>(Screen.DeviceList)
         showGraph(stack)

@@ -11,6 +11,7 @@ sealed interface AppleEvent {
         val sourceSocket: BluetoothSocket,
         val sourceSession: Long,
         val ownerGeneration: Long,
+        val receivedAtMs: Long = android.os.SystemClock.elapsedRealtime(),
     ): AppleEvent
 
     data class StemPress(

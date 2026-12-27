@@ -65,7 +65,6 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
@@ -80,10 +79,11 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -95,6 +95,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastCoerceIn
@@ -242,7 +243,7 @@ fun StyledSlider(
     value: Float,
     onValueChange: (Float) -> Unit,
     valueRange: ClosedFloatingPointRange<Float>,
-    backdrop: Backdrop = rememberLayerBackdrop(),
+    backdrop: Backdrop? = null,
     snapPoints: List<Float> = emptyList(),
     snapThreshold: Float = 0.05f,
     startImageVector: ImageVector? = null,
@@ -476,8 +477,18 @@ fun StyledSlider(
             val trackWidthState = remember { mutableFloatStateOf(0f) }
             val trackPositionState = remember { mutableFloatStateOf(0f) }
             val startIconWidthState = remember { mutableFloatStateOf(0f) }
-            val endIconWidthState = remember { mutableFloatStateOf(0f) }
             val density = LocalDensity.current
+            val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+            val direction = if (rtl) -1f else 1f
+            val inset = if (startImageVector == null && endImageVector == null) 16.dp else 0.dp
+            val thumbWidth = 40.dp
+            // Track and ticks are inside the inset. The floating thumb is positioned from the outer edge.
+            fun thumbCenter(at: Float): Float {
+                val width = trackWidthState.floatValue
+                val limit = minOf(width / 2f, with(density) { thumbWidth.toPx() } / 4f)
+                val icon = if (startImageVector == null) 0f else startIconWidthState.floatValue
+                return icon + (at * width).fastCoerceIn(limit, width - limit)
+            }
 
             val momentumAnimation = rememberMomentumAnimation(maxScale = 1.5f)
             // At rest the thumb is opaque white: sampling and blurring the track cannot be seen.
@@ -498,7 +509,7 @@ fun StyledSlider(
                 }
                 Box(
                     Modifier
-                        .fillMaxWidth(if (startImageVector == null && endImageVector == null) 0.95f else 1f)
+                        .fillMaxWidth()
                         .testTag("styled-slider")
                         .semantics {
                             label?.let { contentDescription = it }
@@ -509,8 +520,10 @@ fun StyledSlider(
                             if (!currentEnabled || event.type != KeyEventType.KeyDown) false else {
                                 val increment = (valueRange.endInclusive - valueRange.start) / if (steps > 0) steps + 1 else 20
                                 val target = when (event.key) {
-                                    Key.DirectionUp, Key.DirectionRight -> currentValue + increment
-                                    Key.DirectionDown, Key.DirectionLeft -> currentValue - increment
+                                    Key.DirectionUp -> currentValue + increment
+                                    Key.DirectionDown -> currentValue - increment
+                                    Key.DirectionRight -> currentValue + increment * direction
+                                    Key.DirectionLeft -> currentValue - increment * direction
                                     Key.MoveHome -> valueRange.start
                                     Key.MoveEnd -> valueRange.endInclusive
                                     else -> return@onKeyEvent false
@@ -537,7 +550,7 @@ fun StyledSlider(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 8.dp),
+                                        .padding(horizontal = inset),
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Text(
@@ -557,11 +570,7 @@ fun StyledSlider(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(vertical = 4.dp)
-                                    .then(
-                                        if (startImageVector == null && endImageVector == null) Modifier.padding(
-                                            horizontal = 8.dp
-                                        ) else Modifier
-                                    ),
+                                    .padding(horizontal = inset),
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -573,12 +582,9 @@ fun StyledSlider(
                                             contentDescription = null,
                                             tint = accentColor,
                                             modifier = Modifier
+                                                .onSizeChanged { size -> startIconWidthState.floatValue = size.width.toFloat() }
                                                 .padding(horizontal = 12.dp)
                                                 .size(24.dp)
-                                                .onGloballyPositioned { coordinates ->
-                                                    startIconWidthState.floatValue =
-                                                        coordinates.size.width.toFloat()
-                                                }
                                         )
                                     }
                                     Box(
@@ -587,23 +593,21 @@ fun StyledSlider(
                                             .onSizeChanged {
                                                 trackWidthState.floatValue = it.width.toFloat()
                                             }
-                                            .onGloballyPositioned {
+                                            .onPlaced {
                                                 trackPositionState.floatValue =
                                                     it.positionInParent().y + it.size.height / 2f
                                             }
                                     ) {
                                         Box(
                                             Modifier
-                                                .clip(RoundedCornerShape(28.dp))
-                                                .background(trackColor)
+                                                .background(trackColor, RoundedCornerShape(28.dp))
                                                 .height(6f.dp)
                                                 .fillMaxWidth()
                                         )
 
                                         Box(
                                             Modifier
-                                                .clip(RoundedCornerShape(28.dp))
-                                                .background(accentColor)
+                                                .background(accentColor, RoundedCornerShape(28.dp))
                                                 .height(6f.dp)
                                                 .layout { measurable, constraints ->
                                                     val placeable = measurable.measure(constraints)
@@ -624,10 +628,6 @@ fun StyledSlider(
                                             modifier = Modifier
                                                 .padding(horizontal = 12.dp)
                                                 .size(24.dp)
-                                                .onGloballyPositioned {
-                                                    endIconWidthState.floatValue =
-                                                        it.size.width.toFloat()
-                                                }
                                         )
                                     }
                                 }
@@ -640,16 +640,6 @@ fun StyledSlider(
                                     horizontalArrangement = Arrangement.Center
                                 ) {
                                     if (snapPoints.isNotEmpty()) {
-                                        val trackWidth =
-                                            if (startImageVector != null && endImageVector != null) trackWidthState.floatValue - with(
-                                                density
-                                            ) { 6.dp.toPx() } * 2 else trackWidthState.floatValue - with(
-                                                density
-                                            ) { 22.dp.toPx() }
-                                        val startOffset =
-                                            if (startImageVector != null) startIconWidthState.floatValue + with(
-                                                density
-                                            ) { 34.dp.toPx() } else with(density) { 14.dp.toPx() }
                                         Box(
                                             Modifier
                                                 .fillMaxWidth()
@@ -661,8 +651,7 @@ fun StyledSlider(
                                                 Box(
                                                     Modifier
                                                         .graphicsLayer {
-                                                            translationX =
-                                                                startOffset + pointFraction * trackWidth - 4.dp.toPx()
+                                                            translationX = direction * (thumbCenter(pointFraction) - size.width / 2f)
                                                         }
                                                         .size(2.dp)
                                                         .background(
@@ -681,18 +670,7 @@ fun StyledSlider(
                     Box(
                         Modifier
                             .graphicsLayer {
-                                val startOffset =
-                                    if (startImageVector != null)
-                                        startIconWidthState.floatValue + with(density) { 24.dp.toPx() }
-                                    else
-                                        with(density) { 8.dp.toPx() }
-
-                                translationX =
-                                    (startOffset + fraction * trackWidthState.floatValue - size.width / 2f)
-                                        .fastCoerceIn(
-                                            startOffset - size.width / 4f,
-                                            startOffset + trackWidthState.floatValue - size.width * 3f / 4f
-                                        )
+                                translationX = direction * (inset.toPx() + thumbCenter(fraction) - size.width / 2f)
                                 translationY =
                                     if (startLabel != null || endLabel != null) trackPositionState.floatValue + with(
                                         density
@@ -732,6 +710,7 @@ fun StyledSlider(
                                                 }
                                             },
                                             Orientation.Horizontal,
+                                            reverseDirection = rtl,
                                             interactionSource = dragInteractions,
                                             startDragImmediately = true,
                                             onDragStarted = {
@@ -755,7 +734,7 @@ fun StyledSlider(
                                         )
                                         .then(momentumAnimation.modifier)
                                         .then(if (sliderBackdrop != null) Modifier.drawBackdrop(
-                                            rememberCombinedBackdrop(backdrop, sliderBackdrop),
+                                            if (backdrop == null) sliderBackdrop else rememberCombinedBackdrop(backdrop, sliderBackdrop),
                                             { RoundedCornerShape(28.dp) },
                                             highlight = {
                                                 val progress = momentumAnimation.progress
@@ -808,7 +787,7 @@ fun StyledSlider(
                                     Modifier.background(trackColor, RoundedCornerShape(28.dp))
                                 }
                             )
-                            .size(40f.dp, 24f.dp)
+                            .size(thumbWidth, 24.dp)
                             .testTag("styled-slider-thumb")
                     )
                 }

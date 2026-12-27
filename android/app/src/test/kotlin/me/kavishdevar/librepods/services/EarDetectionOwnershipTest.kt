@@ -1,11 +1,17 @@
 package me.kavishdevar.librepods.services
 
+import android.Manifest
+import android.bluetooth.BluetoothA2dp
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothSocket
 import android.app.Application
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
 import me.kavishdevar.librepods.shizuku.ShizukuAudioClient
 import me.kavishdevar.librepods.shizuku.BridgeState
+import me.kavishdevar.librepods.shizuku.BluetoothVolumeSync
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runCurrent
@@ -16,6 +22,7 @@ import kotlinx.coroutines.test.resetMain
 import org.robolectric.shadow.api.Shadow
 import org.robolectric.shadows.ShadowContextImpl
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.view.KeyEvent
@@ -27,6 +34,7 @@ import me.kavishdevar.librepods.core.bluetooth.aacp.AACPManager
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifier
 import me.kavishdevar.librepods.core.devices.*
 import me.kavishdevar.librepods.database.app.AppSettingsEntity
+import me.kavishdevar.librepods.presentation.overlays.IslandWindow
 import me.kavishdevar.librepods.repository.AppDataRepository
 import me.kavishdevar.librepods.utils.MediaController
 import org.junit.After
@@ -37,6 +45,8 @@ import org.mockito.ArgumentCaptor
 import org.mockito.Mockito.*
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
@@ -113,6 +123,72 @@ class EarDetectionOwnershipTest {
         change(emptySet(), full)
         verify(bridge).finishOwnedMedia(eq(true), any<() -> Boolean>())
         verify(audio, never()).dispatchMediaKeyEvent(any(KeyEvent::class.java))
+        noProfileChanges()
+    }
+
+    @Test fun aQueuedOutputSwitchRetiresOnlyTheOldEarRemovalPause() = runBlocking<Unit> {
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(
+            Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
+        val receiver = field("bluetoothReceiver").get(service) as BroadcastReceiver
+        val other = mock(BluetoothDevice::class.java)
+        `when`(other.address).thenReturn("00:11:22:33:44:99")
+        fun report(active: BluetoothDevice) = receiver.onReceive(service,
+            Intent("android.bluetooth.a2dp.profile.action.ACTIVE_DEVICE_CHANGED")
+                .putExtra(BluetoothDevice.EXTRA_DEVICE, active))
+
+        route(address.value)
+        change(full, emptySet())
+        report(other)
+        report(device.bluetoothDevice)
+        change(emptySet(), full)
+        verify(bridge).cancelWearPause(any<() -> Boolean>() ?: { false })
+        verify(bridge, never()).finishOwnedMedia(eq(true), any<() -> Boolean>())
+        change(full, emptySet())
+        report(device.bluetoothDevice)
+        change(emptySet(), full)
+        verify(bridge).finishOwnedMedia(eq(true), any<() -> Boolean>())
+        noProfileChanges()
+    }
+
+    @Test fun aQueuedRemovalOfThePausedOutputStillCancelsPlayAfterItReturns() = runBlocking<Unit> {
+        val callback = field("nativeAudioCallback").get(service) as AudioDeviceCallback
+        val output = mock(AudioDeviceInfo::class.java)
+        fun remove(type: Int, removed: String) {
+            `when`(output.type).thenReturn(type)
+            `when`(output.address).thenReturn(removed)
+            callback.onAudioDevicesRemoved(arrayOf(output))
+        }
+        route(address.value)
+        change(full, emptySet())
+        remove(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, address.value)
+        remove(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, "00:11:22:33:44:99")
+        verify(bridge, never()).cancelWearPause(any<() -> Boolean>() ?: { false })
+        remove(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, address.value)
+        change(emptySet(), full)
+        verify(bridge).cancelWearPause(any<() -> Boolean>() ?: { false })
+        verify(bridge, never()).finishOwnedMedia(eq(true), any<() -> Boolean>())
+        noProfileChanges()
+    }
+
+    @Test fun aProfileDisconnectRetiresThePauseEvenIfAndroidKeptTheOutput() = runBlocking<Unit> {
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(
+            Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
+        field("islandWindow\$delegate").set(service, lazyOf(mock(IslandWindow::class.java)))
+        field("bluetoothVolumeSync\$delegate").set(service, lazyOf(mock(BluetoothVolumeSync::class.java)))
+        val receiver = field("bluetoothReceiver").get(service) as BroadcastReceiver
+        fun report(state: Int) = receiver.onReceive(service, Intent(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            .putExtra(BluetoothDevice.EXTRA_DEVICE, device.bluetoothDevice)
+            .putExtra(BluetoothProfile.EXTRA_STATE, state))
+
+        route(address.value)
+        change(full, emptySet())
+        report(BluetoothProfile.STATE_CONNECTED)
+        verify(bridge, never()).cancelWearPause(any<() -> Boolean>() ?: { false })
+        report(BluetoothProfile.STATE_DISCONNECTED)
+        report(BluetoothProfile.STATE_CONNECTED)
+        change(emptySet(), full)
+        verify(bridge).cancelWearPause(any<() -> Boolean>() ?: { false })
+        verify(bridge, never()).finishOwnedMedia(eq(true), any<() -> Boolean>())
         noProfileChanges()
     }
 
@@ -219,6 +295,35 @@ class EarDetectionOwnershipTest {
         change(emptySet(), full)
         verify(bridge).cancelWearPause(any<() -> Boolean>() ?: { false })
         verify(bridge, never()).finishOwnedMedia(eq(true), any<() -> Boolean>())
+    }
+
+    @Test fun aKnownPeerWithoutAnOwnershipRelayRetiresThePhonePause() = runBlocking<Unit> {
+        route(address.value)
+        val removed = wear(DeviceComponent.LEFT, ComponentStatus.OUT_OF_EAR)
+        change(full, removed)
+        state.value = state.value.copy(stemPeerSelected = true, peerMediaGeneration = 1)
+        (field("wearMedia").get(service) as WearMediaController).retireIfIneligible(address)
+        change(removed, full)
+        change(full, removed)
+        verify(bridge).cancelWearPause(any<() -> Boolean>() ?: { false })
+        verify(bridge, never()).finishOwnedMedia(eq(true), any<() -> Boolean>())
+        verify(bridge).pauseOwnedMedia(eq(address.value) ?: address.value, any<() -> Boolean>() ?: { false })
+        noProfileChanges()
+    }
+
+    @Test fun briefPeerPlaybackRevokesPlayEvenIfLocalMediaReturnsBeforeTheBridgeChecks() = runBlocking<Unit> {
+        route(address.value)
+        var permitted: Boolean? = null
+        doAnswer { invocation ->
+            val current = invocation.getArgument<() -> Boolean>(1)
+            assertTrue(current())
+            // Both reports reach the reader before the service observes either one.
+            state.value = state.value.copy(peerMediaGeneration = 1)
+            current().also { permitted = it }
+        }.`when`(bridge).finishOwnedMedia(eq(true), any<() -> Boolean>())
+        change(full, emptySet())
+        change(emptySet(), full)
+        assertEquals(false, permitted)
     }
 
     @Test fun aQuickHandoffWhileWaitingForTheBridgeInvalidatesTheQueuedPause() = runBlocking<Unit> {

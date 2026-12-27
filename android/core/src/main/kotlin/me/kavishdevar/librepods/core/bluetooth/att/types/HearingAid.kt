@@ -81,24 +81,59 @@ data class HearingAidSettings(
     }
 }
 
-// A signed dB HL threshold is a valid observation. Preserve it exactly on read,
-// while keeping the narrower range used for edits and device operations.
-private val readableThresholds = -10f..90f
-private val editableThresholds = 0f..90f
-
-fun parseHearingAidSettingsResponse(data: ByteArray): HearingAidSettings? =
-    parseFitting(data, readableThresholds)
+/** Signed dB HL values for all eight bands per ear in a v2 hearing fitting. */
+val hearingAidThresholdRange = -10f..90f
 
 // Other operations also check the fitting, even on devices without enrollment.
 internal fun hearingAidSettingsCompatibleWithEdits(data: ByteArray): Boolean =
-    parseFitting(data, editableThresholds) != null
+    parseHearingAidSettingsResponse(data) != null
 
 private fun writableFitting(data: ByteArray): HearingAidSettings? =
-    parseFitting(data, editableThresholds)?.takeIf { data[1] == 2.toByte() }
+    parseHearingAidSettingsResponse(data)?.takeIf { data[1] == 2.toByte() }
 
 fun hearingAidSettingsWritable(data: ByteArray): Boolean = writableFitting(data) != null
 
-private fun parseFitting(data: ByteArray, thresholds: ClosedFloatingPointRange<Float>): HearingAidSettings? {
+/** Adjustments share a record with the audiogram. Compare the raw threshold bytes in both ears. */
+internal fun validHearingAidEdit(baseline: ByteArray, requested: ByteArray, allowThresholdChanges: Boolean): Boolean {
+    if (!hearingAidSettingsWritable(baseline) || !hearingAidSettingsWritable(requested) ||
+        requested[2] != 0x64.toByte()) return false
+    return allowThresholdChanges || sameThresholds(baseline, requested)
+}
+
+private fun sameThresholds(a: ByteArray, b: ByteArray) =
+    (4 until 36).all { a[it] == b[it] } && (52 until 84).all { a[it] == b[it] }
+
+// These fields are in the full fitting. Never apply an old slider position when
+// the wearer has changed amplification on the stem between opening the page and tapping Boost.
+internal fun ByteArray.withBoost(enabled: Boolean): ByteArray = copyOf().also { bytes ->
+    val value = if (enabled) 1f else 0f
+    ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).putFloat(44, value).putFloat(92, value)
+}
+
+internal fun boostEdit(baseline: ByteArray, requested: ByteArray): Boolean? {
+    val target = writableFitting(requested) ?: return null
+    val current = writableFitting(baseline) ?: return null
+    val enabled = target.leftConversationBoost
+    // Resolving split ear settings requires exact readback, never the silent-switch exception.
+    if (enabled != target.rightConversationBoost || current.leftConversationBoost != current.rightConversationBoost) return null
+    val patched = baseline.withBoost(enabled)
+    if (patched.contentEquals(baseline)) return null
+    patched[2] = 0x64
+    return enabled.takeIf { patched.contentEquals(requested) }
+}
+
+internal fun prepareBoost(baseline: ByteArray, fresh: ByteArray, enabled: Boolean): ByteArray? {
+    val current = writableFitting(fresh) ?: return null
+    if (current.leftConversationBoost != current.rightConversationBoost || !sameThresholds(baseline, fresh)) return null
+    return fresh.withBoost(enabled).apply { this[2] = 0x64 }
+}
+
+// Only the two original Boost flags may lag. Every other adjustment must match the write exactly.
+internal fun matchesSilentBoost(baseline: ByteArray, target: ByteArray, readback: ByteArray): Boolean =
+    baseline.size == 104 && boostEdit(readback, target) != null && sameThresholds(baseline, target) &&
+        (44..47).all { baseline[it] == readback[it] } && (92..95).all { baseline[it] == readback[it] }
+
+fun parseHearingAidSettingsResponse(data: ByteArray): HearingAidSettings? {
     if (data.size != 104 || data[0] != 2.toByte() || data[1] !in byteArrayOf(0, 2) ||
         data[2] !in byteArrayOf(0x60, 0x64) || data[3] != 0.toByte()) return null
     val buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN)
@@ -147,12 +182,12 @@ private fun parseFitting(data: ByteArray, thresholds: ClosedFloatingPointRange<F
         netAmplification = avg,
         balance = diff,
         ownVoiceAmplification = ownVoiceAmplification
-    ).takeIf { it.isValid(thresholds) }
+    ).takeIf { it.isValid() }
 }
 
-private fun HearingAidSettings.isValid(thresholds: ClosedFloatingPointRange<Float>): Boolean =
+private fun HearingAidSettings.isValid(): Boolean =
     leftEQ.size == 8 && rightEQ.size == 8 &&
-        leftEQ.all { it in thresholds } && rightEQ.all { it in thresholds } &&
+        leftEQ.all { it in hearingAidThresholdRange } && rightEQ.all { it in hearingAidThresholdRange } &&
         leftAmplification in -1.5f..1.5f && rightAmplification in -1.5f..1.5f &&
         leftTone in -1f..1f && rightTone in -1f..1f &&
         leftAmbientNoiseReduction in 0f..1f && rightAmbientNoiseReduction in 0f..1f &&
@@ -165,7 +200,7 @@ fun sendHearingAidSettings(
 ) {
     val baseline = currentData.copyOf()
     val original = writableFitting(baseline) ?: return
-    if (!hearingAidSettings.isValid(editableThresholds)) return
+    if (!hearingAidSettings.isValid()) return
     val buffer = ByteBuffer.wrap(baseline.copyOf()).order(ByteOrder.LITTLE_ENDIAN)
     // Apple's writer uses 100 in the prefix; fitted reads may report 96.
     buffer.put(byteArrayOf(2, 2, 0x64, 0))

@@ -103,12 +103,15 @@ class IslandStateTest {
     }
 
     @Test @LooperMode(LooperMode.Mode.PAUSED)
-    fun keepOpenPreviewCancelsThePreviousAnnouncementsDismissal() = withPairedWindow { window, paired, _ ->
+    fun keepOpenPreviewCancelsThePreviousDismissalAndStaysOpenAfterInteraction() = withPairedWindow { window, paired, _ ->
         window.show(owner = paired)
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
         window.show(keepOpen = true)
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(5))
         assertTrue("The announcement's old timer must not close the settings preview", window.isVisible)
+        IslandWindow::class.java.getDeclaredMethod("resetTimer").apply { isAccessible = true }.invoke(window)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(5))
+        assertTrue("Touching the preview must preserve keepOpen", window.isVisible)
     }
 
     @Test fun islandKeepsItsFrameworkDarkOptOutEvenWhenTheCallingAppThemeIsLight() {
@@ -405,6 +408,35 @@ class IslandStateTest {
         assertEquals(0, placement.x)
         val defaults = islandPlacement(Rect(0, 0, 1080, 2400), Insets.of(0, 72, 0, 72), null, 3f, IslandSettings())
         assertEquals(108, defaults.y)
+    }
+
+    @Test fun bothIslandSizesClearSideNavigationEvenAtTheExtremeOffsets() {
+        val bounds = Rect(0, 0, 2400, 1080)
+        for (insets in listOf(Insets.of(144, 0, 0, 0), Insets.of(0, 0, 144, 0))) {
+            for (compact in listOf(300f, 1400f)) {
+                for (offset in listOf(-1200f, 0f, 1200f)) {
+                    val placement = islandPlacement(bounds, insets, null, 3f,
+                        IslandSettings(compactWidth = compact, offsetX = offset))
+                    if (offset == 0f) assertEquals(0, placement.x)
+                    for (width in listOf(placement.compactWidth, placement.expandedWidth)) {
+                        val left = (bounds.width() - width) / 2 + placement.x
+                        assertTrue(left >= insets.left + 48)
+                        assertTrue(left + width <= bounds.width() - insets.right - 48)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun aSavedPortraitOffsetCannotCollapseTheLandscapeScrollViewport() {
+        val settings = IslandSettings(offsetY = 748f, showListeningModeControl = true)
+        val insets = Insets.of(0, 0, 0, 72)
+        val portrait = islandPlacement(Rect(0, 0, 1344, 2992), insets, null, 3f, settings)
+        assertEquals(748, portrait.y)
+        val landscape = islandPlacement(Rect(0, 0, 2992, 960), insets, null, 3f, settings)
+        assertEquals(240, landscape.y)
+        assertEquals(600, landscape.maximumHeight)
+        assertEquals(landscape.maximumHeight, landscape.expandedHeight)
     }
 
     @Test fun everyBatteryKeepsItsOwnAgeAndUnknownIsNotZero() {

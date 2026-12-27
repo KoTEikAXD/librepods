@@ -10,6 +10,20 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ATTProtocolTest {
+    @Test fun toneInfoAcceptsAdaptiveFrequenciesAndSignedModelLevelsOnly() {
+        assertNotNull(toneInfoCommand(1, 250.0, -35.0, false))
+        assertNotNull(toneInfoCommand(65535, 8000.0, 35.0, true))
+        for (invalid in listOf(Double.NaN, Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY)) {
+            assertNull(toneInfoCommand(1, invalid, 0.0, false))
+            assertNull(toneInfoCommand(1, 1000.0, invalid, true))
+        }
+        for (hz in listOf(249.999999, 8000.000001)) assertNull(toneInfoCommand(1, hz, 0.0, false))
+        for (level in listOf(-84.0, -43.0, -35.000001, 35.000001)) {
+            assertNull(toneInfoCommand(1, 1000.0, level, false))
+        }
+        for (handle in listOf(-1, 0, 65536)) assertNull(toneInfoCommand(handle, 1000.0, 0.0, true))
+    }
+
     private fun page(declaration: Int, handle: Int, properties: Int = 0x0a) =
         byteArrayOf(9, 21, declaration.toByte(), (declaration ushr 8).toByte(), properties.toByte(), handle.toByte(), (handle ushr 8).toByte()) +
             ATTHandle.TRANSPARENCY.uuid!!.attBytes()

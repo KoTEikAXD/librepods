@@ -186,7 +186,7 @@
     <string name="permissions_required">Uygulamayı kullanmak için aşağıdaki izinler gereklidir. Devam etmek için lütfen bunları verin.</string>
     <string name="shake_your_head_or_nod">Başınızı sallayın veya başınızı sallayın!</string>
     <string name="troubleshooting_steps">Sorun Giderme Adımları</string>
-    <string name="hearing_test_value_instruction">Lütfen kayıp değerlerini dbHL cinsinden girin</string>
+    <string name="hearing_test_value_instruction">−10 ile 90 dB HL arasında bir işitme eşiği girin. Bitti’ye dokunduğunuzda veya alandan çıktığınızda değişiklik AirPods’unuza gönderilir.</string>
     <string name="about">Hakkında</string>
     <string name="model_name">Model Adı</string>
     <string name="model_number">Model Numarası</string>

@@ -45,6 +45,8 @@ class AirPodsMicrophoneLiveTest {
         val time = AtomicLong(1_000_000_000)
         private val startedNs = System.nanoTime()
         private val advancingClock = AtomicBoolean(realTime)
+        fun nowNs() = time.get() + if (advancingClock.get()) System.nanoTime() - startedNs else 0L
+        val stream = AtomicReference<AACPManager.MicrophoneStream>()
         val callback = AtomicReference<((BluetoothSocket, ByteArray, Long) -> Unit)?>()
         val starts = CountDownLatch(1)
         val startCount = AtomicInteger()
@@ -59,6 +61,7 @@ class AirPodsMicrophoneLiveTest {
         val decoderSetupEntered = CountDownLatch(1)
         @Volatile var decoderSetupGate: CountDownLatch? = null
         @Volatile var decoderSetupFails = false
+        var announceFormatOnSetup = false
         var framesAtFinish = 0L
         val decoderEntered = CountDownLatch(1)
         @Volatile var decoderGate: CountDownLatch? = null
@@ -71,24 +74,31 @@ class AirPodsMicrophoneLiveTest {
             `when`(socket.isConnected).thenReturn(true)
             `when`(aacp.captureAudioSocket()).thenReturn(socket)
             `when`(aacp.ownsAudioSocket(socket)).thenAnswer { current.get() }
-            `when`(aacp.requestMicrophoneStream(eq(socket), any())).thenAnswer {
-                it.getArgument<() -> Unit>(1).invoke()
+            `when`(aacp.ownsMicrophoneStream(any<AACPManager.MicrophoneStream>() ?: AACPManager.MicrophoneStream()))
+                .thenAnswer { it.getArgument<AACPManager.MicrophoneStream>(0) === stream.get() }
+            `when`(aacp.requestMicrophoneStream(eq(socket), any(), any())).thenAnswer {
+                it.getArgument<() -> Unit>(2).invoke()
+                stream.set(it.getArgument(1))
                 if (synchronousReply) packet()
                 startCount.incrementAndGet()
                 starts.countDown()
                 startSucceeds
             }
-            `when`(aacp.endMicrophoneStream(socket)).thenAnswer {
+            `when`(aacp.endMicrophoneStream(eq(socket), any())).thenAnswer {
+                if (it.getArgument<AACPManager.MicrophoneStream>(1) !== stream.get()) return@thenAnswer false
                 stops.incrementAndGet(); stopStarted.countDown(); true
             }
             doAnswer { callback.set(it.getArgument(0)); null }.`when`(aacp).microphonePacketCallback = any()
             `when`(aacp.microphonePacketCallback).thenAnswer { callback.get() }
+            doAnswer { callback.compareAndSet(it.getArgument(0), null); null }.`when`(aacp)
+                .releaseMicrophonePacketCallback(any<(BluetoothSocket, ByteArray, Long) -> Unit>() ?: { _, _, _ -> })
             microphone = AirPodsMicrophone(aacp, recordings, { generation ->
                 microphoneRecovery.get().invoke(generation)
             }, { onFormat, onPcm ->
                 decoderSetupEntered.countDown()
                 decoderSetupGate?.let { check(it.await(2, TimeUnit.SECONDS)) }
                 check(!decoderSetupFails) { "decoder setup failed" }
+                if (announceFormatOnSetup) onFormat(PcmFormat(64_000, 1))
                 object : MicrophoneDecoder {
                 override var decodedFrames = 0L
                 override fun decode(unit: ByteArray, shouldStop: () -> Boolean) {
@@ -106,7 +116,7 @@ class AirPodsMicrophoneLiveTest {
                     decodedFrames += framesAtFinish
                 }
                 override fun close() { decoderCloses.incrementAndGet() }
-            } }, { time.get() + if (advancingClock.get()) System.nanoTime() - startedNs else 0L })
+            } }, ::nowNs)
             microphoneRecovery.set { generation ->
                 recoveryGenerations += generation
                 keepPlayback += microphone.canKeepPlayback(generation)
@@ -116,13 +126,13 @@ class AirPodsMicrophoneLiveTest {
         fun packet(secondsLater: Long = 0, source: BluetoothSocket = socket, accessUnits: Int = 1,
                    readAtNanos: Long? = null) {
             time.addAndGet(secondsLater * 1_000_000_000)
-            val bytes = ByteArray(22 + accessUnits * 6)
+            val bytes = ByteArray(22 + accessUnits * 7)
             byteArrayOf(4, 0, 4, 0, 0x58, 0, 1, 0).copyInto(bytes)
             repeat(accessUnits) {
-                bytes[26 + it * 6] = 1
-                bytes[27 + it * 6] = 42
+                bytes[26 + it * 7] = 2
+                bytes[27 + it * 7] = 42
             }
-            callback.get()!!.invoke(source, bytes, readAtNanos ?: time.get())
+            callback.get()!!.invoke(source, bytes, readAtNanos ?: nowNs())
         }
         fun awaitFinished() = await { microphone.state.value.phase in listOf(MicrophonePhase.IDLE, MicrophonePhase.ERROR) &&
             microphone.transportFor(microphone.state.value.generation) == null }
@@ -222,9 +232,22 @@ class AirPodsMicrophoneLiveTest {
         }
     }
 
+    @Test fun formatWithoutPcmDoesNotPublishAnEmptyRecording() {
+        Fixture().use { f ->
+            f.announceFormatOnSetup = true
+            val saved = f.directory.resolve("empty.wav")
+            assertTrue(f.microphone.start(saved))
+            assertTrue(f.starts.await(1, TimeUnit.SECONDS))
+            f.microphone.stop()
+            f.awaitFinished()
+            assertNull(f.microphone.state.value.file)
+            assertTrue(f.directory.listFiles()!!.isEmpty())
+        }
+    }
+
     @Test fun savedRecordingOnlyAppearsAfterTheWavHeaderHasBeenFinalized() {
         Fixture().use { f ->
-            val saved = f.directory.resolve("recording.wav")
+            val saved = f.directory.resolve("history/recording.wav")
             assertTrue(f.microphone.start(saved))
             assertTrue(f.starts.await(1, TimeUnit.SECONDS))
             f.packet()
@@ -238,7 +261,8 @@ class AirPodsMicrophoneLiveTest {
             val wav = ByteBuffer.wrap(saved.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
             assertEquals(1920, wav.getInt(40))
             assertEquals(44 + 1920, wav.capacity())
-            assertEquals(listOf(saved), f.directory.listFiles()!!.filter { it.isFile })
+            assertEquals(listOf(saved), saved.parentFile!!.listFiles()!!.toList())
+            assertFalse(f.recordings.exists())
         }
     }
 
@@ -312,6 +336,97 @@ class AirPodsMicrophoneLiveTest {
             f.awaitFinished()
             assertEquals(480L, f.microphone.state.value.decodedFrames)
             assertEquals(44 + 960L, checkNotNull(f.microphone.state.value.file).length())
+        }
+    }
+
+    @Test fun delayedSocketReadFromThePreviousStartCannotEnterTheReopenedUplink() {
+        Fixture(realTime = false).use { f ->
+            assertTrue(f.microphone.startLive(Sink()))
+            assertTrue(f.starts.await(1, TimeUnit.SECONDS))
+            val oldStream = f.stream.get()
+            val oldRead = f.nowNs()
+            f.microphone.stop()
+            await { f.decoderCloses.get() == 1 }
+            f.time.addAndGet(501_000_000)
+            f.awaitFinished()
+
+            val next = Sink()
+            assertTrue(f.microphone.startLive(next))
+            await { f.startCount.get() == 2 }
+            assertNotSame(oldStream, f.stream.get())
+            f.packet(accessUnits = 3, readAtNanos = oldRead)
+            assertEquals(0L, f.microphone.receivedFrameFloor(next))
+            f.packet() // A synchronous reply at the new write boundary is valid.
+            await { next.timestamps.size == 1 }
+            assertEquals(480L, f.microphone.receivedFrameFloor(next))
+            assertEquals(listOf(0L), next.timestamps.toList())
+        }
+    }
+
+    @Test fun onlyTheFirstPendingRecoveryResultForTheExactUplinkCounts() {
+        Fixture().use { f ->
+            val sink = Sink()
+            assertTrue(f.microphone.startLive(sink))
+            assertTrue(f.starts.await(1, TimeUnit.SECONDS))
+            val generation = f.microphone.state.value.generation
+            f.microphone.completeRecovery(generation, true) // Too early.
+            val checks = CopyOnWriteArrayList<Boolean>()
+            f.microphoneRecovery.set {
+                checks += f.microphone.ownsRecovery(generation)
+                f.microphone.completeRecovery(generation - 1, true)
+                checks += f.microphone.ownsRecovery(generation)
+                f.microphone.completeRecovery(generation, false)
+                checks += f.microphone.ownsRecovery(generation)
+                checks += f.microphone.completeCallStopRecovery(generation, sink)
+                f.microphone.completeRecovery(generation, true) // Duplicate.
+            }
+            f.microphone.stop()
+            f.awaitFinished()
+            assertEquals(listOf(true, true, false, false), checks.toList())
+            assertEquals(MicrophonePhase.ERROR, f.microphone.state.value.phase)
+            assertTrue(f.microphone.state.value.message.contains("recovery"))
+        }
+    }
+
+    @Test fun anotherUplinkOnTheSameSocketRevokesPlaybackRecoveryAndQuietProof() {
+        Fixture().use { f ->
+            val sink = Sink()
+            val checks = CopyOnWriteArrayList<Boolean>()
+            f.microphoneRecovery.set { generation ->
+                checks += f.microphone.ownsRecovery(generation)
+                f.stream.set(AACPManager.MicrophoneStream())
+                checks += f.microphone.ownsRecovery(generation)
+                checks += f.microphone.canKeepPlayback(generation)
+                checks += f.microphone.completeCallStopRecovery(generation, sink)
+                f.microphone.completeRecovery(generation, true)
+            }
+            assertTrue(f.microphone.startLive(sink))
+            assertTrue(f.starts.await(1, TimeUnit.SECONDS))
+            f.microphone.stop()
+            f.awaitFinished()
+            assertEquals(listOf(true, false, false, false), checks.toList())
+            assertEquals(MicrophonePhase.ERROR, f.microphone.state.value.phase)
+            assertFalse(f.microphone.takeQuietLiveStop(sink))
+        }
+    }
+
+    @Test fun sameSocketStreamReplacementDiscardsPendingAudioAndRevokesTheMuteFloor() {
+        Fixture().use { f ->
+            val sink = Sink()
+            val gate = CountDownLatch(1)
+            f.decoderGate = gate
+            assertTrue(f.microphone.startLive(sink))
+            assertTrue(f.starts.await(1, TimeUnit.SECONDS))
+            f.packet()
+            assertTrue(f.decoderEntered.await(1, TimeUnit.SECONDS))
+            f.stream.set(AACPManager.MicrophoneStream())
+            assertNull(f.microphone.receivedFrameFloor(sink))
+            gate.countDown()
+            f.awaitFinished()
+            assertEquals(MicrophonePhase.ERROR, f.microphone.state.value.phase)
+            assertTrue(sink.samples.isEmpty())
+            assertEquals(0, f.stops.get())
+            assertFalse(f.microphone.takeQuietLiveStop(sink))
         }
     }
 
@@ -509,7 +624,7 @@ class AirPodsMicrophoneLiveTest {
 
     @Test fun failedStopRetainsConservativeRecovery() {
         Fixture().use { fixture ->
-            `when`(fixture.aacp.endMicrophoneStream(fixture.socket)).thenReturn(false)
+            doReturn(false).`when`(fixture.aacp).endMicrophoneStream(eq(fixture.socket), any())
             val sink = Sink()
             fixture.microphoneRecovery.set { generation ->
                 assertFalse(fixture.microphone.completeCallStopRecovery(generation, sink))
@@ -520,7 +635,7 @@ class AirPodsMicrophoneLiveTest {
             assertTrue(fixture.starts.await(1, TimeUnit.SECONDS))
             fixture.microphone.stop()
             fixture.awaitFinished()
-            verify(fixture.aacp, times(2)).endMicrophoneStream(fixture.socket)
+            verify(fixture.aacp, times(2)).endMicrophoneStream(eq(fixture.socket), same(fixture.stream.get()))
             assertEquals(listOf(false), fixture.keepPlayback.toList())
             assertEquals(MicrophonePhase.ERROR, fixture.microphone.state.value.phase)
             assertFalse(fixture.microphone.takeQuietLiveStop(sink))
@@ -580,9 +695,10 @@ class AirPodsMicrophoneLiveTest {
         }
     }
 
-    @Test fun lateAudioReplacedSocketAndDisposalInvalidateRetiredQuietProof() {
+    @Test fun lateAudioReplacedTransportOrStreamAndDisposalInvalidateRetiredQuietProof() {
         for (invalidate in listOf<(Fixture) -> Unit>(
-            { it.packet() }, { it.current.set(false) }, { it.microphone.close() }, { it.microphone.onDisconnected() })) {
+            { it.packet() }, { it.current.set(false) }, { it.stream.set(AACPManager.MicrophoneStream()) },
+            { it.microphone.close() }, { it.microphone.onDisconnected() })) {
             Fixture().use { fixture ->
                 val sink = Sink()
                 assertTrue(fixture.microphone.startLive(sink))
@@ -626,8 +742,8 @@ class AirPodsMicrophoneLiveTest {
             fixture.microphone.stop()
             gate.countDown()
             fixture.awaitFinished()
-            verify(fixture.aacp, never()).requestMicrophoneStream(eq(fixture.socket), any())
-            verify(fixture.aacp, never()).endMicrophoneStream(fixture.socket)
+            verify(fixture.aacp, never()).requestMicrophoneStream(eq(fixture.socket), any(), any())
+            verify(fixture.aacp, never()).endMicrophoneStream(eq(fixture.socket), any())
             assertTrue(fixture.microphone.takeQuietLiveStop(sink))
             assertFalse(fixture.microphone.takeQuietLiveStop(sink))
         }
@@ -646,8 +762,8 @@ class AirPodsMicrophoneLiveTest {
                 gate.countDown()
                 fixture.awaitFinished()
                 assertEquals(MicrophonePhase.ERROR, fixture.microphone.state.value.phase)
-                verify(fixture.aacp, never()).requestMicrophoneStream(eq(fixture.socket), any())
-                verify(fixture.aacp, never()).endMicrophoneStream(fixture.socket)
+                verify(fixture.aacp, never()).requestMicrophoneStream(eq(fixture.socket), any(), any())
+                verify(fixture.aacp, never()).endMicrophoneStream(eq(fixture.socket), any())
                 assertEquals(!audioArrived, fixture.microphone.takeQuietLiveStop(sink))
             }
         }
@@ -715,7 +831,7 @@ class AirPodsMicrophoneLiveTest {
     }
 
     @Test fun delayedSocketDispatchCannotRetagSpeechReadBeforeUnmute() {
-        Fixture().use { f ->
+        Fixture(realTime = false).use { f ->
             val sink = Sink()
             val consumer = CallPcmConsumer(sink, f.time::get) {}
             consumer.updateEpoch(1, true, 0)
@@ -736,7 +852,7 @@ class AirPodsMicrophoneLiveTest {
     }
 
     @Test fun packetAdmittedAfterFloorSnapshotCannotCrossAnEpochChange() {
-        Fixture().use { f ->
+        Fixture(realTime = false).use { f ->
             val sink = Sink()
             val consumer = CallPcmConsumer(sink, f.time::get) {}
             consumer.updateEpoch(1, false, 0)
@@ -768,7 +884,7 @@ class AirPodsMicrophoneLiveTest {
             val malformed = ByteArray(28)
             byteArrayOf(4, 0, 4, 0, 0x58, 0, 1, 0).copyInto(malformed)
             malformed[26] = 2
-            fixture.callback.get()!!.invoke(fixture.socket, malformed, fixture.time.get())
+            fixture.callback.get()!!.invoke(fixture.socket, malformed, fixture.nowNs())
             assertNull(fixture.microphone.receivedFrameFloor(sink))
             fixture.awaitFinished()
             assertEquals(MicrophonePhase.ERROR, fixture.microphone.state.value.phase)

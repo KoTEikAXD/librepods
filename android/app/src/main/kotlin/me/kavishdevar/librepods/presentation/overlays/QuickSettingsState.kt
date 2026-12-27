@@ -56,12 +56,11 @@ internal fun nativeQuickSettings(metadata: AppleMetadata, state: AppleState, set
         loudSupported, loudSupported && idle && !ordinaryBusy && loudSoundWritable && state.loudSoundReductionReadStatus == SettingsReadStatus.AVAILABLE && pending.isEmpty(), QuickSetting.LOUD_SOUND_REDUCTION in pending,
         state.loudSoundReductionReadStatus == SettingsReadStatus.READING)
     val spatialSupported = knownModel && spatial?.spatialSupported == true
-    val trackingSupported = knownModel &&
-        spatial?.let { it.calibrated || it.enabled == true } == true
-    val audioBusy = spatial?.let { it.busy || it.spatialBusy } == true
+    val trackingSupported = metadata.model == AirPodsModel.AIRPODS_PRO_3 && spatial?.showTrackingControl == true
+    val audioBusy = spatial?.audioBusy == true
     val spatialRecovery = spatialSupported && spatial?.spatialEnabled == null &&
         (spatial?.spatialAvailable == true || spatial?.desiredSpatialEnabled != null)
-    val trackingRecovery = trackingSupported && spatial?.enabled == null && spatial?.desiredTrackingEnabled != null
+    val trackingRecovery = trackingSupported && spatial.trackingRecoveryOff
     fun ordinary(setting: QuickSetting, supported: Boolean): QuickSettingState {
         val id = checkNotNull(setting.control)
         val reported = id.decodeBoolean(state.controlStates[id]?.takeIf { id in state.liveControlReports })
@@ -74,15 +73,15 @@ internal fun nativeQuickSettings(metadata: AppleMetadata, state: AppleState, set
     val canReadProfile = profileAvailable && hearingAidSettingsWritable(state.hearingAidData) &&
         parseTransparencySettingsResponse(state.transparencyData)?.enabled == false
     fun hearing(setting: QuickSetting, mode: HearingMode): QuickSettingState {
-        val reported = if (mode == HearingMode.HEARING_AID) state.hearingModes.hearingAidEnabled else state.hearingModes.mediaAssistEnabled
+        val selected = if (mode == HearingMode.HEARING_AID) state.hearingModes.hearingAidSelected else state.hearingModes.mediaAssistSelected
         val supported = BaseCapability.HEARING_AID in capabilities &&
-            (protectedSettingsSupported || reported == true || state.hearingModes.uncertain == mode)
+            (protectedSettingsSupported || selected == true || state.hearingModes.uncertain == mode)
         val canChange = supported && idle && !ordinaryBusy && pending.isEmpty()
         if (state.hearingModes.uncertain == mode) return QuickSettingState(setting, null, supported,
             canChange && state.hearingModeRequestAllowed(false) && state.hearingModes.canChange(mode, false),
             pending = state.hearingModes.pending == mode || setting in pending, recoveryOff = true)
-        return QuickSettingState(setting, reported, supported, canChange && reported != null && state.hearingModeRequestAllowed(!reported) &&
-            state.hearingModes.canChange(mode, !reported) && (reported || canReadProfile),
+        return QuickSettingState(setting, selected, supported, canChange && selected != null && state.hearingModeRequestAllowed(!selected) &&
+            state.hearingModes.canChange(mode, !selected) && (selected || canReadProfile),
             state.hearingModes.pending == mode || setting in pending)
     }
     return listOf(ordinary(QuickSetting.CONVERSATION_AWARENESS, BaseCapability.CONVERSATION_AWARENESS in capabilities),

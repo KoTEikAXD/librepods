@@ -39,12 +39,11 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.devices.listeningMode
-import me.kavishdevar.librepods.core.devices.AirPodsSpecs
 import me.kavishdevar.librepods.core.devices.AppleDevice
-import me.kavishdevar.librepods.core.devices.BaseCapability
 import me.kavishdevar.librepods.core.devices.ConnectionState
 import me.kavishdevar.librepods.core.devices.NoiseControlMode
 import me.kavishdevar.librepods.presentation.overlays.ListeningModeDialog
+import me.kavishdevar.librepods.presentation.overlays.supportsListening
 
 class AirPodsQSService : TileService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -191,7 +190,7 @@ class AirPodsQSService : TileService() {
     }
 
     private fun canControl(device: AppleDevice): Boolean = device.connectionState.value == ConnectionState.CONNECTED &&
-        BaseCapability.LISTENING_MODE in AirPodsSpecs.getSpec(device.metadata.value.model).baseCapabilities
+        supportsListening(device.metadata.value)
 
     override fun onClick() {
         super.onClick()
@@ -257,7 +256,7 @@ class AirPodsQSService : TileService() {
             val pods = source?.devices?.value?.values?.filterIsInstance<AppleDevice>().orEmpty()
             val states = pods.joinToString { pod ->
                 "${pod.connectionState.value}/${pod.metadata.value.model}/supported=" +
-                    (BaseCapability.LISTENING_MODE in AirPodsSpecs.getSpec(pod.metadata.value.model).baseCapabilities)
+                    supportsListening(pod.metadata.value)
             }
             Log.d("AirPodsQSService", "Tile available=$available bound=$bound service=${source != null} devices=${pods.size} states=[$states]")
         }

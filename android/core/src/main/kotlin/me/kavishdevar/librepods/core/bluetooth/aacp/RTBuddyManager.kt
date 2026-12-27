@@ -78,6 +78,7 @@ internal class RTBuddyManager(
     private var motionSince = 0L
     private var lastMotion = 0L
     private var lastHeartNanos = 0L
+    private var heartStartedNanos = 0L
     private var heartJob: Job? = null
     private var heartEpoch = 0L
     private val route = StemRoute(::now, ::stopStemProbe)
@@ -163,7 +164,7 @@ internal class RTBuddyManager(
         syncStemPrimary()
         val owner = catalogPrimary
         if (suspended || owner.switching || owner.inCase || owner !== primary) return null
-        return stems.spl.snapshot(owner, now())
+        return stems.spl.snapshot(owner, sourceClockNanos.asLong / 1_000_000L)
     }
 
     // An outstanding Stop can still own the address after the last viewer leaves.
@@ -186,6 +187,40 @@ internal class RTBuddyManager(
     }
 
     private var splOwner: SplNoise? = null
+
+    @Synchronized
+    internal fun listeningNoise(expected: SplNoise, sinceMs: Long): List<ListeningNoise> {
+        if (splOwner !== expected || currentSplNoise()?.sameProvider(expected) != true) return emptyList()
+        return stems.spl.listening?.snapshot(sinceMs, sourceClockNanos.asLong / 1_000_000L).orEmpty()
+    }
+
+    @Synchronized
+    internal fun listeningRoomValid(expected: SplNoise, fromMs: Long, throughMs: Long): Boolean {
+        if (splOwner !== expected || currentSplNoise()?.sameProvider(expected) != true) return false
+        return stems.spl.listening?.roomValid(fromMs, throughMs, sourceClockNanos.asLong / 1_000_000L) == true
+    }
+
+    // Test mode supplies SPL0. Keep it attached across UI changes without starting a host timer.
+    internal suspend fun withListeningNoise(block: suspend (SplNoise) -> Boolean): Boolean = stems.spl.observing(this) {
+        val expected = synchronized(this) {
+            val live = currentSplNoise() ?: return@observing false
+            if (splOwner != null || stems.host.run != null || !noiseReady(live)) return@observing false
+            stems.spl.resetAnalysis()
+            stems.spl.listening = ListeningNoiseHistory()
+            splOwner = live
+            live
+        }
+        try {
+            block(expected)
+        } finally {
+            synchronized(this) {
+                stems.spl.listening = null
+                if (primary.generation == expected.primaryGeneration &&
+                    stems.spl.generation == expected.providerGeneration) stems.spl.resetAnalysis()
+                splOwner = null
+            }
+        }
+    }
 
     // Private bench only. No GET exists for this timer. Never replace an observed stream,
     // never retry Start, and attempt Stop even when a write has an ambiguous result.
@@ -333,12 +368,14 @@ internal class RTBuddyManager(
             if (splOwner != null || !noiseReady(expected)) return NoiseCheck(NoisePhase.BUSY)
             splOwner = expected
             stems.spl.resetAnalysis()
+            stems.spl.measuringRoom = true
         }
         try {
             return SplWindow({ synchronized(this) { currentSplNoise() } }, { allowed() && noiseReady(expected) })
                 .measure(expected, heartbeat, progress)
         } finally {
             synchronized(this) {
+                stems.spl.measuringRoom = false
                 if (primary.generation == expected.primaryGeneration &&
                     stems.spl.generation == expected.providerGeneration) stems.spl.resetAnalysis()
                 splOwner = null
@@ -476,7 +513,7 @@ internal class RTBuddyManager(
             syncStemPrimary()
             if (catalogPrimary.catalogGeneration != generation) return
             stems.host.run?.noteFrame(frame.size, failed = false)
-            receiveStemPacket(data, packet.payload)
+            receiveStemPacket(data, packet.payload, readAtNanos)
             val batch = timed(MotionSourceTiming.Stage.PARSE) { reports.receive(data, legacyMotion()) }
             if (data.hasStartAck() || data.hasCommandAck() || data.hasServiceSettings())
                 sourceTiming?.motionControlReceived(data, reports.motionService, readAtNanos)
@@ -515,7 +552,8 @@ internal class RTBuddyManager(
                     sourceTiming?.motionPublished(motion.report, readAtNanos, sourceClockNanos.asLong, primary)
                 }
             }
-            if (heartWanted && batch.heartRate != null) {
+            val currentHeartReading = readAtNanos == 0L || readAtNanos >= heartStartedNanos
+            if (heartWanted && batch.heartRate != null && currentHeartReading) {
                 lastHeartNanos = sourceClockNanos.asLong
                 onHeartRateState(BuddyState.ACTIVE)
                 onHeartRate(batch.heartRate)
@@ -523,16 +561,21 @@ internal class RTBuddyManager(
         }
     }
 
-    private fun receiveStemPacket(data: SensorDataWX, payload: ByteArray) {
+    private fun receiveStemPacket(data: SensorDataWX, payload: ByteArray, readAtNanos: Long) {
         // Avoid resolving the device's firmware on every ordinary motion sample.
         val inputOrReply = data.hasCommand() || data.unknownFields.hasField(11)
         val watching = stems.observed && !suspended && !catalogPrimary.inCase && inputOrReply
         if (!catalogPrimary.switching) {
-            val noise = stems.spl.observed && !suspended && !catalogPrimary.inCase
+            val noiseTime = when {
+                !stems.spl.observed || suspended || catalogPrimary.inCase -> null
+                // Only the passive preview can use an untimed report.
+                readAtNanos == 0L && !stems.spl.checking -> sourceClockNanos.asLong / 1_000_000L
+                else -> readAtNanos / 1_000_000L
+            }
             stems.receive(
-                data, payload, if (watching || noise || stems.host.run != null) now() else 0L, watching && stemAllowed(),
+                data, payload, if (watching || stems.host.run != null) now() else 0L, watching && stemAllowed(),
                 gestureOwner = stemProbe.gestureOwner,
-                splAllowed = noise,
+                splReadAtMs = noiseTime,
             )
             if (stems.binding != null) route.refreshAfter = 0L
             // A catalog may span several envelopes. Discarded packets cannot satisfy startup.
@@ -642,7 +685,8 @@ internal class RTBuddyManager(
     @Synchronized
     fun setHeartRateEnabled(enabled: Boolean): Boolean {
         if (closed || !isCurrent()) return false
-        if (stems.host.run != null) return false
+        if (enabled == heartWanted) return true
+        if (enabled && stems.host.run != null) return false
         heartWanted = enabled
         heartJob?.cancel()
         heartJob = null
@@ -651,7 +695,7 @@ internal class RTBuddyManager(
             onHeartRateState(BuddyState.WAITING)
             if (!suspended) startHeartCampaign()
         } else {
-            stopHeartWire()
+            if (!suspended) stopHeartWire()
             onHeartRateState(BuddyState.INACTIVE)
         }
         return true
@@ -816,6 +860,7 @@ internal class RTBuddyManager(
 
     private fun startHeartCampaign() {
         val epoch = ++heartEpoch
+        heartStartedNanos = sourceClockNanos.asLong
         heartJob?.cancel()
         heartJob = scope.launch {
             fun wanted() =

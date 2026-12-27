@@ -236,6 +236,10 @@ class QuickSettingsStateTest {
         for (key in keys) assertFalse(disconnected.getValue(key).enabled)
         for (key in keys) assertFalse(controls(metadata = metadata.copy(model = AirPodsModel.UNKNOWN),
             spatial = available).getValue(key).supported)
+        val fixedOnly = controls(metadata = AppleMetadata(model = AirPodsModel.AIRPODS_PRO_2_USBC),
+            spatial = available.copy(enabled = true))
+        assertTrue(fixedOnly.getValue(QuickSetting.SPATIAL_AUDIO).enabled)
+        assertFalse(fixedOnly.getValue(QuickSetting.HEAD_TRACKING).supported)
         assertFalse(controls(spatial = available.copy(calibrated = false)).getValue(QuickSetting.HEAD_TRACKING).supported)
         assertFalse(controls(spatial = available.copy(available = false)).getValue(QuickSetting.HEAD_TRACKING).enabled)
     }
@@ -251,6 +255,11 @@ class QuickSettingsStateTest {
         val loading = controls(spatial = NativeHeadTrackingState(spatialEnabled = true, spatialAvailable = true))
         assertFalse("Android readback alone cannot claim combined renderer support",
             loading.getValue(QuickSetting.SPATIAL_AUDIO).supported)
+        val uncalibrated = uncertain.copy(calibrated = false)
+        assertFalse(controls(spatial = uncalibrated).getValue(QuickSetting.HEAD_TRACKING).supported)
+        val savedOn = controls(spatial = uncalibrated.copy(desiredTrackingEnabled = true)).getValue(QuickSetting.HEAD_TRACKING)
+        assertTrue(savedOn.enabled && savedOn.recoveryOff)
+        assertNull(savedOn.checked)
     }
 
     @Test fun clinicalModesRequireExistingFittingAndInactiveCustomTransparencyToEnableButCanTurnOffWithoutThem() {
@@ -360,6 +369,18 @@ class QuickSettingsStateTest {
             assertTrue(value.recoveryOff)
             assertTrue(value.enabled)
         }
+    }
+
+    @Test fun completedSilentHearingAidWriteUpdatesOnlyItsSelectionAndPreservesEditGuards() {
+        val before = fittedState()
+        val state = before.copy(hearingModes = before.hearingModes.withRequestState(null, null, hearingAidRequested = true))
+        val tile = controls(state, profile = true).getValue(QuickSetting.HEARING_AID)
+        assertEquals(true, tile.checked)
+        assertTrue(tile.enabled)
+        assertFalse(tile.pending)
+        assertFalse(tile.recoveryOff)
+        assertFalse(controls(state, profile = true).getValue(QuickSetting.MEDIA_ASSIST).enabled)
+        assertFalse(controls(state.copy(hearingRestoreUnconfirmed = true), profile = true).getValue(QuickSetting.HEARING_AID).enabled)
     }
 
     @Test fun retainedPresentationCannotBringBackAControlWhoseSupportWasRemoved() {

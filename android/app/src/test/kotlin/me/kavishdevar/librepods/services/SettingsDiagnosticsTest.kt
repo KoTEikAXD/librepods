@@ -52,6 +52,8 @@ class SettingsDiagnosticsTest {
             savedUnconfirmedChoices = mapOf("desired_ear_detection" to "off"))))
         `when`(device.macAddress).thenReturn(MacAddress("AA:BB:CC:DD:EE:FF"))
         `when`(device.connectionState).thenReturn(MutableStateFlow(ConnectionState.CONNECTED))
+        `when`(device.stemGestureControlState).thenReturn(MutableStateFlow(StemGestureControlState(
+            session = 42, requestedMask = 4, eligible = true, requestedButtonSend = false)))
         `when`(device.metadata).thenReturn(MutableStateFlow(AppleMetadata(name = "PRIVATE_AIRPODS_NAME")))
         `when`(device.aacp).thenReturn(aacp)
         `when`(device.settingsSocketReady).thenReturn(true)
@@ -69,6 +71,8 @@ class SettingsDiagnosticsTest {
         assertTrue(output.startsWith("settings devices=1"))
         assertTrue(output.contains("connection=CONNECTED session=42 audio_socket_ready=true settings_socket_ready=true"))
         assertTrue(output.contains("settings_operation_pending=true"))
+        assertTrue(output.contains("settings_stems device_index=0 hosts=0 source=NONE unresolved_pair=false live_owns=unknown " +
+            "permitted=true generation=0 eligible=on requested_mask=4 requested_button_send=off recent_presses=0"))
         assertTrue(output.contains("control=CONVERSATION_DETECT_CONFIG received=on live_report=true requested=unknown preferred=on"))
         assertTrue(output.contains("control=ADAPTIVE_VOLUME_CONFIG received=off live_report=false requested=on preferred=on"))
         assertTrue(output.contains("control=EAR_DETECTION_CONFIG received=on live_report=false requested=unknown preferred=off"))
@@ -85,6 +89,13 @@ class SettingsDiagnosticsTest {
         assertTrue(mockingDetails(aacp).invocations.all {
             it.method.name in setOf("captureAudioSocket", "isMicrophoneRequested", "getChargeToFullRequest") })
         verify(device, never()).metadata
+    }
+
+    @Test fun stemDiagnosticsDoNotReportARequestedMaskFromARetiredOwner() {
+        `when`(device.stemGestureControlState).thenReturn(MutableStateFlow(StemGestureControlState(
+            session = 42, ownerGeneration = 1, requestedMask = 4, eligible = true, requestedButtonSend = false)))
+        val line = dump("--settings").lineSequence().single { it.startsWith("settings_stems ") }
+        assertTrue(line.contains("generation=0 eligible=unknown requested_mask=unknown requested_button_send=unknown"))
     }
 
     @Test fun routeDiagnosticsUseTheSharedMediaBridgeWithoutAnExperimentalAudioController() {

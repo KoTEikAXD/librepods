@@ -14,6 +14,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,7 +46,10 @@ import me.kavishdevar.librepods.LibrePodsApplication
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.bluetooth.MacAddress
 import me.kavishdevar.librepods.database.widget.WidgetConfigEntity
+import me.kavishdevar.librepods.core.devices.AppleDevice
+import me.kavishdevar.librepods.core.devices.AppleMetadata
 import me.kavishdevar.librepods.core.devices.Device
+import me.kavishdevar.librepods.presentation.overlays.supportsListening
 import me.kavishdevar.librepods.presentation.components.primitives.StyledButton
 import me.kavishdevar.librepods.presentation.components.primitives.StyledList
 import me.kavishdevar.librepods.presentation.components.primitives.styledListItem
@@ -65,13 +70,11 @@ class NoiseControlWidgetConfigurationActivity: ComponentActivity() {
 
     private val serviceConnection = object: ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            service = (binder as LibrePodsService.LocalBinder).getService()
-            bound = true
+            service = (binder as? LibrePodsService.LocalBinder)?.getService()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
             service = null
-            bound = false
         }
     }
 
@@ -81,16 +84,15 @@ class NoiseControlWidgetConfigurationActivity: ComponentActivity() {
     val widgetConfigRepository by lazy { (application as LibrePodsApplication).widgetConfigRepository }
 
     override fun onStart() {
-        Intent(this, LibrePodsService::class.java).also { intent ->
-            bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
-        }
         super.onStart()
+        bound = bindService(Intent(this, LibrePodsService::class.java), serviceConnection, Context.BIND_AUTO_CREATE)
     }
 
     override fun onStop() {
         if (bound) {
             unbindService(serviceConnection)
             bound = false
+            service = null
         }
         super.onStop()
     }
@@ -105,7 +107,7 @@ class NoiseControlWidgetConfigurationActivity: ComponentActivity() {
             AppWidgetManager.INVALID_APPWIDGET_ID
         )
 
-        if (appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID) {
+        if (appWidgetId <= AppWidgetManager.INVALID_APPWIDGET_ID) {
             finish()
             return
         }
@@ -126,15 +128,18 @@ class NoiseControlWidgetConfigurationActivity: ComponentActivity() {
                 Column(
                     verticalArrangement = Arrangement.spacedBy(16.dp)
                 ) {
-                    service?.let {
-                        val devices by it.devices.collectAsState()
+                    service?.let { activeService ->
+                        val devices by activeService.devices.collectAsState()
 
                         val widgetConfigs by widgetConfigRepository.widgetConfigs.collectAsState()
 
                         val widgetConfig = widgetConfigs.find { config -> config.appWidgetId == appWidgetId }
                         var selectedAddress by rememberSaveable { mutableStateOf<String?>(null) }
                         var saving by remember { mutableStateOf(false) }
-                        val pickedDevice = selectedAddress?.let(::MacAddress) ?: widgetConfig?.macAddress
+                        val address = selectedAddress?.let(::MacAddress) ?: widgetConfig?.macAddress
+                        val selected = address?.let { devices[it] as? AppleDevice }
+                        val pickedDevice = if (selected != null && supportsListening(selected.metadata.collectAsState().value))
+                            address else null
 
                         WidgetDevicePickerContent(
                             devices = devices,
@@ -148,15 +153,7 @@ class NoiseControlWidgetConfigurationActivity: ComponentActivity() {
                                     saving = true
                                     lifecycleScope.launch {
                                         try {
-                                            widgetConfigRepository.setWidgetConfig(WidgetConfigEntity(appWidgetId, pickedDevice))
-                                            setResult(RESULT_OK, publishNoiseControlWidget(this@NoiseControlWidgetConfigurationActivity, appWidgetId))
-                                            finish()
-                                        } catch (cancelled: CancellationException) {
-                                            throw cancelled
-                                        } catch (failure: Exception) {
-                                            Log.w("WidgetConfiguration", "Could not save widget target", failure)
-                                            Toast.makeText(this@NoiseControlWidgetConfigurationActivity,
-                                                "Could not save the widget. Please try again.", Toast.LENGTH_LONG).show()
+                                            saveWidgetTarget(pickedDevice)
                                         } finally {
                                             saving = false
                                         }
@@ -178,6 +175,19 @@ class NoiseControlWidgetConfigurationActivity: ComponentActivity() {
             }
         }
     }
+
+    private suspend fun saveWidgetTarget(address: MacAddress) {
+        try {
+            widgetConfigRepository.setWidgetConfig(WidgetConfigEntity(appWidgetId, address))
+            setResult(RESULT_OK, publishNoiseControlWidget(this, appWidgetId))
+            finish()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            Log.w("WidgetConfiguration", "Could not save widget target", failure)
+            Toast.makeText(this, "Could not save the widget. Please try again.", Toast.LENGTH_LONG).show()
+        }
+    }
 }
 
 @Composable
@@ -197,12 +207,13 @@ private fun WidgetDevicePickerContent(
             verticalArrangement = Arrangement.spacedBy(16.dp),
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp)
         ) {
             Spacer(modifier = Modifier.size(topPadding))
             if (devices.isEmpty()) {
                 Text(
-                    text = "No devices found. Please ensure a compatible device is paired with your phone and try again.",
+                    text = stringResource(R.string.device_list_empty_title),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface
                 )
@@ -211,18 +222,20 @@ private fun WidgetDevicePickerContent(
                     onClick = onCancelClicked
                 ) {
                     Text(
-                        text = "Cancel",
+                        text = stringResource(R.string.cancel),
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }
             } else {
                 StyledList(title = stringResource(R.string.devices)) {
                     devices.forEach { device ->
-                        val metadata by device.value.metadata.collectAsState()
+                        val metadata = device.value.metadata.collectAsState().value
+                        val supported = metadata is AppleMetadata && supportsListening(metadata)
 
                         styledListItem(
                             contentText = metadata.name,
-                            supportingText = device.key.value,
+                            supportingText = if (supported) device.key.value else stringResource(R.string.not_supported),
+                            enabled = supported && !saving,
                             leadingContent = {
                                 Box(
                                     modifier = Modifier
@@ -255,7 +268,7 @@ private fun WidgetDevicePickerContent(
                     enabled = pickedDevice != null && devices.containsKey(pickedDevice) && !saving
                 ) {
                     Text(
-                        text = "Done",
+                        text = stringResource(android.R.string.ok),
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }

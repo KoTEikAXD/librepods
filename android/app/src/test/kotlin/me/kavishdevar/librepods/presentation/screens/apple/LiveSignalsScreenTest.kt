@@ -103,6 +103,41 @@ class LiveSignalsScreenTest {
         label(R.string.noise_start).assertIsNotEnabled()
     }
 
+    @Test fun roomCheckSuccessBelongsToTheMeasuredProviderAndVerifiedCleanup() {
+        val ctx = RuntimeEnvironment.getApplication()
+        val source = SplNoise(service = 18, primaryRole = 1, providerGeneration = 3)
+        val sensor = mutableStateOf(source)
+        val complete = NoiseCheck(NoisePhase.DONE, varied = true, profileMatches = true,
+            mode = SilentModeResult.RESTORED, finalRoom = RoomLevel.LOW)
+        val check = mutableStateOf(complete)
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Apple) {
+                NoiseCard(sensor.value, check.value, false, source) {}
+            }
+        }
+        val room = ctx.getString(R.string.noise_final, ctx.getString(R.string.noise_low))
+        label(R.string.noise_profile_ok).assertIsDisplayed()
+        label(R.string.noise_done).assertIsDisplayed()
+        compose.onNodeWithText(room).assertIsDisplayed()
+        check.value = complete.copy(finalRoom = null)
+        label(R.string.noise_done).assertDoesNotExist()
+        compose.onNodeWithText(room).assertDoesNotExist()
+        check.value = complete.copy(mode = SilentModeResult.UNCONFIRMED)
+        label(R.string.noise_mode_unknown).assertIsDisplayed()
+        label(R.string.noise_profile_ok).assertDoesNotExist()
+        check.value = complete.copy(profileMatches = null)
+        label(R.string.noise_profile_ok).assertDoesNotExist()
+        compose.onNodeWithText(room).assertDoesNotExist()
+        check.value = complete
+        sensor.value = source.copy(providerGeneration = 4)
+        label(R.string.noise_done).assertDoesNotExist()
+        label(R.string.noise_profile_ok).assertDoesNotExist()
+        compose.onNodeWithText(room).assertDoesNotExist()
+        check.value = complete.copy(profileMatches = false)
+        label(R.string.noise_profile_diff).assertIsDisplayed()
+        label(R.string.noise_start).assertIsNotEnabled()
+    }
+
     @Test fun roomFeedbackWarmsRecoversAndDropsStaleReadings() {
         val ctx = RuntimeEnvironment.getApplication()
         val sample = SplNoise(service = 18, primaryRole = 1, received = 55, ageMs = 0,

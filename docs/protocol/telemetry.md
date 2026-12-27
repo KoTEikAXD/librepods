@@ -53,7 +53,7 @@ produced two such reports during clean stereo AAC-ELD playback at 48 kHz.
 Game Mode was reported by the listener. Both reports used stream 2 and
 codec 3. All five timing correction bins were zero in both reports.
 
-| Game Mode | Start to Suspend | Android playing interval | Offer after stop | Raw duration | Silent packets |
+| Game Mode | Start to Suspend | Android playing interval | Offer after stop | Raw duration | Low audio count |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Off | 76.086 s | 76.079 s | 256 ms | 77 | 603 |
 | On | 46.460 s | 46.451 s | 248 ms | 47 | 609 |
@@ -98,6 +98,22 @@ can reuse the first positions. Version 2 removes the unconditional PLC and
 GAP labels. See the [timing replay](../airpods-pro3-9b47/audio-transport.md#receiver-timing-replay)
 for the restricted interpretation of `0x73`.
 
+### Low and high audio counts
+
+The export keeps the names `silentPackets` and `loudPackets` for the
+little-endian 32-bit counters at `0x7d` and `0x81`. On the 9B47 `dwn0` path,
+the audio processor checks a value for each block when counting is enabled.
+It adds one to the low count for values at or below `0.00001` and one to
+the high count for values at or above `1.0` (both single precision).
+The firmware image omits the routine that computes this value. Its
+physical meaning and the number of blocks per packet remain unknown.
+
+AirPods can reset both counts or round each value of 10 or more down
+to a multiple of ten. For example, 19 can become 10 without a counter
+wrap. A report alone cannot establish packet loss, silence or clipping.
+The processing and rounding paths are at file offsets `0x8dc68` and
+`0x8d958` in the 9B47 SBD1 image.
+
 ### In-case self-check
 
 With diagnostic capture enabled, look under **Sound → In-case self-check**
@@ -119,10 +135,10 @@ two arrays comes from the Pro 3 DSP and controller.
 | --- | --- | --- |
 | `0x55` | u8 | Mixed tone code. Different input powers and distortion can produce the same code. |
 | `0x8c` | u8 | Raw self-check state. No pass or fail label. |
-| `0x2df` | 8 × u16 LE | Frequency ratio × 1000 in [generator order](hearing.md#internal-tone-measurements-on-pro-3) |
+| `0x2df` | 8 × u16 LE | Frequency ratio × 1000 in [generator order](../research/hearing.md#internal-tone-measurements-on-pro-3) |
 | `0x2ef` | 8 × u16 LE | Raw distortion in the same order |
 
-For Pro 3 on 9B47 the [speaker classifier](hearing.md#speaker-and-vent-checks-on-pro-3)
+For Pro 3 on 9B47 the [speaker classifier](../research/hearing.md#speaker-and-vent-checks-on-pro-3)
 also writes its numeric code at `0x5b` and its separate decision at `0x63`.
 Starting at `0x9c`, three 193-byte blocks follow microphone selector order
 0, 1, 2. Each contains 192 truncated magnitude values and the first phase
@@ -248,44 +264,15 @@ precision requests. Android ranging interoperability remains unverified.
 Device identifiers are excluded from these summaries. Raw asset exports
 can still include them.
 
-### What Bluetooth discovery can establish
-
-The eight inspected 9B47 headphone packages declare five characteristics
-under service `0xFD44`. On Pro 3 the startup registration path gives each
-one [properties](https://developer.android.com/reference/android/bluetooth/BluetoothGattCharacteristic)
-`0x28` (write and indicate). None has the ordinary read bit. Discovery
-alone gives no pairing result. A reply to a request would need separate
-validation. These declarations describe the headphones, and say nothing
-about which services the case exposes on a live connection.
-
-### Case ranging on Android
-
-The Pro 3 case's 9B47 controller accepts channels 5 and 9 with preamble
-indexes 9 through 12. Its first and later preambles can match, so the
-single index in [Android's complex channel](https://developer.android.com/reference/android/ranging/uwb/UwbComplexChannel)
-can describe that subset. Check [runtime capabilities](https://developer.android.com/reference/android/ranging/uwb/UwbRangingCapabilities)
-before assuming a phone supports a particular combination.
-
-The ordinary case path checks for a target at least four Bluetooth
-connection events ahead. Zero still arms that check. Its scheduler
-then backs up by enough whole events to cover 90 ms. At a 7.5 ms interval
-it subtracts 12 events, so passing the first check alone can leave a
-callback in the past. This lead time says nothing about ranging latency.
-
-In an offline replay the case prepared a 23-byte opening frame with
-a sequence number, a short source address and no information elements.
-The [public Android 13 FiRa receiver](<https://android.googlesource.com/kernel/google-modules/uwb/+/d030aa0d4a7f0f3b31b0d2801ada36a69d438ae5/mac/fira_frame.c#362>)
-requires the opposite choices on all three fields. This header would
-fail its check if transmitted unchanged. The final radio frame and
-the current Pixel receiver still need independent verification.
-Earlier ranging counts cannot establish a working session.
+The [Bluetooth discovery and ranging analysis](../research/find-my.md#what-bluetooth-discovery-can-establish)
+explains why a phone with ultra-wideband hardware can still lack case ranging.
 
 ### Matching components
 
 The 9B47 case controllers packaged with AirPods 4 ANC, AirPods 5 Wireless,
 both Pro 2 variants and Pro 3 address left and right in slots 0 and 1.
 Routing uses 2 and 1 respectively. For Pro 3 on 9B47, the separate
-[Find My group listing](find-my.md#how-the-iphone-identifies-each-part)
+[Find My group listing](../research/find-my.md#how-the-iphone-identifies-each-part)
 explicitly assigns 0 to left, 1 to right and 2 to the case. Match a member
 by its serial when comparing reports. The shared telemetry format alone
 cannot establish the Find My layout for other models. The Android decoder

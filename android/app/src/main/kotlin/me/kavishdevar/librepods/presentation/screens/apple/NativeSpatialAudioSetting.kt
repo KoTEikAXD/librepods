@@ -92,14 +92,14 @@ private fun NativeSpatialAudioRow(viewModel: AppleViewModel, index: Int, count: 
         headTracking.spatialAvailable || headTracking.spatialEnabled == true ||
             headTracking.spatialEnabled == null && headTracking.desiredSpatialEnabled != null,
         headTracking.reason) else if (rootReady && (controller == null || headTracking.reason != "loading"))
-        FixedSpatialState(null, false, "unavailable") else null
-    SpatialAudioSettingContent(snapshot, connected, rootReady, headTracking.busy || headTracking.spatialBusy,
+        FixedSpatialState(null, false, headTracking.reason) else null
+    SpatialAudioSettingContent(snapshot, connected, rootReady, headTracking.audioBusy,
         index = index, count = count,
         requestRoot = { access?.requestPermission() },
         openSystemSettings = { context.startActivity(Intent(Settings.ACTION_SOUND_SETTINGS)) },
         change = { enabled ->
-            if (!headTracking.busy && !headTracking.spatialBusy && snapshot?.writable == true && current() &&
-                (headTracking.spatialEnabled != null || !enabled)) controller?.setSpatialEnabled(enabled)
+            val canChange = !headTracking.audioBusy && snapshot?.writable == true && current()
+            if (canChange && (headTracking.spatialEnabled != null || !enabled)) controller?.setSpatialEnabled(enabled)
         })
 }
 

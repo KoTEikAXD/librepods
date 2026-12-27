@@ -285,7 +285,9 @@ private fun NearbyReadings(model: AirPodsModel, signals: Flow<NearbySignal?>, ac
     }
     if (access == SignalAccess.PAIR) SignalMeter(R.string.find_airpods_pair_signal, spec.primaryImageRes, pair, pairAge)
     if (caseImage != null && setupAge != null) {
-        if (setup?.kind == SignalKind.MULTIPLE_CASES) {
+        val conflict = setup?.takeIf { it.kind == SignalKind.MULTIPLE_CASES }
+            ?.let { it.copy(observedNanos = it.otherCaseNanos ?: it.observedNanos) }
+        if (readingAge(conflict) != null) {
             Text(stringResource(R.string.find_airpods_multiple_cases), style = MaterialTheme.typography.titleSmall)
             Hint(R.string.find_airpods_multiple_detail)
         } else {

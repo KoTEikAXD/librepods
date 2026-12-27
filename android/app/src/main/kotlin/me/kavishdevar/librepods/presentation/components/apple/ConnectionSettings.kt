@@ -34,8 +34,9 @@ fun connectionSettingsSection(
     pauseWhenRemoved: Boolean,
     onPauseWhenRemovedChanged: (Boolean) -> Unit,
     additionalControls: StyledListSection? = null,
+    knownModel: Boolean = true,
 ): StyledListSection = styledListSection(key = "connection", title = stringResource(R.string.airpods_connection_settings)) {
-    KeyedRow("ear-detection", "toggle") {
+    if (knownModel) KeyedRow("ear-detection", "toggle") {
         styledToggle(
             label = stringResource(R.string.ear_detection),
             checked = automaticEarDetectionEnabled,
@@ -54,7 +55,7 @@ fun connectionSettingsSection(
         )
     }
 
-    KeyedRow("automatic-connection", "toggle") {
+    if (knownModel) KeyedRow("automatic-connection", "toggle") {
         styledToggle(
             label = stringResource(R.string.automatically_connect),
             description = stringResource(R.string.automatically_connect_description),

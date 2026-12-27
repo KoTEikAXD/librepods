@@ -143,7 +143,7 @@ class IslandListeningModeTest {
     }
 
     @Test fun restorationAfterAnyTerminalOrIdleIsSilentOnlyOnce() {
-        for (terminal in listOf(0, 4, 6, 7, 8, 9)) {
+        for (terminal in listOf(0, 4, 6, 7, 8, 9, 10)) {
             val reports = Reports()
             assertNull(reports.report(2))
             assertNull(reports.report(3, stage = 1))
@@ -257,7 +257,7 @@ class IslandListeningModeTest {
     }
 
     @Test fun aCompletedSpeechBurstDuringTheEntryDelayStillSuppressesItsTemporaryModeAndRestoration() {
-        for (terminal in listOf(0, 4, 6, 7, 8, 9)) {
+        for (terminal in listOf(0, 4, 6, 7, 8, 9, 10)) {
             val reports = Reports()
             assertNull(reports.report(2))
             // The caller's 150 ms grace outlasted the entire 1 -> terminal burst.

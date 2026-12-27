@@ -1,5 +1,7 @@
 package me.kavishdevar.librepods.presentation.navigation
 
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
@@ -19,6 +21,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.input.pointer.util.addPointerInputChange
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.navigation3.runtime.NavEntry
 import androidx.navigation3.ui.NavDisplay
@@ -28,6 +31,13 @@ import androidx.navigationevent.NavigationEventDispatcher
 import androidx.navigationevent.NavigationEventTransitionState
 import androidx.navigationevent.compose.LocalNavigationEventDispatcherOwner
 import kotlin.math.abs
+
+// Keep page and parallax on the same clock. Compose scales timed transitions with
+// the system animator setting. Predictive back already supplies eased progress.
+private val pageEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
+private val push = tween<IntOffset>(190, easing = pageEasing)
+private val pop = tween<IntOffset>(160, easing = pageEasing)
+private val drag = tween<IntOffset>(160, easing = LinearEasing)
 
 /**
  * A single Navigation3 transition owns every page, including header, system and edge-swipe back.
@@ -44,23 +54,25 @@ internal fun <T : Any> SwipeBackNavDisplay(
     val stack = backStack.toList()
     val dispatcher = checkNotNull(LocalNavigationEventDispatcherOwner.current).navigationEventDispatcher
     val edgeInput = remember(dispatcher) { EdgeBackInput(dispatcher) }
-    DisposableEffect(edgeInput) {
+    val canSwipe = swipeEnabled && stack.size > 1
+    if (canSwipe) DisposableEffect(edgeInput) {
         edgeInput.attach()
         onDispose { edgeInput.detach() }
     }
 
+    val host = modifier.fillMaxSize().clipToBounds()
     Box(
-        modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer).clipToBounds()
-            .pointerInput(swipeEnabled, stack, edgeInput) {
-                if (!swipeEnabled || stack.size <= 1) return@pointerInput
+        if (!canSwipe) host else host
+            .pointerInput(stack, edgeInput) {
                 val edgeWidth = 24.dp.toPx()
-                val width = size.width.toFloat().coerceAtLeast(1f)
+                val velocityTracker = VelocityTracker()
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     // Child controls retain their gestures. This is only the app's left-edge gesture;
                     // Android's own predictive back reaches the same Navigation3 handler directly.
                     if (down.isConsumed || down.position.x !in 0f..edgeWidth) return@awaitEachGesture
-                    val velocityTracker = VelocityTracker()
+                    val width = size.width.toFloat().coerceAtLeast(1f)
+                    velocityTracker.resetTracking()
                     velocityTracker.addPointerInputChange(down)
                     var dragging = false
                     var offset = 0f
@@ -121,22 +133,23 @@ internal fun <T : Any> SwipeBackNavDisplay(
             entryProvider = { key ->
                 val entry = entryProvider(key)
                 NavEntry(key = key, contentKey = entry.contentKey, metadata = entry.metadata) {
-                    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer)) {
+                    // Keep the destination's draw commands in its own layer as the page moves.
+                    Box(Modifier.fillMaxSize().clipToBounds().background(MaterialTheme.colorScheme.surfaceContainer)) {
                         entry.Content()
                     }
                 }
             },
             transitionSpec = {
-                slideInHorizontally(tween(220), initialOffsetX = { width -> width }) togetherWith
-                    slideOutHorizontally(tween(220), targetOffsetX = { width -> -width / 3 })
+                slideInHorizontally(push, initialOffsetX = { width -> width }) togetherWith
+                    slideOutHorizontally(push, targetOffsetX = { width -> -width / 3 })
             },
             popTransitionSpec = {
-                slideInHorizontally(tween(180), initialOffsetX = { width -> -width / 3 }) togetherWith
-                    slideOutHorizontally(tween(180), targetOffsetX = { width -> width })
+                slideInHorizontally(pop, initialOffsetX = { width -> -width / 3 }) togetherWith
+                    slideOutHorizontally(pop, targetOffsetX = { width -> width })
             },
             predictivePopTransitionSpec = {
-                slideInHorizontally(tween(180), initialOffsetX = { width -> -width / 3 }) togetherWith
-                    slideOutHorizontally(tween(180), targetOffsetX = { width -> width })
+                slideInHorizontally(drag, initialOffsetX = { width -> -width / 3 }) togetherWith
+                    slideOutHorizontally(drag, targetOffsetX = { width -> width })
             },
         )
     }

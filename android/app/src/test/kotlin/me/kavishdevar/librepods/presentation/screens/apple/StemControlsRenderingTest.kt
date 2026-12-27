@@ -18,18 +18,22 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.unit.Density
 import me.kavishdevar.librepods.core.data.StemAction
 import me.kavishdevar.librepods.core.data.StemCameraAction
 import me.kavishdevar.librepods.core.data.StemPressType
 import me.kavishdevar.librepods.core.data.StemSwipeAction
+import me.kavishdevar.librepods.core.devices.AirPodsModel
 import me.kavishdevar.librepods.core.devices.AppleSettings
 import me.kavishdevar.librepods.core.devices.StemAppRule
+import me.kavishdevar.librepods.core.devices.stemCapabilities
 import me.kavishdevar.librepods.presentation.design.DesignSystem
 import me.kavishdevar.librepods.presentation.design.LibrePodsTheme
 import me.kavishdevar.librepods.services.CameraShutterAdapters
@@ -52,7 +56,9 @@ class StemControlsRenderingTest {
     @get:Rule val compose = createComposeRule()
     private val rulePackage = "example.reader"
     private val ruleAppName = "Pocket Reader"
+    private val capabilities = AirPodsModel.AIRPODS_PRO_2_USBC.stemCapabilities
     private val settings = AppleSettings(leftTriplePressAction = StemAction.TOGGLE_CONVERSATION_AWARENESS,
+        rightDoublePressAction = StemAction.TOGGLE_HEARING_AID,
         cameraAction = StemCameraAction.SINGLE, cameraPackage = CameraShutterAdapters.PIXEL_CAMERA_PACKAGE,
         stemAppRules = mapOf(rulePackage to StemAppRule(swipeAction = StemSwipeAction.SCROLL_SCREEN)))
     private enum class Page { HUB, PRESS, CAMERA, APP_RULE, SWIPE }
@@ -66,7 +72,9 @@ class StemControlsRenderingTest {
         }
         compose.onNodeWithTag("stem-left-SINGLE_PRESS").assertIsDisplayed().assertIsEnabled()
         compose.onNodeWithText("Toggle Conversation Awareness").assertIsDisplayed()
+        compose.onNodeWithText("Toggle Hearing Aid").performScrollTo().assertIsDisplayed()
         compose.onNodeWithTag("stem-right-LONG_PRESS").performScrollTo().assertIsDisplayed()
+        compose.onNode(hasScrollToIndexAction()).performScrollToKey("actions")
         compose.onNodeWithTag("stem-camera-control").performScrollTo().assertIsDisplayed().assertIsEnabled()
         compose.onNodeWithText("Hang Up").performScrollTo().assertIsDisplayed().assertIsEnabled()
         compose.onNodeWithTag("stem-gesture-settings").performScrollTo().assertIsDisplayed().assertIsEnabled()
@@ -88,12 +96,13 @@ class StemControlsRenderingTest {
                         Page.HUB -> Hub { page.value = it }
                         Page.PRESS -> StemPressActionContent(settings, "left", StemPressType.TRIPLE_PRESS.name,
                             connected = true, writing = false, error = null, navigateBack = { page.value = Page.HUB },
-                            onAction = { writes += it.name }, supportsConversationAwareness = true)
+                            onAction = { writes += it.name }, capabilities = capabilities)
                         Page.CAMERA -> CameraControlContent(settings, connected = true, writing = false,
                             accessibilityAvailable = true, error = null, navigateBack = { page.value = Page.HUB },
                             onCameraAction = { writes += it.name }, onAccessibility = {})
                         Page.APP_RULE -> StemAppRuleContent(settings, rulePackage, ruleAppName,
                             connected = true, writing = false, supportsSwipeActions = true,
+                            capabilities = capabilities,
                             accessibilityAvailable = true, error = null, navigateBack = { page.value = Page.HUB },
                             onPress = { _, _ -> page.value = Page.PRESS }, onSwipe = { page.value = Page.SWIPE },
                             onAccessibility = {}, onRemove = { writes += "remove-rule" })
@@ -107,9 +116,12 @@ class StemControlsRenderingTest {
             }
         }
         compose.onNodeWithTag("stem-left-SINGLE_PRESS").assertIsDisplayed()
+        val hub = compose.onNode(hasScrollToIndexAction())
+        hub.performScrollToKey("gestures")
         compose.onNodeWithTag("stem-gesture-settings").performScrollTo().assertIsDisplayed()
         assertNoDiagnostics()
         // Bring the group into view first: a direct upward scroll can put the target beneath the toolbar.
+        hub.performScrollToKey("left")
         compose.onNodeWithTag("stem-left-SINGLE_PRESS").performScrollTo()
         val triplePress = compose.onNodeWithTag("stem-left-TRIPLE_PRESS").assertIsDisplayed().assertIsEnabled()
         val toolbarTextBottom = compose.onNodeWithText("Stem controls").fetchSemanticsNode().boundsInRoot.bottom
@@ -122,18 +134,22 @@ class StemControlsRenderingTest {
         assertTrue("The custom action stays within the narrow screen", bounds.left >= 0f && bounds.right <= 320f)
         assertTrue("The action keeps a full touch target at large text", bounds.height >= 48f)
         capture("material-triple-press-large")
+        compose.onNodeWithTag("stem-action-TOGGLE_HEARING_AID").performScrollTo().assertIsDisplayed().assertIsEnabled()
         compose.runOnIdle { page.value = Page.HUB }
+        hub.performScrollToKey("actions")
         compose.onNodeWithTag("stem-camera-control").performScrollTo().performClick()
         compose.onNodeWithText("Pixel Camera").assertIsDisplayed()
         compose.onNodeWithTag("camera-trigger-SINGLE").performScrollTo().assertIsDisplayed().assertIsSelected()
         compose.onNodeWithTag("camera-trigger-HOLD").performScrollTo().assertIsDisplayed().assertIsEnabled()
         assertNoDiagnostics()
         compose.runOnIdle { page.value = Page.HUB }
+        hub.performScrollToKey("actions")
         compose.onNodeWithTag("stem-app-rules").performScrollTo().performClick()
         compose.onNodeWithText(ruleAppName).assertIsDisplayed()
         compose.onNodeWithTag("stem-app-left-SINGLE_PRESS").assertIsDisplayed().assertIsEnabled()
         compose.onNodeWithText("Default · Toggle Conversation Awareness").performScrollTo().assertIsDisplayed()
         capture("material-app-rule-large")
+        compose.onNodeWithText("Default · Toggle Hearing Aid").performScrollTo().assertIsDisplayed()
         compose.onNodeWithTag("stem-app-right-TRIPLE_PRESS").performScrollTo().assertIsDisplayed().assertIsEnabled()
         compose.onNodeWithTag("stem-app-remove").performScrollTo().assertIsDisplayed().assertIsEnabled()
         compose.onNodeWithTag("stem-app-swipe").performScrollTo().performClick()
@@ -157,7 +173,7 @@ class StemControlsRenderingTest {
             navigateBack = {}, navigateToPressAction = { _, _ -> navigate(Page.PRESS) },
             navigateToLongPress = {}, navigateToCameraControl = { navigate(Page.CAMERA) },
             navigateToCallControl = {}, navigateToGestureSettings = { navigate(Page.HUB) },
-            supportsConversationAwareness = true, navigateToAppRules = { navigate(Page.APP_RULE) },
+            capabilities = capabilities, navigateToAppRules = { navigate(Page.APP_RULE) },
             navigateToSwipeAction = { navigate(Page.SWIPE) }, supportsSwipeActions = true)
     }
 

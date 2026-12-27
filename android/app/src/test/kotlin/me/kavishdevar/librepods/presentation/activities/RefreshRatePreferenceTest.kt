@@ -2,8 +2,6 @@ package me.kavishdevar.librepods.presentation.activities
 
 import android.app.Activity
 import android.app.Application
-import android.hardware.display.DisplayManager
-import android.view.Display
 import android.view.Window
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalView
@@ -22,27 +20,37 @@ import org.robolectric.annotation.LooperMode
 class RefreshRatePreferenceTest {
     @get:Rule val compose = createComposeRule()
 
-    @Test fun togglingPreferenceUpdatesTheWindowAndDisablingRestoresTheSystemChoice() {
-        val enabled = mutableStateOf(false)
+    @Test fun automaticallyRequestsTheFastestRateOnTheAttachedDisplay() {
+        val visible = mutableStateOf(true)
         lateinit var window: Window
         var highest = 0f
         compose.setContent {
             val activity = LocalView.current.context as Activity
             window = activity.window
-            highest = activity.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
-                .supportedModes.maxOf { it.refreshRate }
-            RefreshRatePreference(enabled.value)
+            highest = requireNotNull(LocalView.current.display).supportedRefreshRates.max()
+            if (visible.value) RequestHighestRefreshRate()
         }
-        compose.runOnIdle {
-            assertEquals(0f, window.attributes.preferredRefreshRate, 0.01f)
-            enabled.value = true
-        }
-        compose.waitForIdle()
         compose.runOnIdle {
             assertEquals(highest, window.attributes.preferredRefreshRate, 0.01f)
-            enabled.value = false
+            visible.value = false
         }
         compose.waitForIdle()
         compose.runOnIdle { assertEquals(0f, window.attributes.preferredRefreshRate, 0.01f) }
+    }
+
+    @Test fun leavingTheScreenRestoresThePreviousWindowPreference() {
+        val visible = mutableStateOf(false)
+        lateinit var window: Window
+        compose.setContent {
+            window = (LocalView.current.context as Activity).window
+            if (visible.value) RequestHighestRefreshRate()
+        }
+        compose.runOnIdle {
+            window.attributes = window.attributes.apply { preferredRefreshRate = 30f }
+            visible.value = true
+        }
+        compose.runOnIdle { visible.value = false }
+        compose.waitForIdle()
+        compose.runOnIdle { assertEquals(30f, window.attributes.preferredRefreshRate, 0.01f) }
     }
 }

@@ -455,16 +455,47 @@ class NearbyDeviceConnectionTest {
         } finally { released.countDown() }
     }
 
+    @Test fun aNewerDisconnectCancelsTheDelayedRetryEvenIfAndroidStillListsTheOutput() = runBlocking<Unit> {
+        connectionState.value = ConnectionState.DISCONNECTED
+        val released = CountDownLatch(1)
+        `when`(device.connect(anyCurrent(), anyPending())).thenAnswer {
+            it.getArgument<(BluetoothSocket) -> Unit>(1).invoke(socketMatcherFallback)
+            released.await(5, TimeUnit.SECONDS)
+            false
+        }
+        `when`(bridge.connectNativePlayback(anyString(), anyCurrent())).thenAnswer { publishOutput(); true }
+        try {
+            assertTrue(service.connectNearbyDevice(device))
+            (field("nearbyConnector").get(service) as NearbyConnector).retireIntent()
+        } finally { released.countDown() }
+        val jobs = (field("serviceScope").get(service) as CoroutineScope).coroutineContext[Job]!!.children
+        withTimeout(2_000) {
+            while (jobs.any()) { shadowOf(Looper.getMainLooper()).idle(); delay(1) }
+        }
+        assertTrue(service.isNearbyDeviceAudioConnected(device))
+        verify(device, never()).connect(anyCurrent())
+    }
+
     @Test fun aFailedEarlyControlConnectionCannotPreventSuccessfulNativePlayback() = runBlocking<Unit> {
         connectionState.value = ConnectionState.DISCONNECTED
         val attempted = AtomicBoolean(false)
+        val retry = AtomicReference<Pair<Boolean, Boolean>>()
         `when`(device.connect(anyCurrent(), anyPending())).thenAnswer { attempted.set(true); false }
+        `when`(device.connect(anyCurrent())).thenAnswer {
+            val current = it.getArgument<() -> Boolean>(0)
+            val before = current()
+            (field("nearbyConnector").get(service) as NearbyConnector).retireIntent()
+            retry.set(before to current())
+            false
+        }
         `when`(bridge.connectNativePlayback(anyString(), anyCurrent())).thenAnswer {
             assertTrue(attempted.get())
             publishOutput()
             true
         }
         assertTrue(service.connectNearbyDevice(device))
+        withTimeout(2_000) { while (retry.get() == null) delay(1) }
+        assertEquals(true to false, retry.get())
         verify(bridge).connectNativePlayback(selectedAddress(), anyCurrent())
         verify(aacp, never()).cancelPendingConnect(anySocket())
     }

@@ -10,7 +10,6 @@
     <string name="settings_connect_airpods">Connect your AirPods to use these settings.</string>
     <string name="hearing_transparency_off_required">Turn off Customized Transparency to use Hearing Aid.</string>
     <string name="hearing_profile_required">Connect your AirPods and turn off Customized Transparency to use Hearing Aid.</string>
-    <string name="hearing_mode_pending">Updating…</string>
     <string name="hearing_mode_unconfirmed">Status unavailable.</string>
     <string name="hearing_aid_recovery_off">Turn off Hearing Aid</string>
     <string name="media_assist_recovery_off">Turn off Media Assist</string>

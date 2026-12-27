@@ -276,9 +276,9 @@ class AppleViewModel(
             val owner = socket?.takeIf { device.connectionState.value == ConnectionState.CONNECTED &&
                 state.hearingEditorIdle() && !device.aacp.isMicrophoneRequested() }
                 ?.let { ATTEditorOwner(it, state.controlSession) }
-            val data = if (handle == ATTHandle.HEARING_AID) state.hearingAidData else state.transparencyData
+            val data = if (handle == ATTHandle.HEARING_AID) state.hearingEditorData else state.transparencyData
             val ready = owner != null && device.metadata.value.model != AirPodsModel.UNKNOWN &&
-                (handle != ATTHandle.HEARING_AID || state.hearingModes.enrolled == true && state.hearingModes.clinicalReportsKnown)
+                (handle != ATTHandle.HEARING_AID || state.hearingModes.canAdjustHearingAid)
             return LiveRecordSource(owner, data, ready)
         }
         fun valid(data: ByteArray): Boolean = if (handle == ATTHandle.HEARING_AID) hearingAidSettingsWritable(data)
@@ -340,8 +340,9 @@ class AppleViewModel(
         writingLoudSoundReduction,
     ) { state, settings, metadata, _, writing ->
         AppleUiState(
-            state = state.copy(controlStates = state.controlStates +
-                (state.requestedControls - ControlCommandIdentifier.EAR_DETECTION_CONFIG)),
+            // The overview already resolves pending controls at each row. Keep the report
+            // and intent separate instead of copying the entire map for every packet.
+            state = state,
             settings = settings,
             metadata = metadata,
             loudSoundReductionWritable = !writing && device.loudSoundReductionWritable,

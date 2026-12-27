@@ -17,6 +17,7 @@ extern "C" AACENC_ERROR librepods_fdk_hearing_init(HANDLE_AACENCODER handle) {
 
     // Match the measured PCM_QUANT_NOISE >> 12 experiment. Shift the
     // per-line energy before multiplying by band width. PCM gain is unchanged.
+    conf.musicStereo = false;
     constexpr FIXP_DBL normal = 0x00547062;
     for (int i = 0; i < conf.sfbCnt; ++i) {
         const int lines = conf.sfbOffset[i + 1] - conf.sfbOffset[i];

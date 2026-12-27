@@ -33,7 +33,7 @@ data class SplNoise(
     val playbackCheckSpent: Boolean = false,
     val bandCheckSpent: Boolean = false,
 ) {
-    internal fun sameProvider(other: SplNoise) = service != null && primaryRole != null &&
+    fun sameProvider(other: SplNoise) = service != null && primaryRole != null &&
         service == other.service && primaryGeneration == other.primaryGeneration &&
         providerGeneration == other.providerGeneration && primaryRole == other.primaryRole
 }
@@ -52,6 +52,9 @@ internal class SplReports {
     private val interference = SplInterference()
     private var lastSequence = -1
     private var latest = SplNoise()
+    var listening: ListeningNoiseHistory? = null
+    var measuringRoom = false
+    val checking get() = measuringRoom || listening != null
     val service get() = providers.singleOrNull()
     val observed get() = observers > 0
 
@@ -82,6 +85,7 @@ internal class SplReports {
         lastAt = null
         lastSequence = -1
         latest = SplNoise()
+        listening?.clear()
         room.reset()
         interference.reset()
     }
@@ -100,7 +104,9 @@ internal class SplReports {
         resetAnalysis()
     }
 
+    // Both the room window and the trial history use Bluetooth read completion time.
     fun input(bytes: ByteArray, offset: Int, size: Int, now: Long) {
+        if (checking && now <= 0L) return reject()
         if (size != 57 || offset !in 0..bytes.size - size) return reject()
         val input = ByteBuffer.wrap(bytes, offset, size).order(ByteOrder.LITTLE_ENDIAN)
         // 9B47 input 1, version 1, rolling sequence at 3..4, and a 44-byte block.
@@ -116,11 +122,14 @@ internal class SplReports {
         // Byte 41 is masking noise. On 9B47 the local estimate can be replaced
         // by a rounded peer value. The report identifies neither ear nor frequency.
         // A disabled value and a rounded zero are indistinguishable here.
-        val tone = input.float.toDouble().takeIf { it.isFinite() && it != 0.0 && it != -128.0 }
+        val auditory = input.float
+        val tone = auditory.toDouble().takeIf { it.isFinite() && it != 0.0 && it != -128.0 }
         val instant = input.float.toDouble()
         val steady = input.float.toDouble()
         if (!instant.isFinite() || !steady.isFinite() || instant <= -128 || steady <= -128) return reject()
         received++
+        // Neither the silent check nor a listening trial can renew a room reading with a late envelope.
+        if (checking && lastSequence >= 0 && ((sequence - lastSequence) and 0xffff) !in 1..0x7fff) return
         val bands = powers.map { 10 * log10(it.toDouble()) }
         // Repeated WX envelopes can contain the same input. Count wire records separately
         // from observations. An exact replay must not keep an old verdict alive.
@@ -130,6 +139,7 @@ internal class SplReports {
         lastSequence = sequence
         lastAt = now
         room.update(bands, instant, steady, now)
+        listening?.add(ListeningNoise(now, auditory, instant.toFloat(), steady.toFloat()), room.level)
         interference.update(powers)
         val qualified = room.level != null
         latest = SplNoise(
@@ -147,17 +157,23 @@ internal class SplReports {
             providerGeneration = generation, received = received, rejected = rejected, ageMs = age)
     }
 
-    fun observe(lock: Any, read: () -> SplNoise?): Flow<SplNoise> = flow {
+    suspend fun <T> observing(lock: Any, block: suspend () -> T): T {
         synchronized(lock) { observers++ }
         try {
+            return block()
+        } finally {
+            synchronized(lock) { if (--observers == 0) clearSamples() }
+        }
+    }
+
+    fun observe(lock: Any, read: () -> SplNoise?): Flow<SplNoise> = flow {
+        observing(lock) {
             while (true) {
                 val value = synchronized(lock) { read() } ?: break
                 emit(value)
                 delay(100)
             }
             emit(SplNoise())
-        } finally {
-            synchronized(lock) { if (--observers == 0) clearSamples() }
         }
     }.distinctUntilChanged().flowOn(Dispatchers.Default)
 

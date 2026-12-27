@@ -13,6 +13,7 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -29,6 +30,7 @@ import me.kavishdevar.librepods.LibrePodsApplication
 import me.kavishdevar.librepods.audio.ExperimentalAudioController
 import me.kavishdevar.librepods.core.bluetooth.MacAddress
 import me.kavishdevar.librepods.core.bluetooth.aacp.AACPManager
+import me.kavishdevar.librepods.core.bluetooth.aacp.MticDiagnosticsArchive
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifier
 import me.kavishdevar.librepods.core.devices.AppleDevice
 import me.kavishdevar.librepods.core.devices.AppleMetadata
@@ -198,6 +200,30 @@ class BluetoothVolumeSyncServiceTest {
         assertEquals(0, audio.volume)
     }
 
+    @Test fun aPrimarySwapKeepsTheVolumeRampButBriefPeerPlaybackRetiresIt() = runBlocking {
+        state.value = state.value.copy(stemPeerSelected = true, peerMediaGeneration = 1)
+        checkAndJoin()
+        verifyNoInteractions(controller)
+        state.value = state.value.copy(stemPeerSelected = false)
+        val audio = VolumeAudio()
+        val elapsed = AtomicLong()
+        installRealSync(audio, elapsed)
+        checkAndJoin()
+        audio.behavior = 0
+        checkAndJoin()
+        elapsed.addAndGet(500)
+        audio.onMute = { state.value = state.value.copy(stemPrimaryGeneration = 1) }
+        audio.onSnapshot = {
+            if (audio.volume == 1) {
+                audio.onSnapshot = {}
+                state.value = state.value.copy(stemPeerSelected = true, peerMediaGeneration = 2)
+                state.value = state.value.copy(stemPeerSelected = false)
+            }
+        }
+        checkAndJoin()
+        assertEquals(listOf("volume:0", "absolute", "volume:1"), audio.writes)
+    }
+
     @Test fun remoteOwnershipStopsRepairOnTheSameOutputAndHandbackRequiresFreshStability() = runBlocking {
         val volumeAudio = VolumeAudio()
         val elapsed = AtomicLong()
@@ -312,6 +338,9 @@ class BluetoothVolumeSyncServiceTest {
     }
 
     @Test fun disconnectedUnbondedOrReplacedAirPodsCannotRepairTheActiveRoute() = runBlocking {
+        state.value = AppleState()
+        checkAndJoin()
+        state.value = AppleState(controlSession = 7)
         connection.value = ConnectionState.DISCONNECTED
         checkAndJoin()
         connection.value = ConnectionState.CONNECTED
@@ -360,6 +389,53 @@ class BluetoothVolumeSyncServiceTest {
         callback.onAudioDevicesRemoved(arrayOf(mock(AudioDeviceInfo::class.java)))
         joinCheck()
         assertEquals(2, checks.get())
+    }
+
+    @Test fun removalEvenAfterTheSameOutputReturnsRetiresTheOldMute() = runBlocking {
+        val volume = VolumeAudio()
+        val elapsed = AtomicLong()
+        installRealSync(volume, elapsed)
+        checkAndJoin()
+        volume.behavior = 0
+        checkAndJoin()
+        elapsed.addAndGet(500)
+        val callback = field("nativeAudioCallback").get(service) as AudioDeviceCallback
+        volume.onMute = { callback.onAudioDevicesRemoved(arrayOf(route)) }
+        checkAndJoin()
+        assertEquals(listOf("volume:0"), volume.writes)
+        verify(bridge).selectVolumeSyncRoute(null)
+    }
+
+    @Test fun onlyARealPlaybackStartRechecksAnUnchangedEndpoint() = runBlocking {
+        `when`(device.audioDiagnostics).thenReturn(MticDiagnosticsArchive())
+        val receiver = field("bluetoothReceiver").get(service) as BroadcastReceiver
+        fun playing(previous: Int, next: Int) = receiver.onReceive(service,
+            Intent(BluetoothA2dp.ACTION_PLAYING_STATE_CHANGED)
+                .putExtra(BluetoothDevice.EXTRA_DEVICE, bluetooth)
+                .putExtra(BluetoothProfile.EXTRA_PREVIOUS_STATE, previous)
+                .putExtra(BluetoothProfile.EXTRA_STATE, next))
+        playing(BluetoothA2dp.STATE_PLAYING, BluetoothA2dp.STATE_PLAYING)
+        playing(BluetoothA2dp.STATE_PLAYING, BluetoothA2dp.STATE_NOT_PLAYING)
+        assertNull(field("bluetoothVolumeSyncJob").get(service))
+        playing(BluetoothA2dp.STATE_NOT_PLAYING, BluetoothA2dp.STATE_PLAYING)
+        joinCheck()
+        assertEquals(2, checks.get())
+    }
+
+    @Test fun cellularAndVoipCallsRetireTheVisitAndRecheckOnReturn() = runBlocking {
+        val phone = field("telephonyCallback").get(service) as TelephonyCallback.CallStateListener
+        val mode = field("audioModeListener").get(service) as AudioManager.OnModeChangedListener
+        phone.onCallStateChanged(TelephonyManager.CALL_STATE_OFFHOOK)
+        assertNull(field("bluetoothVolumeSyncJob").get(service))
+        phone.onCallStateChanged(TelephonyManager.CALL_STATE_IDLE)
+        joinCheck()
+        assertEquals(2, checks.get())
+        mode.onModeChanged(AudioManager.MODE_IN_COMMUNICATION)
+        verify(sync, times(2)).selectRoute(null)
+        verify(bridge, times(2)).selectVolumeSyncRoute(null)
+        mode.onModeChanged(AudioManager.MODE_NORMAL)
+        joinCheck()
+        assertEquals(4, checks.get())
     }
 
     @Test fun onlyAnActualProfileDisconnectRetiresThePairsHealthyVolumeEnrollment() = runBlocking {

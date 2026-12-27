@@ -25,14 +25,19 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.layout.LazyLayoutCacheWindow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -44,6 +49,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import me.kavishdevar.librepods.R
@@ -76,7 +82,7 @@ import me.kavishdevar.librepods.presentation.components.apple.BatteryView
 import me.kavishdevar.librepods.presentation.components.apple.CallControlSettings
 import me.kavishdevar.librepods.presentation.components.apple.connectionSettingsSection
 import me.kavishdevar.librepods.presentation.components.apple.conversationPlaybackSection
-import me.kavishdevar.librepods.presentation.components.apple.HearingHealthSettings
+import me.kavishdevar.librepods.presentation.components.apple.hearingHealthSection
 import me.kavishdevar.librepods.presentation.components.apple.supportsEarTipFit
 import me.kavishdevar.librepods.presentation.components.apple.NoiseControlSettings
 import me.kavishdevar.librepods.presentation.components.apple.PressAndHoldSettings
@@ -124,7 +130,7 @@ fun AppleSettingsRoute(
     navigateToHeartRateScreen: () -> Unit,
     navigateToSpatialCalibration: () -> Unit = {},
     navigateToStemControls: () -> Unit = {},
-    navigateToSeal: (() -> Unit)? = null,
+    navigateToSeal: ((guided: Boolean) -> Unit)? = null,
     navigateToDiagnostics: (() -> Unit)? = null,
 ) {
     val uiState by viewModel.settingsUiState.collectAsState()
@@ -135,8 +141,8 @@ fun AppleSettingsRoute(
     }
     val gameMode by gameModeDisplay.collectAsState(initial = gameModeController?.state?.value
         ?: NativeGameModeController.State())
-    val spatialSupported = supportsNativeSpatialAudio()
-    val calibrationSupported = nativeSpatialVersion && uiState.metadata.model == AirPodsModel.AIRPODS_PRO_3
+    val spatialSupported = nativeSpatialVersion && uiState.metadata.model != AirPodsModel.UNKNOWN && supportsNativeSpatialAudio()
+    val calibrationSupported = uiState.metadata.model == AirPodsModel.AIRPODS_PRO_3
     val headTrackingController = viewModel.headTrackingController
     val headTracking by (headTrackingController?.state ?:
         remember { MutableStateFlow(NativeHeadTrackingState()) }).collectAsState()
@@ -202,16 +208,34 @@ internal fun nativeSpatialSection(
         KeyedRow("head-tracking", "head-tracking") {
             NativeHeadTrackingSetting(headTracking, connected, change, setup, primary, readings)
         }
-        if (headTracking.calibrated || headTracking.enabled == true) {
+        if (headTracking.showTrackingControl) {
             KeyedRow("spatial-calibration", "navigation") {
                 styledListItem(contentText = stringResource(if (headTracking.calibrated)
                     R.string.spatial_head_tracking_recalibrate else R.string.spatial_calibration_entry_description),
-                    onClick = setup, enabled = connected && !headTracking.busy)
+                    onClick = setup, enabled = connected && !headTracking.audioBusy)
             }
         }
     }
 }
 
+// Prefetch the card with its gap. A standalone spacer otherwise uses a lazy slot
+// and can be prefetched in place of the control that is about to come on screen.
+private fun LazyListScope.settingsCard(
+    key: String, contentType: String = key, gap: Dp = 16.dp, content: @Composable () -> Unit,
+) {
+    item(key = key, contentType = contentType) {
+        Spacer(Modifier.height(gap))
+        content()
+    }
+}
+
+private fun LazyListScope.settingsSection(section: StyledListSection?, gap: Dp = 16.dp) {
+    if (section == null || section.rows.isEmpty()) return
+    item(key = "spacer_${section.key}", contentType = "styled-list-spacing") { Spacer(Modifier.height(gap)) }
+    styledListSection(section)
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @SuppressLint("MissingPermission", "UnspecifiedRegisterReceiverFlag")
 @Composable
 fun AppleSettingsScreen(
@@ -245,7 +269,7 @@ fun AppleSettingsScreen(
     spatialAudioSection: StyledListSection? = null,
     navigateToBatteryHealth: (() -> Unit)? = null,
     navigateToStemControls: (() -> Unit)? = null,
-    navigateToSeal: (() -> Unit)? = null,
+    navigateToSeal: ((guided: Boolean) -> Unit)? = null,
     navigateToDiagnostics: (() -> Unit)? = null,
 ) {
     val state = uiState.state
@@ -255,6 +279,7 @@ fun AppleSettingsScreen(
     val spec = AirPodsSpecs.getSpec(metadata.model)
 
     val baseCapabilities = spec.baseCapabilities
+    val knownModel = metadata.model != AirPodsModel.UNKNOWN
     val openBatteryHealth = navigateToBatteryHealth.takeIf { metadata.model == AirPodsModel.AIRPODS_PRO_3 }
 
     val debugMode = LocalDebugMode.current
@@ -317,9 +342,20 @@ fun AppleSettingsScreen(
         conversationPlaybackSection(settings, updateSettings)
     } else null
 
+    val hearingSection = hearingHealthSection(
+        hasPPECapability = BaseCapability.PPE in baseCapabilities,
+        hasHearingAidCapability = BaseCapability.HEARING_AID in baseCapabilities,
+        navigateToHearingProtection = navigateToHearingProtection,
+        navigateToHearingAid = navigateToHearingAid,
+        navigateToSeal = navigateToSeal,
+        navigateToDiagnostics = navigateToDiagnostics.takeIf { metadata.supportsSavedDiagnostics },
+        hasSpeakerCheck = metadata.model == AirPodsModel.AIRPODS_PRO_3,
+    )
+
     val connectionSection = connectionSettingsSection(
+        knownModel = knownModel,
         automaticEarDetectionEnabled = state.effectiveEarDetection(settings),
-        onAutomaticEarDetectionChanged = { enabled -> setControlCommandBoolean(ControlCommandIdentifier.EAR_DETECTION_CONFIG, enabled); updateSettings { it.copy(earDetectionEnabled = enabled) } },
+        onAutomaticEarDetectionChanged = { setControlCommandBoolean(ControlCommandIdentifier.EAR_DETECTION_CONFIG, it) },
         automaticConnectionEnabled = state.effectiveControl(ControlCommandIdentifier.SMART_ROUTING_MODE, settings)?.getOrNull(0) == 0x01.toByte(),
         onAutomaticConnectionChanged = { setControlCommandBoolean(ControlCommandIdentifier.SMART_ROUTING_MODE, it) },
         pauseWhenRemoved = settings.hostAutoPause,
@@ -346,18 +382,22 @@ fun AppleSettingsScreen(
         },
     )
 
+    val material = LocalDesignSystem.current == DesignSystem.Material
+    // Warm a few rows ahead and keep the last couple ready for a change of direction.
+    val listState = rememberLazyListState(cacheWindow = remember {
+        LazyLayoutCacheWindow(ahead = 240.dp, behind = 160.dp)
+    })
     StyledScaffold(
         title = uiState.metadata.name,
         navigateBack = navigateBack
     ) { topPadding, bottomPadding ->
         LazyColumn(
             modifier = Modifier.padding(horizontal = 16.dp),
+            state = listState,
+            contentPadding = PaddingValues(top = topPadding + 16.dp, bottom = bottomPadding + 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            item(key = "top_padding") { Spacer(modifier = Modifier.height(topPadding)) }
-
-            item(key = "spacer_battery") { Spacer(modifier = Modifier.height(16.dp)) }
-            item(key = "battery") {
+            item(key = "battery", contentType = "battery") {
                 BatteryView(
                     batteryList = state.battery,
                     primaryImageRes = spec.primaryImageRes,
@@ -367,20 +407,16 @@ fun AppleSettingsScreen(
             }
 
             if (openBatteryHealth != null) {
-                item(key = "battery_health") {
+                settingsCard("battery_health", "settings-link", gap = 8.dp) {
                     StyledListItem(
                         contentText = stringResource(R.string.battery_health_title),
                         onClick = openBatteryHealth,
-                        modifier = Modifier.padding(top = 8.dp),
                     )
                 }
             }
 
             if (baseCapabilities.contains(BaseCapability.LISTENING_MODE)) {
-                item(key = "spacer_noise") {
-                    Spacer(modifier = Modifier.height(16.dp))
-                }
-                item(key = "noise_control") {
+                settingsCard("noise_control") {
                     NoiseControlSettings(
                         modifier = Modifier.heightIn(min = 108.dp),
                         showOffListeningMode = state.offListeningModeAvailable(settings, metadata),
@@ -401,10 +437,10 @@ fun AppleSettingsScreen(
                     )
                 }
 
-                if (baseCapabilities.contains(BaseCapability.ADAPTIVE_AUDIO)) {
-                    item(key = "adaptive_strength") {
+                if (material && BaseCapability.ADAPTIVE_AUDIO in baseCapabilities) {
+                    item(key = "adaptive_strength", contentType = "adaptive-strength") {
                         AnimatedVisibility(
-                            visible = state.listeningMode == 4 && LocalDesignSystem.current == DesignSystem.Material,
+                            visible = state.listeningMode == 4,
                             enter = remember {
                                 fadeIn() + slideInVertically()
                             },
@@ -430,8 +466,7 @@ fun AppleSettingsScreen(
             val allowOffReported = ControlCommandIdentifier.ALLOW_OFF_OPTION in state.liveControlReports
             if (baseCapabilities.contains(BaseCapability.LOUD_SOUND_REDUCTION) &&
                 ((metadata.firmwareMajor ?: 0) >= 8 || allowOffReported)) {
-                item(key = "spacer_off_listening") { Spacer(modifier = Modifier.height(16.dp)) }
-                item(key = "off_listening") {
+                settingsCard("off_listening") {
                     val id = ControlCommandIdentifier.ALLOW_OFF_OPTION
                     StyledToggle(
                         label = stringResource(R.string.off_listening_mode),
@@ -442,47 +477,21 @@ fun AppleSettingsScreen(
                 }
             }
 
-            item(key = "spacer_audio") { Spacer(modifier = Modifier.height(16.dp)) }
-            audioSection?.let { styledListSection(it) }
-            playbackSection?.let {
-                item(key = "spacer_conversation_playback", contentType = "styled-list-spacing") {
-                    Spacer(Modifier.height(12.dp))
-                }
-                styledListSection(it)
-            }
-
-            val hasHearingAidCapability = baseCapabilities.contains(BaseCapability.HEARING_AID)
-            val hasPPECapability = baseCapabilities.contains(BaseCapability.PPE)
-
-            val diagnostics = navigateToDiagnostics.takeIf { metadata.supportsSavedDiagnostics }
-            val hasChecks = navigateToSeal != null || diagnostics != null
-            if (hasChecks || hasHearingAidCapability || hasPPECapability) {
-                item(key = "spacer_hearing_health") {
-                    Spacer(modifier = Modifier.height(16.dp))
-                }
-                item(key = "hearing_health") {
-                    HearingHealthSettings(
-                        hasPPECapability = hasPPECapability,
-                        hasHearingAidCapability = hasHearingAidCapability,
-                        navigateToHearingProtection = navigateToHearingProtection,
-                        navigateToHearingAid = navigateToHearingAid,
-                        navigateToSeal = navigateToSeal,
-                        navigateToDiagnostics = diagnostics,
-                        hasSpeakerCheck = metadata.model == AirPodsModel.AIRPODS_PRO_3
-                    )
-                }
-            }
+            settingsSection(audioSection)
+            settingsSection(playbackSection, gap = 12.dp)
+            settingsSection(hearingSection)
 
             if (baseCapabilities.contains(BaseCapability.HRM)) {
-                val showAlertDisabledMessage = state.hrmState != BuddyState.ACTIVE && settings.hrmAlertEnabled
-                item(key = "spacer_heart_rate") {
-                    Spacer(modifier = Modifier.height(16.dp))
-                }
-                item(key = "heart_rate") {
+                val showAlertDisabledMessage = state.hrmState == BuddyState.INACTIVE && settings.hrmAlertEnabled
+                settingsCard("heart_rate", "settings-link") {
                     StyledListItem(
                         contentText = stringResource(R.string.heart_rate),
                         onClick = navigateToHeartRateScreen,
-                        supportingText = if (showAlertDisabledMessage) stringResource(R.string.heart_rate_alerts_disabled_warning) else state.currentHeartRate?.let { "${it.bpm} bpm" },
+                        supportingText = when {
+                            showAlertDisabledMessage -> stringResource(R.string.heart_rate_alerts_disabled_warning)
+                            state.hrmState == BuddyState.WAITING -> stringResource(R.string.waiting_ellipsis)
+                            else -> state.currentHeartRate?.let { "${it.bpm} bpm" }
+                        },
                         orientation = if (showAlertDisabledMessage) StyledListItemOrientation.Vertical else StyledListItemOrientation.Horizontal
                     )
                 }
@@ -490,10 +499,7 @@ fun AppleSettingsScreen(
 
             val useStemControlsMenu = BaseCapability.STEM_CONFIG in baseCapabilities && navigateToStemControls != null
             if (useStemControlsMenu) {
-                item(key = "spacer_stem_controls") {
-                    Spacer(modifier = Modifier.height(16.dp))
-                }
-                item(key = "stem_controls") {
+                settingsCard("stem_controls", "settings-link") {
                     StyledListItem(modifier = Modifier.testTag("stem-controls-entry"),
                         contentText = stringResource(R.string.stem_controls_title),
                         supportingText = stringResource(R.string.stem_controls_entry_summary),
@@ -501,10 +507,7 @@ fun AppleSettingsScreen(
                         onClick = navigateToStemControls)
                 }
             } else if (baseCapabilities.contains(BaseCapability.STEM_CONFIG)) {
-                item(key = "spacer_press_hold") {
-                    Spacer(modifier = Modifier.height(16.dp))
-                }
-                item(key = "press_hold") {
+                settingsCard("press_hold") {
                     PressAndHoldSettings(
                         leftAction = settings.leftLongPressAction,
                         rightAction = settings.rightLongPressAction,
@@ -515,10 +518,7 @@ fun AppleSettingsScreen(
             }
 
             if (!useStemControlsMenu && uiState.metadata.supportsCallControls()) {
-                item(key = "spacer_call") {
-                    Spacer(modifier = Modifier.height(16.dp))
-                }
-                item(key = "call_control") {
+                settingsCard("call_control") {
                     CallControlSettings(
                         endCallSinglePress = state.legacyEndCallSinglePress(),
                         navigateToCallControlScreen = navigateToCallControlScreen
@@ -526,10 +526,9 @@ fun AppleSettingsScreen(
                 }
             }
 
-            item(key = "spacer_microphone") { Spacer(modifier = Modifier.height(16.dp)) }
-            val recorderVisible = metadata.firmwareMajor?.let { it >= 8 }
-                ?: (metadata.modelNumber in ExperimentalAudioController.MICROPHONE_MODELS)
-            item(key = "microphoneState") {
+            if (knownModel) settingsCard("microphoneState") {
+                val recorderVisible = metadata.modelNumber in ExperimentalAudioController.MICROPHONE_MODELS &&
+                    (metadata.firmwareMajor?.let { it >= 8 } ?: true)
                 val id = ControlCommandIdentifier.MIC_MODE
                 val selectedModeText = when (state.effectiveControl(id, settings)?.firstOrNull()) {
                     0x01.toByte() -> stringResource(R.string.microphone_always_right)
@@ -553,11 +552,9 @@ fun AppleSettingsScreen(
                 }
             }
 
-            item(key = "spacer_connection") { Spacer(modifier = Modifier.height(16.dp)) }
-            styledListSection(connectionSection)
+            settingsSection(connectionSection)
 
-            item(key = "spacer_accessibility") { Spacer(modifier = Modifier.height(16.dp)) }
-            item(key = "accessibility") {
+            if (knownModel) settingsCard("accessibility") {
                 StyledList {
                     if (BaseCapability.HEAD_GESTURES in baseCapabilities) {
                         styledListItem(
@@ -572,11 +569,10 @@ fun AppleSettingsScreen(
 
             val chargeLimit = ControlCommandIdentifier.DYNAMIC_END_OF_CHARGE
             if (openBatteryHealth == null) {
-                item(key = "spacer_dynamic_end_of_charge") { Spacer(modifier = Modifier.height(16.dp)) }
-                item(key = "dynamic_end_of_charge") {
+                settingsCard("dynamic_end_of_charge") {
                     ChargingSettings(
-                        optimizedCharge = state.effectiveControl(chargeLimit, settings)?.firstOrNull() == 1.toByte(),
-                        optimizedChargeEnabled = true,
+                        optimizedCharge = if (knownModel) state.effectiveControl(chargeLimit, settings)?.firstOrNull() == 1.toByte() else null,
+                        optimizedChargeEnabled = knownModel,
                         onOptimizedChargeChanged = { setControlCommandBoolean(chargeLimit, it) },
                         cacheDisconnectedBattery = settings.cacheDisconnectedComponentBattery,
                         onCacheDisconnectedBatteryChanged = { enabled ->
@@ -586,22 +582,20 @@ fun AppleSettingsScreen(
                 }
             }
 
-            item(key = "spacer_about") { Spacer(modifier = Modifier.height(32.dp)) }
-            item(key = "about") {
+            settingsCard("about", gap = 32.dp) {
                 AboutCard(
                     modelName = metadata.modelName,
                     actualModel = metadata.modelNumber,
                     serialNumbers = listOf(metadata.serialNumber, metadata.leftSerialNumber, metadata.rightSerialNumber),
                     version = metadata.publicFirmware,
                     navigateToVersion = navigateToVersion,
-                    firmwareUpdates = metadata.model != AirPodsModel.UNKNOWN,
+                    firmwareUpdates = knownModel,
                     deviceName = metadata.name,
                     navigateToRename = navigateToRename,
                 )
             }
 
-            item(key = "spacer_disconnect") { Spacer(modifier = Modifier.height(16.dp)) }
-            item(key = "disconnect_button") {
+            settingsCard("disconnect_button") {
                 StyledButton(
                     onClick = disconnect,
                     backdrop = rememberLayerBackdrop(),
@@ -619,18 +613,14 @@ fun AppleSettingsScreen(
                 }
             }
 
-            item(key = "spacer_debug") { Spacer(modifier = Modifier.height(16.dp)) }
-
             if (debugMode) {
-                item(key = "debug_button") {
+                settingsCard("debug_button", "settings-link") {
                     StyledListItem(
                         contentText = "debug",
                         onClick = navigateToDebugScreen
                     )
                 }
             }
-
-            item(key = "bottom_padding") { Spacer(modifier = Modifier.height(bottomPadding)) }
         }
     }
 }

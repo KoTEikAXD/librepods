@@ -3,7 +3,7 @@ package me.kavishdevar.librepods.presentation.screens.apple
 
 import android.app.Application
 import android.graphics.Bitmap
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.DisposableEffect
@@ -12,10 +12,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import me.kavishdevar.librepods.BuildConfig
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.bluetooth.aacp.EarTipFit
 import me.kavishdevar.librepods.core.devices.AirPodsModel
-import me.kavishdevar.librepods.presentation.components.apple.HearingHealthSettings
+import me.kavishdevar.librepods.presentation.components.apple.hearingHealthSection
+import me.kavishdevar.librepods.presentation.components.primitives.styledListSection
 import me.kavishdevar.librepods.presentation.components.apple.supportsEarTipFit
 import me.kavishdevar.librepods.presentation.design.DesignSystem
 import me.kavishdevar.librepods.presentation.design.LibrePodsTheme
@@ -52,6 +54,26 @@ class AcousticSealPanelTest {
     @Test fun appleFitEntryIsIndependentOfHearingAid() = menu(DesignSystem.Apple)
     @Test fun materialFitEntryIsIndependentOfHearingAid() = menu(DesignSystem.Material)
 
+    @Test fun listeningTapAndStopAreIndependentInBothThemes() {
+        var taps = 0
+        var stops = 0
+        val right = mutableStateOf(false)
+        compose.setContent {
+            LibrePodsTheme(designSystem = if (right.value) DesignSystem.Material else DesignSystem.Apple) {
+                ListeningTarget(Modifier.fillMaxSize(), right.value, { taps++ }, { stops++ })
+            }
+        }
+        compose.onNodeWithText("Left ear").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Stop").assertIsDisplayed().performClick()
+        assertEquals(1, taps)
+        assertEquals(1, stops)
+        right.value = true
+        compose.onNodeWithText("Right ear").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Stop").assertIsDisplayed().performClick()
+        assertEquals(2, taps)
+        assertEquals(2, stops)
+    }
+
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Test fun fitMenuAndComparisonRemainReadableOnANarrowScreen() {
         val showResult = mutableStateOf(false)
@@ -63,7 +85,8 @@ class AcousticSealPanelTest {
                     if (showResult.value) {
                         AcousticSealPanel(testResult, null, {}, {}, Modifier.fillMaxSize())
                     } else {
-                        Column { HearingHealthSettings(true, true, {}, {}, navigateToSeal = { showResult.value = true }) }
+                        val section = hearingHealthSection(true, true, {}, {}, navigateToSeal = { showResult.value = true })
+                        LazyColumn { styledListSection(section) }
                     }
                 }
             }
@@ -84,18 +107,30 @@ class AcousticSealPanelTest {
     }
 
     private fun menu(design: DesignSystem) {
-        var taps = 0
+        val guided = mutableListOf<Boolean>()
         val hasHearing = mutableStateOf(false)
+        val fitAvailable = mutableStateOf(true)
         compose.setContent {
             LibrePodsTheme(designSystem = design) {
-                HearingHealthSettings(hasHearing.value, hasHearing.value, {}, {}, navigateToSeal = { taps++ })
+                val section = hearingHealthSection(hasHearing.value, hasHearing.value, {}, {},
+                    navigateToSeal = if (fitAvailable.value) { mode -> guided.add(mode) } else null)
+                LazyColumn { styledListSection(section) }
             }
         }
         val entry = compose.onNodeWithText("Ear Tip Fit Test")
+        val test = compose.onNodeWithText("Hearing Test")
         entry.assertIsDisplayed().performClick()
         hasHearing.value = true
         entry.assertIsDisplayed().performClick()
-        assertEquals(2, taps)
+        assertEquals(listOf(false, false), guided)
+        if (BuildConfig.HEARING_BENCH) {
+            compose.onNodeWithText("Compare tones in each ear").assertIsDisplayed()
+            test.assertIsDisplayed().performClick()
+            assertEquals(listOf(false, false, true), guided)
+        } else test.assertDoesNotExist()
+        fitAvailable.value = false
+        entry.assertDoesNotExist()
+        test.assertDoesNotExist()
         compose.onNodeWithText("Hearing sensor checks").assertDoesNotExist()
     }
 

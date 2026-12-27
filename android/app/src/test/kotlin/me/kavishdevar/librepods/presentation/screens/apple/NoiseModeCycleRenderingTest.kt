@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifier
 import me.kavishdevar.librepods.core.devices.*
+import me.kavishdevar.librepods.data.LiveValueState
 import me.kavishdevar.librepods.presentation.design.DesignSystem
 import me.kavishdevar.librepods.presentation.design.LibrePodsTheme
 import org.junit.Assert.*
@@ -126,6 +127,40 @@ class NoiseModeCycleRenderingTest {
         compose.onNodeWithText("Adaptive").assertDoesNotExist()
         compose.onAllNodesWithText("Apply").assertCountEquals(0)
         assertTrue(writes.isEmpty())
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.LEGACY)
+    @Test fun hidingOffRetainsVisibleModesAndRemovesHiddenBitsFromTheNextWrite() {
+        val allowOff = mutableStateOf(true)
+        val live = mutableStateOf<LiveValueState<Int>?>(LiveValueState(value = 6, requested = 7))
+        val writes = mutableListOf<Int>()
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Apple) {
+                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                    val controls = mapOf(id to byteArrayOf(7), ControlCommandIdentifier.ALLOW_OFF_OPTION to
+                        byteArrayOf(if (allowOff.value) 1 else 2))
+                    NoiseModeCycleSettings(AppleState(controlStates = controls, liveControlReports = controls.keys),
+                        AppleSettings(), metadata, true, false, live.value) { writes += it }
+                }
+            }
+        }
+        compose.onNodeWithText("Off").assertIsSelected()
+        compose.runOnIdle { allowOff.value = false }
+        compose.onNodeWithText("Off").assertDoesNotExist()
+        compose.onNodeWithText("Noise Cancellation").assertIsSelected()
+        compose.onNodeWithText("Transparency").assertIsSelected()
+        choose("Adaptive")
+        compose.runOnIdle {
+            assertEquals(listOf(14), writes)
+            live.value = null
+        }
+        // Opening without an editor also preserves the two supported bits in the raw report.
+        compose.onNodeWithText("Noise Cancellation").assertIsSelected()
+        compose.onNodeWithText("Transparency").assertIsSelected()
+        choose("Transparency")
+        compose.runOnIdle { assertEquals(listOf(14), writes) }
+        choose("Adaptive")
+        compose.runOnIdle { assertEquals(listOf(14, 10), writes) }
     }
 
     private fun choose(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()

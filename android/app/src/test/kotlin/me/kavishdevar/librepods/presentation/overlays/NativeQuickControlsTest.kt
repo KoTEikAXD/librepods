@@ -191,6 +191,20 @@ class NativeQuickControlsTest {
         }
     }
 
+    @Test fun theSettingsQueueAndQuickControlsShareTheSameEarPreference() = runBlocking<Unit> {
+        fixture { f ->
+            ReflectionHelpers.setField(f.device.aacp, "connectionScope", f.scope)
+            f.blockNextWrite()
+            assertTrue(f.device.aacp.queueUiControl(ear, byteArrayOf(ear.encodeBoolean(false))))
+            assertTrue(f.entered.await(2, TimeUnit.SECONDS))
+            assertTrue(f.device.settings.value.earDetectionEnabled)
+            f.release.countDown()
+            f.await { f.device.settings.value.savedUnconfirmedChoices["desired_ear_detection"] == "off" }
+            assertFalse(f.device.settings.value.earDetectionEnabled)
+            assertTrue(f.device.settings.value.hostAutoPause)
+        }
+    }
+
     @Test fun earPreferenceChangesOnlyAfterAnAcceptedOwnedWrite() = runBlocking<Unit> {
         fixture { f ->
             f.blockNextWrite()

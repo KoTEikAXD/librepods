@@ -53,6 +53,23 @@ class CaseSearchTimerTest {
         assertEquals(0L, timer(2).remainingMs(restored))
     }
 
+    @Test fun secondRebootAfterClockRollbackCannotReviveADayThatExpiredBeforeBoot() {
+        val saved = timer().start(armed.copy(caseSearchLidOpen = false))
+        wall = saved.caseSearchUntilMs + 60_000L
+        elapsed = 10_000L
+        val expired = timer(2).restore(saved)
+        assertEquals(0L, expired.caseSearchElapsedUntilMs)
+
+        wall = saved.caseSearchUntilMs - 60_000L
+        elapsed = 5_000L
+        val next = timer(3)
+        assertEquals(0L, next.remainingMs(expired))
+        val restored = next.restore(expired)
+        assertEquals(0L, next.remainingMs(next.start(restored)))
+        val opened = next.lid(restored, true, elapsed * 1_000_000L)
+        assertEquals(CASE_SEARCH_DAY_MS, next.remainingMs(next.start(opened)))
+    }
+
     @Test fun delayedLidAndUnknownLidAfterUpgradeCannotRearmAnExpiredDay() {
         val saved = timer().start(armed)
         elapsed += CASE_SEARCH_DAY_MS

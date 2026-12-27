@@ -63,8 +63,10 @@ class FirmwareUpdateController(
         @Volatile var image: VerifiedFirmwareImage? = null
         @Volatile var targetBuild: String? = null
 
-        fun canStartInstall(on: BluetoothSocket, asset: FirmwareAsset?, connected: FirmwareFamily) =
-            socket === on && family == connected && !install.isCompleted && asset != null
+        fun canBegin(on: BluetoothSocket, asset: FirmwareAsset?, connected: FirmwareFamily): Boolean {
+            if (asset == null && session?.transportFailed != true) return false
+            return socket === on && family == connected && !install.isCompleted
+        }
     }
 
     @Volatile private var current: Run? = null
@@ -84,7 +86,7 @@ class FirmwareUpdateController(
         caseOnly: Boolean = false, completedModels: Set<String> = emptySet(), explicitCaseRetry: Boolean = false): Boolean {
         if (!scope.isActive) return false
         val family = connectedFamily() ?: return false
-        if (current?.canStartInstall(socket, asset, family) == false) return false
+        if (current?.canBegin(socket, asset, family) == false) return false
         expireIfDue()
         val waiting = resume.takeIf { asset == null }
         if (waiting?.canAttach(socket, resumeDevice) == false) return false

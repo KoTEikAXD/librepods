@@ -1,6 +1,7 @@
 package me.kavishdevar.librepods.presentation.viewmodel
 
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifier
+import me.kavishdevar.librepods.core.devices.AppleState
 import me.kavishdevar.librepods.core.devices.hasSameDisplayValues
 import me.kavishdevar.librepods.utils.NativeGameModeController
 
@@ -14,20 +15,43 @@ internal fun sameAppleSettingsDisplay(previous: AppleUiState, current: AppleUiSt
         previous.loudSoundReductionWritable != current.loudSoundReductionWritable) return false
     val before = previous.state
     val after = current.state
-    return before.battery.hasSameDisplayValues(after.battery) &&
+    return (before.battery === after.battery || before.battery.hasSameDisplayValues(after.battery)) &&
         before.controlSession == after.controlSession &&
-        before.controlStates.sameControlDisplayValues(after.controlStates) &&
-        before.requestedControls.sameControlDisplayValues(after.requestedControls) &&
-        before.liveControlReports == after.liveControlReports &&
+        before.sameControlDisplayValues(after) &&
         before.loudSoundReductionEnabled == after.loudSoundReductionEnabled &&
-        before.hrmState == after.hrmState &&
-        before.currentHeartRate?.bpm == after.currentHeartRate?.bpm &&
+        before.sameSensorDisplayValues(after) &&
         before.customEqReported == after.customEqReported
 }
 
-private fun Map<ControlCommandIdentifier, ByteArray>.sameControlDisplayValues(
-    other: Map<ControlCommandIdentifier, ByteArray>,
-): Boolean = size == other.size && all { (id, value) -> other[id]?.contentEquals(value) == true }
+private fun AppleState.sameSensorDisplayValues(other: AppleState): Boolean =
+    budRoleRaw == other.budRoleRaw && headTrackingState == other.headTrackingState &&
+        sensorStreamingConfig == other.sensorStreamingConfig && hrmState == other.hrmState &&
+        currentHeartRate?.bpm == other.currentHeartRate?.bpm
+
+// Only choices rendered by the connected overview. Submenus observe the full device state.
+private val overviewControls = arrayOf(
+    ControlCommandIdentifier.LISTENING_MODE,
+    ControlCommandIdentifier.AUTO_ANC_STRENGTH,
+    ControlCommandIdentifier.ALLOW_OFF_OPTION,
+    ControlCommandIdentifier.ADAPTIVE_VOLUME_CONFIG,
+    ControlCommandIdentifier.CONVERSATION_DETECT_CONFIG,
+    ControlCommandIdentifier.CALL_MANAGEMENT_CONFIG,
+    ControlCommandIdentifier.MIC_MODE,
+    ControlCommandIdentifier.EAR_DETECTION_CONFIG,
+    ControlCommandIdentifier.SMART_ROUTING_MODE,
+    ControlCommandIdentifier.SLEEP_DETECTION_CONFIG,
+    ControlCommandIdentifier.DYNAMIC_END_OF_CHARGE,
+)
+
+private fun AppleState.sameControlDisplayValues(other: AppleState): Boolean {
+    if (controlStates === other.controlStates && requestedControls === other.requestedControls &&
+        liveControlReports === other.liveControlReports) return true
+    return overviewControls.all { id ->
+        controlStates[id].contentEquals(other.controlStates[id]) &&
+            requestedControls[id].contentEquals(other.requestedControls[id]) &&
+            (id in liveControlReports) == (id in other.liveControlReports)
+    }
+}
 
 /** Receiver report counters/timestamps are diagnostic, not settings-overview content. */
 internal fun sameGameModeSettingsDisplay(

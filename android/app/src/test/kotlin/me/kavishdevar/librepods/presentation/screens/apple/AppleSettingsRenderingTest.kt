@@ -24,11 +24,13 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import java.io.File
+import me.kavishdevar.librepods.BuildConfig
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifier
 import me.kavishdevar.librepods.core.devices.AirPodsModel
@@ -132,6 +134,20 @@ class AppleSettingsRenderingTest {
             compose.onNodeWithText(text(R.string.conversation_awareness_pause_music)).assertDoesNotExist()
             capture("${currentDesign}-large-audio")
 
+            fun checkHearingLinks() {
+                val links = buildMap {
+                    if (BuildConfig.HEARING_BENCH) put("hearing-test", "Hearing Test")
+                    put("ear-tip-fit", text(R.string.acoustic_seal_test))
+                    put("diagnostics", text(R.string.vent_title))
+                    put("hearing-protection", text(R.string.hearing_protection))
+                    put("hearing-aid", text(R.string.hearing_aid))
+                }
+                for ((key, label) in links) {
+                    list.performScrollToKey("hearing_health/$key")
+                    compose.onNodeWithText(label).assertIsDisplayed()
+                }
+            }
+            checkHearingLinks()
             for (id in listOf(R.string.native_game_mode_adaptive_buffer, R.string.personalized_volume,
                 R.string.loud_sound_reduction, R.string.equalizer, R.string.conversation_awareness,
                 R.string.conversation_awareness_pause_music, R.string.relative_conversation_awareness_volume,
@@ -148,6 +164,7 @@ class AppleSettingsRenderingTest {
             list.performScrollToNode(hasText(text(R.string.ear_detection)))
             settle()
             capture("${currentDesign}-large-connection")
+            checkHearingLinks()
         }
         assertEquals("Rendering and scrolling must not send commands", 0, writes)
     }
@@ -178,6 +195,8 @@ class AppleSettingsRenderingTest {
             navigateToDebugScreen = {},
             navigateToBatteryHealth = {},
             navigateToStemControls = {},
+            navigateToSeal = {},
+            navigateToDiagnostics = {},
             gameMode = NativeGameModeController.State(available = true, hostSupported = true, adaptiveBufferAvailable = true),
         )
     }

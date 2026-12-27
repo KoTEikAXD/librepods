@@ -28,7 +28,7 @@ class ExperimentalSettingsRefreshTest {
         shadowOf(adapter).setState(BluetoothAdapter.STATE_ON)
         val device = AppleDevice(context, adapter, adapter.getRemoteDevice("00:11:22:33:44:55"), ConnectionState.CONNECTED)
         device.loadInitialState(AppleState(), AppleSettings(), AppleMetadata(modelNumber = "A3063"))
-        val controller = ExperimentalAudioController(context, device) {}
+        val controller = ExperimentalAudioController(context, device, callActive = { false }) {}
         try {
             assertTrue(controller.tryBeginSettingsRefresh())
             assertFalse(controller.tryBeginSettingsRefresh())

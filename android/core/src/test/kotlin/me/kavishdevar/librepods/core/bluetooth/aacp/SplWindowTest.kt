@@ -78,6 +78,31 @@ class SplWindowTest {
         assertEquals(NoisePhase.NO_DATA, result.phase)
     }
 
+    @Test fun failedHeartbeatCrossingDeadlineCannotApproveAQuietRoom() {
+        val clock = Clock()
+        val result = clock.measure(heartbeat = {
+            if (clock.ms == 19_000L) {
+                clock.ms = 20_001L
+                false
+            } else true
+        }) { ms ->
+            assertTrue(ms < 20_000)
+            fresh.copy(bandsDb = List(8) { ms.toDouble() }, room = RoomLevel.LOW)
+        }
+        assertTrue(result.varied)
+        assertNull(result.finalRoom)
+    }
+
+    @Test fun finalReadingRequiresEightFreshBandsAndAKnownAge() {
+        fun verdict(last: SplNoise) = Clock().measure { ms ->
+            if (ms < 20_000) fresh.copy(bandsDb = List(8) { ms.toDouble() }) else last
+        }.finalRoom
+        val quiet = fresh.copy(room = RoomLevel.MODERATE)
+        assertEquals(RoomLevel.MODERATE, verdict(quiet.copy(ageMs = 500)))
+        for (age in listOf(null, -1L, 501L)) assertNull(verdict(quiet.copy(ageMs = age)))
+        assertNull(verdict(quiet.copy(bandsDb = quiet.bandsDb.dropLast(1))))
+    }
+
     @Test fun changedProviderOrPrimaryCannotSupplyInputOrRenewThePreviousWindow() {
         for (replacement in listOf(null, fresh.copy(service = 17), fresh.copy(primaryGeneration = 4),
             fresh.copy(providerGeneration = 6), fresh.copy(primaryRole = 1), fresh.copy(primaryRole = null))) {

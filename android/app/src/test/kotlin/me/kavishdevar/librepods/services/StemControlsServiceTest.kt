@@ -32,6 +32,7 @@ import me.kavishdevar.librepods.core.bluetooth.aacp.AACPManager
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.AppleEvent
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.AudioSource
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.AudioSourceType
+import me.kavishdevar.librepods.core.bluetooth.aacp.types.ConnectedDevice
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifier
 import me.kavishdevar.librepods.core.data.StemAction
 import me.kavishdevar.librepods.core.data.StemPressBud
@@ -263,6 +264,21 @@ class StemControlsServiceTest {
         assertNoMediaRouteQueries()
     }
 
+    @Test fun aFailedMediaKeyIsNotReplayedAndTheNextPressStillWorks() = runBlocking {
+        val next = event().copy(pressType = StemPressType.DOUBLE_PRESS)
+        `when`(device.hostStemAction(next, null)).thenReturn(StemAction.NEXT_TRACK)
+        doThrow(IllegalStateException("Media service unavailable"))
+            .doAnswer { dispatched += it.getArgument<KeyEvent>(0); null }.`when`(audio)
+            .dispatchMediaKeyEvent(any(KeyEvent::class.java) ?: KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+        observe()
+        awaitContext(true)
+        events.emit(event())
+        events.emit(next)
+        await { dispatched.size == 2 }
+        assertEquals(listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP), dispatched.map { it.action })
+        assertTrue(dispatched.all { it.keyCode == KeyEvent.KEYCODE_MEDIA_NEXT })
+    }
+
     @Test fun phoneSpeakerOrAnotherOutputDoesNotRetireTheLocalControlConnection() = runBlocking {
         val route = mock(AudioDeviceInfo::class.java)
         `when`(route.address).thenReturn("10:20:30:40:50:60")
@@ -300,6 +316,56 @@ class StemControlsServiceTest {
         assertNoMediaRouteQueries()
     }
 
+    @Test fun hearingAidShortcutRechecksTheForegroundAppAndNeverSendsAMediaKey() = runBlocking {
+        val checks = CopyOnWriteArrayList<Boolean>()
+        val press = event().copy(pressType = StemPressType.DOUBLE_PRESS, bud = StemPressBud.RIGHT)
+        `when`(device.hostStemAction(any(AppleEvent.StemPress::class.java) ?: press, nullable(String::class.java)))
+            .thenReturn(StemAction.TOGGLE_HEARING_AID)
+        doAnswer {
+            val current = it.getArgument<() -> Boolean>(1)
+            checks += current()
+            foreground.value = "example.reader"
+            checks += current()
+            false
+        }.`when`(device).toggleStemHearingAid(eq(press) ?: press, any<() -> Boolean>() ?: { false })
+        observe()
+        awaitContext(true)
+        events.emit(press)
+        await { checks.size == 2 }
+        assertEquals(listOf(true, false), checks)
+        assertTrue(dispatched.isEmpty())
+        assertNoMediaRouteQueries()
+    }
+
+    @Test fun onlySustainedLocalA2dpPlaybackRearmsAnUnresolvedPairAndNeverDispatchesPlay() = runBlocking {
+        val pair = listOf("01:02:03:04:05:06", "11:12:13:14:15:16").map { ConnectedDevice(MacAddress(it), 2, 6, null) }
+        val start = states.value.copy(connectedDevices = pair)
+        val requests = AtomicInteger()
+        doAnswer { requests.incrementAndGet(); Unit }.`when`(device).rearmStemsForLocalPlayback(
+            eq(socket) ?: socket, eq(start) ?: start)
+        suspend fun checkStart(interrupt: () -> Unit = {}) {
+            service.observeStemPlayback(device, true)
+            val check = field("stemPlaybackCheck").get(service) as Pair<*, *>?
+            interrupt()
+            (check?.second as? Job)?.join()
+        }
+        `when`(device.matchesStemPlayback(true)).thenReturn(true)
+        checkStart() // A single host never needs a takeover.
+        states.value = start
+        checkStart { service.observeStemPlayback(device, false) }
+        checkStart { setAudioMode(AudioManager.MODE_IN_COMMUNICATION) }
+        setAudioMode(AudioManager.MODE_NORMAL)
+        checkStart { states.value = start.copy(owns = false, liveControlReports = setOf(ControlCommandIdentifier.OWNS_CONNECTION)) }
+        states.value = start
+        `when`(device.matchesStemPlayback(true)).thenReturn(false)
+        checkStart()
+        assertEquals(0, requests.get())
+        `when`(device.matchesStemPlayback(true)).thenReturn(true)
+        checkStart()
+        assertEquals(1, requests.get())
+        assertTrue(dispatched.isEmpty())
+    }
+
     @Test fun primarySwapRetiresDelayedActionsAndRearmsTheContextOnTheSameSocket() = runBlocking {
         observe()
         awaitContext(true)
@@ -318,6 +384,19 @@ class StemControlsServiceTest {
         events.emit(fresh)
         await { dispatched.size == 2 }
         assertNoMediaRouteQueries()
+    }
+
+    @Test fun aPrimarySwapEndingUnderPeerOwnershipImmediatelyReevaluatesTheDeferredRelease() = runBlocking {
+        observe()
+        awaitContext(true)
+        states.value = states.value.copy(owns = false, liveControlReports = setOf(ControlCommandIdentifier.OWNS_CONNECTION),
+            stemOwnerGeneration = 1, stemPrimaryGeneration = 1, stemPrimarySwitching = true)
+        awaitContext(false)
+        context.set(null)
+        states.value = states.value.copy(stemPrimarySwitching = false)
+        awaitContext(false)
+        assertFalse(accepts(event().copy(ownerGeneration = 2)))
+        assertTrue(dispatched.isEmpty())
     }
 
     @Test fun aRemoteCallBlocksStemsAndActionsFromBeforeTheCallStayRetired() = runBlocking {

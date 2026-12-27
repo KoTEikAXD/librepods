@@ -58,6 +58,53 @@ class CapturedAudioTransportTest {
         }
     }
 
+    @Test fun delayedMicrophoneStopCanRetryOnlyUntilAnotherStartOnTheSameSocket() {
+        val context = RuntimeEnvironment.getApplication()
+        shadowOf(context).grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
+        val adapter = context.getSystemService(BluetoothManager::class.java).adapter
+        shadowOf(adapter).setState(BluetoothAdapter.STATE_ON)
+        val device = AppleDevice(context, adapter, adapter.getRemoteDevice("00:11:22:33:44:55"), ConnectionState.DISCONNECTED)
+        val manager = device.aacp
+        val socket = Shadow.newInstanceOf(BluetoothSocket::class.java).apply { connect() }
+        val commands = mutableListOf<Int>()
+        shadowOf(socket).setOutputStream(object : PipedOutputStream() {
+            override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                assertEquals(0x58, bytes[offset + 4].toInt())
+                commands += bytes[offset + 10].toInt()
+            }
+            override fun flush() = Unit
+        })
+        AACPManager::class.java.getDeclaredField("socket").apply { isAccessible = true }.set(manager, socket)
+        val first = AACPManager.MicrophoneStream()
+        val replacement = AACPManager.MicrophoneStream()
+        val firstCallback: (BluetoothSocket, ByteArray, Long) -> Unit = { _, _, _ -> error("retired") }
+        val replacementCallback: (BluetoothSocket, ByteArray, Long) -> Unit = { _, _, _ -> }
+        try {
+            manager.microphonePacketCallback = firstCallback
+            assertTrue(manager.requestMicrophoneStream(socket, first))
+            assertTrue(manager.endMicrophoneStream(socket, first))
+            assertFalse(manager.isMicrophoneRequested())
+            assertTrue(manager.endMicrophoneStream(socket, first)) // Same owner's quiet-check retry.
+            manager.microphonePacketCallback = replacementCallback
+            assertTrue(manager.requestMicrophoneStream(socket, replacement))
+            manager.releaseMicrophonePacketCallback(firstCallback)
+            assertSame(replacementCallback, manager.microphonePacketCallback)
+            assertFalse(manager.endMicrophoneStream(socket, first))
+            assertFalse(manager.endMicrophoneStream(socket))
+            assertFalse(manager.requestMicrophoneStream(socket, AACPManager.MicrophoneStream()) { error("cancelled") })
+            assertTrue(manager.ownsMicrophoneStream(replacement))
+            assertTrue(manager.isMicrophoneRequested())
+            assertTrue(manager.endMicrophoneStream(socket, replacement))
+            manager.releaseMicrophonePacketCallback(replacementCallback)
+            assertNull(manager.microphonePacketCallback)
+            assertFalse(manager.isMicrophoneRequested())
+            assertEquals(listOf(0, 3, 3, 0, 3), commands)
+        } finally {
+            manager.disconnect(socket)
+            socket.close()
+        }
+    }
+
     @Test fun delayedCommandsAndPacketsCannotMoveToANewConnectionToTheSameAirPods() {
         val context = RuntimeEnvironment.getApplication()
         shadowOf(context).grantPermissions(Manifest.permission.BLUETOOTH_CONNECT)
@@ -96,7 +143,7 @@ class CapturedAudioTransportTest {
                 assertEquals(123_456L, readAt)
                 packets++
             }
-            val audio = byteArrayOf(4, 0, 4, 0, 0x58, 0, 1, 0) + ByteArray(14) + byteArrayOf(1, 0, 0, 0, 1, 0x55)
+            val audio = byteArrayOf(4, 0, 4, 0, 0x58, 0, 1, 0) + ByteArray(14) + byteArrayOf(1, 0, 0, 0, 2, 0x55, 0)
             manager.processPacket(audio, first)
             assertEquals(0, packets)
             manager.processPacket(audio, replacement, readAtNanos = 123_456L)

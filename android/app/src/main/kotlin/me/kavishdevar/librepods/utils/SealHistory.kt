@@ -123,7 +123,8 @@ internal fun List<SealEntry>.compareFits(left: Boolean, zone: ZoneId = ZoneId.sy
             val values = scores(tests)
             val latest = tests.last()
             val reference = tests.dropLast(1).firstOrNull { it.reading(left).score >= 0f }
-            val days = tests.groupBy { Instant.ofEpochMilli(it.timeMillis).atZone(zone).toLocalDate() }
+            // Only the daily trend follows calendar order if the phone clock moves back.
+            val days = tests.groupByTo(sortedMapOf()) { Instant.ofEpochMilli(it.timeMillis).atZone(zone).toLocalDate() }
             SealComparison(
                 size, tests.size, values.count { it >= 0f }, values.median(),
                 days.values.map { scores(it).median() }, latest.timeMillis, reference?.timeMillis,

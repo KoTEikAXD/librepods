@@ -106,7 +106,7 @@ class IslandWindow(
     private var transitionGeneration by mutableLongStateOf(0L)
     private var retainedWindowWidth = 0
 
-    private var autoCloseHandler: Handler? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var autoCloseRunnable: Runnable? = null
     private var keepOpenRequested = false
 
@@ -141,13 +141,12 @@ class IslandWindow(
     private var cameraCapsuleWidth by mutableFloatStateOf(0f)
     private var minimumStatusBarWidth by mutableFloatStateOf(Float.POSITIVE_INFINITY)
     private var statusBarIconCenterY by mutableFloatStateOf(-1f)
-    private val ageHandler = Handler(Looper.getMainLooper())
     private val updateAge = object : Runnable {
         override fun run() {
             if (!isVisible || ownerAddress == null) return
             refreshConnectionState()
             refreshBattery()
-            ageHandler.postDelayed(this, 1000)
+            mainHandler.postDelayed(this, 1000)
         }
     }
 
@@ -177,7 +176,7 @@ class IslandWindow(
 
     fun setListeningPickerVisible(token: Any, visible: Boolean) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            Handler(Looper.getMainLooper()).post { setListeningPickerVisible(token, visible) }
+            mainHandler.post { setListeningPickerVisible(token, visible) }
             return
         }
         if (!visible) {
@@ -203,19 +202,21 @@ class IslandWindow(
 
     fun updateContext(context: Context) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            Handler(Looper.getMainLooper()).post { updateContext(context) }
+            mainHandler.post { updateContext(context) }
             return
         }
 
         val restore = isVisible
         val state = islandState
-        cancelConnect()
-        statusBarAppearance.release()
-        composeView?.let { if (it.parent != null) windowManager.removeView(it) }
-        lifecycleOwner?.stop()
-        composeView = null
-        lifecycleOwner = null
-        retainedWindowWidth = 0
+        val interruptedConnect = connectState == IslandConnectState.CONNECTING
+        if (restore) {
+            cancelConnect()
+            detachView(immediately = true)
+        } else {
+            // A closing view won't finish its exit after its composition is destroyed.
+            close()
+            composeView?.let { cleanupAndRemoveView(it, immediately = true) }
+        }
         transitionGeneration++
         this.context = context
         this.usingAccessibilityService = context is LibrePodsAccessibilityService
@@ -231,6 +232,7 @@ class IslandWindow(
                 statusBarAppearance.prepare()
                 windowManager.addView(composeView, params)
                 composeView?.visibility = View.VISIBLE
+                if (interruptedConnect) resetTimer()
             } catch (e: Exception) {
                 Log.e("IslandWindow", "Error adding overlay view: $e")
                 close()
@@ -241,7 +243,7 @@ class IslandWindow(
 
     fun updateSettings(appSettings: AppSettingsEntity) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            Handler(Looper.getMainLooper()).post { updateSettings(appSettings) }
+            mainHandler.post { updateSettings(appSettings) }
             return
         }
 
@@ -258,7 +260,7 @@ class IslandWindow(
 
     fun updatePairedBattery(device: AppleDevice, model: AirPodsModel = device.metadata.value.model) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            Handler(Looper.getMainLooper()).post { updatePairedBattery(device, model) }
+            mainHandler.post { updatePairedBattery(device, model) }
             return
         }
         if (!isVisible || ownerDevice !== device) return
@@ -287,8 +289,9 @@ class IslandWindow(
         val wasDeferred = connectActionDeferred
         connectActionDeferred = nearby && deferred
         listeningControlsEnabled = canControlListening(ownerDevice)
-        if (restartDismissal && wasDeferred && !connectActionDeferred && !keepOpenRequested && isVisible &&
-            connectState == IslandConnectState.IDLE) resetTimer()
+        // Android can start reconnecting after the invitation has already armed its dismissal.
+        if (restartDismissal && wasDeferred != connectActionDeferred && connectState == IslandConnectState.IDLE)
+            resetTimer()
     }
 
     private fun shouldDeferConnectAction(): Boolean = ownerAddress != null && onConnect != null &&
@@ -296,7 +299,7 @@ class IslandWindow(
 
     fun suppressPairingOpening(address: String, observedAtNanos: Long) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            Handler(Looper.getMainLooper()).post { suppressPairingOpening(address, observedAtNanos) }
+            mainHandler.post { suppressPairingOpening(address, observedAtNanos) }
             return
         }
         pairingOpenings[address] = maxOf(pairingOpenings[address] ?: Long.MIN_VALUE, observedAtNanos)
@@ -305,7 +308,7 @@ class IslandWindow(
 
     fun observePairedCaseLid(address: String, open: Boolean, observedAtNanos: Long) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            Handler(Looper.getMainLooper()).post { observePairedCaseLid(address, open, observedAtNanos) }
+            mainHandler.post { observePairedCaseLid(address, open, observedAtNanos) }
             return
         }
         if (!open) {
@@ -321,7 +324,7 @@ class IslandWindow(
 
     fun clearPairingOpening(address: String? = null) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            Handler(Looper.getMainLooper()).post { clearPairingOpening(address) }
+            mainHandler.post { clearPairingOpening(address) }
             return
         }
         if (address == null) pairingOpenings.clear() else pairingOpenings.remove(address)
@@ -347,7 +350,7 @@ class IslandWindow(
 
     fun updateAdaptiveStrength(device: AppleDevice) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            Handler(Looper.getMainLooper()).post { updateAdaptiveStrength(device) }
+            mainHandler.post { updateAdaptiveStrength(device) }
             return
         }
         if (!isVisible || ownerDevice !== device) return
@@ -367,11 +370,11 @@ class IslandWindow(
 
     fun changeState(state: IslandState) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            Handler(Looper.getMainLooper()).post { changeState(state) }
+            mainHandler.post { changeState(state) }
             return
         }
 
-        beginTransition(state)
+        if (state == IslandState.CLOSE) close() else beginTransition(state)
     }
 
     private fun beginTransition(state: IslandState, force: Boolean = false) {
@@ -421,7 +424,7 @@ class IslandWindow(
         deferConnectAction: (() -> Boolean)? = null
     ) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            Handler(Looper.getMainLooper()).post {
+            mainHandler.post {
                 show(name, batteryLevel, type, reversed, otherDeviceName, onReverseAction,
                     openApp, showOffListeningMode, noiseControlModeValue, onNoiseControlModeChanged,
                     adaptiveStrength, onAdaptiveStrengthChanged, forcedState, keepOpen, owner, ownerModel, observedAtNanos, statusText, requestedAdaptiveStrength,
@@ -526,9 +529,9 @@ class IslandWindow(
 
         updateWindowParams(islandState)
         listeningControlsEnabled = canControlListening(owner)
-        ageHandler.removeCallbacks(updateAge)
-        if (owner != null) ageHandler.post(updateAge)
-        if (keepOpen) autoCloseRunnable?.let { autoCloseHandler?.removeCallbacks(it) } else resetTimer()
+        mainHandler.removeCallbacks(updateAge)
+        if (owner != null) mainHandler.post(updateAge)
+        resetTimer()
     }
 
     private fun updateWindowParams(state: IslandState) {
@@ -664,35 +667,34 @@ class IslandWindow(
     }
 
     private fun resetTimer() {
-        autoCloseRunnable?.let { autoCloseHandler?.removeCallbacks(it) }
+        autoCloseRunnable?.let(mainHandler::removeCallbacks)
+        if (!isVisible || keepOpenRequested) return
         if (connectState == IslandConnectState.CONNECTING ||
             (connectState == IslandConnectState.IDLE && connectActionDeferred)) return
-        autoCloseHandler = Handler(Looper.getMainLooper())
         autoCloseRunnable = Runnable {
             if (appSettings.islandSettings.keepCompactVisible) {
                 changeState(IslandState.COMPACT)
             } else {
                 close()
             }
-        }
-        autoCloseHandler?.postDelayed(autoCloseRunnable!!, 4500)
+        }.also { mainHandler.postDelayed(it, 4500) }
     }
 
     fun close() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            Handler(Looper.getMainLooper()).post { close() }
+            mainHandler.post { close() }
             return
         }
 
         cancelConnect(resetState = false)
-        autoCloseRunnable?.let { autoCloseHandler?.removeCallbacks(it) }
-        ageHandler.removeCallbacks(updateAge)
+        autoCloseRunnable?.let(mainHandler::removeCallbacks)
+        mainHandler.removeCallbacks(updateAge)
         beginTransition(IslandState.CLOSE)
     }
 
     fun closePaired(address: String) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            Handler(Looper.getMainLooper()).post { closePaired(address) }
+            mainHandler.post { closePaired(address) }
             return
         }
         if (ownerAddress == address) close()
@@ -709,7 +711,7 @@ class IslandWindow(
             type != IslandType.CONNECTED || statusText != null) return
         val generation = ++connectGeneration
         connectState = IslandConnectState.CONNECTING
-        autoCloseRunnable?.let { autoCloseHandler?.removeCallbacks(it) }
+        autoCloseRunnable?.let(mainHandler::removeCallbacks)
         connectJob = owner.lifecycleScope.launch {
             val success = try {
                 withTimeout(25_000) { action() }
@@ -741,6 +743,23 @@ class IslandWindow(
 
     private fun cleanupAndRemoveView(expected: ComposeView, immediately: Boolean) {
         if (composeView !== expected || islandState != IslandState.CLOSE) return
+        detachView(immediately)
+        ownerAddress = null
+        ownerDevice = null
+        listeningControlsEnabled = false
+        ownerAnnouncementAtNanos = Long.MIN_VALUE
+        openApp = {}
+        onNoiseControlModeChanged = {}
+        onAdaptiveStrengthChanged = {}
+        onConnect = null
+        isAudioConnected = null
+        deferConnectAction = null
+        connectActionDeferred = false
+        connectState = IslandConnectState.IDLE
+        keepOpenRequested = false
+    }
+
+    private fun detachView(immediately: Boolean) {
         statusBarAppearance.release()
         try {
             composeView?.let { view ->
@@ -748,25 +767,13 @@ class IslandWindow(
                     if (immediately) windowManager.removeViewImmediate(view) else windowManager.removeView(view)
                 }
             }
-            lifecycleOwner?.stop()
         } catch (e: Exception) {
             Log.e("IslandWindow", "Error removing view: $e")
         } finally {
-            ageHandler.removeCallbacks(updateAge)
-            ownerAddress = null
-            ownerDevice = null
-            listeningControlsEnabled = false
-            ownerAnnouncementAtNanos = Long.MIN_VALUE
-            onConnect = null
-            isAudioConnected = null
-            deferConnectAction = null
-            connectActionDeferred = false
-            connectState = IslandConnectState.IDLE
-            keepOpenRequested = false
+            lifecycleOwner?.stop()
             composeView = null
             lifecycleOwner = null
             retainedWindowWidth = 0
-            islandState = IslandState.CLOSE
         }
     }
 }

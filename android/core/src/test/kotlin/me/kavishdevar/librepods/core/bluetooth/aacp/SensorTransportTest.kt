@@ -217,6 +217,54 @@ class SensorTransportTest {
         } finally { manager.close() }
     }
 
+    @Test fun repeatedHeartRequestsAndStopWhileSuspendedSendNoExtraCommands() {
+        val states = CopyOnWriteArrayList<BuddyState>()
+        val writes = CopyOnWriteArrayList<Any>()
+        val manager = RTBuddyManager({ writes.add(it) }, { writes.add(it) }, { true }, { 9 },
+            { _, _ -> }, {}, {}, { states += it })
+        try {
+            assertTrue(manager.setHeartRateEnabled(false))
+            assertTrue(writes.isEmpty())
+            assertTrue(manager.setHeartRateEnabled(true))
+            assertTrue(manager.setHeartRateEnabled(true))
+            assertEquals(listOf(BuddyState.WAITING), states)
+            manager.setSuspended(true)
+            val paused = writes.size
+            assertTrue(manager.setHeartRateEnabled(false))
+            assertTrue(manager.setHeartRateEnabled(false))
+            manager.setSuspended(false)
+            assertEquals(paused, writes.size)
+            assertEquals(listOf(BuddyState.WAITING, BuddyState.WAITING, BuddyState.INACTIVE), states)
+        } finally { manager.close() }
+    }
+
+    @Test fun heartReportsReadBeforeStartOrResumeCannotPopulateTheNewStream() {
+        var clock = 100L
+        val samples = mutableListOf<Int>()
+        val sample = ByteArray(18).apply {
+            this[1] = 72; this[2] = 180.toByte(); this[15] = 0x10
+        }
+        val report = RTBuddyPacket.create(SensorDataWxBuddyPayload(SensorDataWX.newBuilder()
+            .setSeq(10).setLogType(3).setCommand(SensorCommand.newBuilder().setServiceValue(20)
+                .setPayload(ByteString.copyFrom(sample))).build())).rawPacket
+        val manager = RTBuddyManager({ true }, { true }, { true }, { 9 }, { _, _ -> },
+            { samples += it.bpm }, {}, {}, sourceClockNanos = { clock })
+        try {
+            assertTrue(manager.setHeartRateEnabled(true))
+            manager.feed(report, 90)
+            assertTrue(samples.isEmpty())
+            manager.feed(report, 100)
+            assertEquals(listOf(72), samples)
+            manager.setSuspended(true)
+            clock = 200
+            manager.setSuspended(false)
+            manager.feed(report, 150)
+            assertEquals(listOf(72), samples)
+            manager.feed(report, 200)
+            assertEquals(listOf(72, 72), samples)
+        } finally { manager.close() }
+    }
+
     @Test fun missedHeartReportsClearStaleReadingOnRetryAndStopOncePerAttempt() {
         val inactive = CountDownLatch(1)
         val states = CopyOnWriteArrayList<BuddyState>()

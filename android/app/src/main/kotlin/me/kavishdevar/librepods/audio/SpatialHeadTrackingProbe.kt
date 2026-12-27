@@ -19,7 +19,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -33,6 +32,7 @@ import me.kavishdevar.librepods.core.data.apple.MotionReport
 import me.kavishdevar.librepods.core.devices.AirPodsModel
 import me.kavishdevar.librepods.core.devices.AppleDevice
 import me.kavishdevar.librepods.core.utils.HeadTracking
+import me.kavishdevar.librepods.core.utils.MotionSample
 import me.kavishdevar.librepods.shizuku.HeadTrackerUhidProtocol
 import me.kavishdevar.librepods.shizuku.ShizukuAudioClient
 import java.io.File
@@ -57,7 +57,7 @@ internal data class SpatialHeadTrackingProbeResult(val reason: String, val poses
 /** Foreground calibration. The debug build can also verify and capture the sensor session. */
 internal class SpatialHeadTrackingProbe(
     private val context: Context,
-    private val motion: Flow<MotionReport?> = HeadTracking.motion,
+    private val motion: Flow<MotionSample?> = HeadTracking.motionSamples,
     private val dispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val client: () -> ShizukuAudioClient = { ShizukuAudioClient(context, requireRoot = true) },
 ) {
@@ -84,11 +84,11 @@ internal class SpatialHeadTrackingProbe(
                 check(device.macAddress.value.equals(request.expectedMac, true) && isCurrent()) { "The expected AirPods are not connected." }
                 val metadata = device.metadata.value
                 check(metadata.model == AirPodsModel.AIRPODS_PRO_3) { "This measured motion format is for AirPods Pro 3." }
-                val roleRaw = device.state.value.budRoleRaw.toList()
+                val session = MotionSession(device.state.value)
+                val roleRaw = session.role
                 val role = roleRaw.firstOrNull()
-                val leftIsPrimary = device.state.value.leftIsPrimary
                 check(role == 1 || role == 2) { "Waiting for the current bud role. No probe started." }
-                fun current() = live.get() && isCurrent() && device.state.value.budRoleRaw == roleRaw &&
+                fun current() = live.get() && isCurrent() && session.matches(device.state.value) &&
                     device.metadata.value.let { it.model == metadata.model &&
                         spatialPoseModelIdentity(it.modelNumber) == spatialPoseModelIdentity(metadata.modelNumber) &&
                         it.version1 == metadata.version1 }
@@ -97,21 +97,22 @@ internal class SpatialHeadTrackingProbe(
                 }
                 check(!device.settings.value.headTrackingIntervalConfigured ||
                     device.settings.value.headTrackingInterval.inWholeMilliseconds <= 40) { "The saved motion interval is too slow for head tracking." }
+                check(current()) { "Connection or bud role changed." }
                 onProgress(SpatialCalibrationProgress(SpatialCalibrationStage.PREPARING, 0))
                 val bridge = client().also { access = it; it.connect() }
                 withTimeout(5_000) { bridge.state.first { it.connected && bridge.hasRootPrivileges } }
                 val initial = bridge.inspectSpatialAudio(request.expectedMac, ::current)
                 check(initial.getBoolean("device_enabled") && initial.getBoolean("enabled")) { "spatial_disabled" }
-                check(device.startHeadTracking(owner)) { "Motion capture is unavailable." }
-                var previousArrival = SystemClock.elapsedRealtimeNanos()
+                check(current() && device.startHeadTracking(owner)) { "Motion capture is unavailable." }
+                val startedAt = SystemClock.elapsedRealtimeNanos()
                 if (BuildConfig.DEBUG) captureHeader = JSONObject().apply {
                     put("type", "capture"); put("expected_mac", request.expectedMac.uppercase(Locale.ROOT))
                     put("phase", "head_tracking_calibration"); put("duration_seconds", 13)
                     put("model_number", metadata.modelNumber); put("firmware", metadata.version1)
                     put("model", metadata.model.name); put("known_role", role)
                     put("bud_role_raw", JSONArray(roleRaw))
-                    put("left_is_primary", leftIsPrimary)
-                    put("started_arrival_ns", previousArrival)
+                    put("left_is_primary", session.leftIsPrimary)
+                    put("started_arrival_ns", startedAt)
                     put("phase_seconds", JSONObject().put("neutral", 3).put("look_up", 5).put("return", 5))
                     put("max_samples_per_phase", MAX_PHASE_SAMPLES)
                 }
@@ -126,13 +127,10 @@ internal class SpatialHeadTrackingProbe(
                         while (true) { requireCurrent(); delay(100) }
                     }
                     val reader = launch {
-                        motion.drop(1).filterNotNull().collect { report ->
+                        motion.captureReads(startedAt, SystemClock::elapsedRealtimeNanos).collect { (report, arrived) ->
                             requireCurrent()
                             if (report.counter != null && report.counter == previousCounter) return@collect
                             previousCounter = report.counter
-                            val arrived = SystemClock.elapsedRealtimeNanos()
-                            check(arrived > 0 && arrived > previousArrival) { "Host arrival clock changed." }
-                            previousArrival = arrived
                             synchronized(sampleLock) {
                                 if (phase < 3) {
                                     check(samples[phase].size < MAX_PHASE_SAMPLES) { "Calibration sample limit reached." }
@@ -166,10 +164,11 @@ internal class SpatialHeadTrackingProbe(
                             val profile = result.profile
                             check(profile != null) { "calibration_rejected" }
                             converter = SpatialPoseConverter(profile, 0)
-                            calibrated = true
                             phase = 3
                             profile
                         }
+                        requireCurrent()
+                        calibrated = true
                         val saved = runCatching { SpatialPoseProfileStore(context).save(SpatialPoseProfileKey(request.expectedMac,
                             roleRaw, metadata.modelNumber, metadata.version1), calibratedProfile) }.getOrDefault(false)
                         check(saved) { "profile_save_failed" }
@@ -189,7 +188,8 @@ internal class SpatialHeadTrackingProbe(
                             combine(latest, reporting) { sample, enabled -> sample.takeIf { enabled } }
                                 .filterNotNull().collect { (pose, arrival) ->
                                     requireCurrent()
-                                    if (arrival <= lastSubmitted) return@collect
+                                    if (arrival <= lastSubmitted || SystemClock.elapsedRealtimeNanos() - arrival !in
+                                        0L..HeadTrackerUhidProtocol.FRESH_NANOS) return@collect
                                     val frame = HeadTrackerUhidProtocol.little(ByteArray(HeadTrackerUhidProtocol.FRAME_BYTES))
                                         .putInt(HeadTrackerUhidProtocol.FRAME_MAGIC).putInt(pose.discontinuity).putLong(arrival)
                                     (pose.rotationVector + pose.angularVelocity).forEach { frame.putFloat(it) }

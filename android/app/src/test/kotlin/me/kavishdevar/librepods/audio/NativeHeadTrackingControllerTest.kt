@@ -70,7 +70,9 @@ class NativeHeadTrackingControllerTest {
         headInitiallyOn: Boolean? = false, clearSavedChoices: Boolean = true, atmosKnown: Boolean = true,
         rootInitiallyReady: Boolean = true, source: Flow<MotionSample?> = MutableStateFlow(null),
         atmosAbsent: Boolean = false, sourceTiming: Map<String, Long> = emptyMap(),
-        gameMode: MutableStateFlow<NativeGameModeController.State>? = null) : AutoCloseable {
+        gameMode: MutableStateFlow<NativeGameModeController.State>? = null,
+        initialMetadata: AppleMetadata = AppleMetadata(model = AirPodsModel.AIRPODS_PRO_3,
+            modelNumber = "A3064", version1 = "8-test")) : AutoCloseable {
         val parent = CoroutineScope(SupervisorJob())
         val started = CopyOnWriteArrayList<Any>()
         val released = CopyOnWriteArrayList<Any>()
@@ -133,8 +135,7 @@ class NativeHeadTrackingControllerTest {
         val current = AtomicBoolean(true)
         val blocked = AtomicBoolean(false)
         val states = MutableStateFlow(AppleState(budRoleRaw = listOf(1, 0, 1, 0)))
-        val metadata = MutableStateFlow(AppleMetadata(model = AirPodsModel.AIRPODS_PRO_3,
-            modelNumber = "A3064", version1 = "8-test"))
+        val metadata = MutableStateFlow(initialMetadata)
         val snapshot = Bundle().apply {
             putInt("version", 1)
             putBoolean("known", true); headInitiallyOn?.let { putBoolean("head_tracker_enabled", it) }
@@ -250,6 +251,67 @@ class NativeHeadTrackingControllerTest {
             assertTrue(f.started.isEmpty())
             assertFalse(mockingDetails(f.bridge).invocations.any { it.method.name.substringBefore('$') in
                 setOf("openHeadTracking", "setFixedSpatialEnabled", "disableHeadTracking", "requestPermission") })
+        }
+    }
+
+    @Test fun verifiedFixedPlaybackOnOtherAirPodsNeverStartsHeadTracking() = runBlocking {
+        Target(nativeAtmos = true, atmosAbsent = true, spatialInitiallyOn = false,
+            initialMetadata = AppleMetadata(model = AirPodsModel.AIRPODS_PRO_2_USBC, modelNumber = "A3047")).use { f ->
+            waitUntil { f.controller.state.value.spatialAvailable }
+            assertFalse(f.controller.state.value.calibrated)
+            assertFalse(f.controller.state.value.available)
+            f.controller.setEnabled(true)
+            assertNull(f.controller.state.value.desiredTrackingEnabled)
+            assertFalse(f.controller.offersSpatialMotion())
+            for (enabled in listOf(true, false)) {
+                f.controller.setSpatialEnabled(enabled)
+                waitUntil { !f.controller.state.value.spatialBusy && f.controller.state.value.spatialEnabled == enabled }
+                assertEquals(enabled, f.snapshot.getBoolean("device_enabled"))
+            }
+            assertTrue(f.started.isEmpty())
+            assertFalse(mockingDetails(f.bridge).invocations.any { it.method.name.substringBefore('$') in
+                setOf("openHeadTracking", "disableHeadTracking", "requestPermission") })
+        }
+    }
+
+    @Test fun unknownModelsAndUnverifiedRoutesCannotAuthorizeFixedPlayback() = runBlocking {
+        Target(initialMetadata = AppleMetadata(), spatialInitiallyOn = false).use { f ->
+            waitUntil { mockingDetails(f.aacp).invocations.count { it.method.name.startsWith("captureAudioSocket") } >= 2 }
+            assertFalse(f.controller.state.value.spatialSupported)
+            f.controller.setSpatialEnabled(true)
+            val inspect = ReflectionHelpers.getField<AtomicBoolean>(f.controller, "forceInspect")
+            val fields = listOf("route_selected", "fixed_supported", "known")
+            for (field in fields) {
+                synchronized(f.snapshot) {
+                    for (key in fields) f.snapshot.putBoolean(key, key != field)
+                    f.snapshot.putString("reason", field)
+                }
+                f.metadata.value = AppleMetadata(model = AirPodsModel.AIRPODS_PRO_2_USBC)
+                inspect.set(true)
+                waitUntil { f.controller.state.value.reason == field }
+                assertFalse(f.controller.state.value.spatialSupported)
+                assertFalse(f.controller.state.value.spatialAvailable)
+                f.controller.setSpatialEnabled(true)
+                assertNull(f.controller.state.value.desiredSpatialEnabled)
+            }
+            assertFalse(mockingDetails(f.bridge).invocations.any { it.method.name.substringBefore('$') in
+                setOf("setFixedSpatialEnabled", "setAtmosSpatial", "openHeadTracking", "disableHeadTracking") })
+        }
+    }
+
+    @Test fun failedNativeInspectionCannotKeepAnOldHeadTrackingReadback() = runBlocking {
+        Target().use { f ->
+            waitUntil { f.controller.state.value.available }
+            assertEquals(false, f.controller.state.value.enabled)
+            synchronized(f.snapshot) {
+                f.snapshot.putBoolean("known", false)
+                f.snapshot.putString("reason", "permission_denied")
+            }
+            ReflectionHelpers.getField<AtomicBoolean>(f.controller, "forceInspect").set(true)
+            waitUntil { f.controller.state.value.reason == "permission_denied" }
+            assertNull(f.controller.state.value.enabled)
+            assertNull(f.controller.state.value.spatialEnabled)
+            assertFalse(f.controller.state.value.available)
         }
     }
 
@@ -479,6 +541,13 @@ class NativeHeadTrackingControllerTest {
             assertFalse(returned.isCurrent)
             returned.close()
             waitUntil { owners.size == 3 && owners[2]() }
+            val beforeSwap = checkNotNull(open())
+            // Both role changes completed before either consumer saw the other bud.
+            f.states.value = f.states.value.copy(stemPrimaryGeneration = 2L)
+            assertFalse(owners[2]())
+            assertFalse(beforeSwap.isCurrent)
+            beforeSwap.close()
+            waitUntil { owners.size == 4 && owners[3]() }
             assertTrue(f.controller.state.value.desiredTrackingEnabled == true)
         }
     }

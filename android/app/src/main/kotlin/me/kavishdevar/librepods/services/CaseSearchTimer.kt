@@ -26,10 +26,15 @@ internal class CaseSearchTimer(
     private val wall: () -> Long = System::currentTimeMillis,
     private val elapsed: () -> Long = SystemClock::elapsedRealtime,
 ) {
+    // A boot-stamped row with no elapsed deadline already expired before startup or was
+    // rejected. A later clock rollback must not let it bridge again. Legacy rows have no boot.
+    private fun AppleSettings.wallDeadlineForRestore() =
+        if (caseSearchBoot != null && caseSearchElapsedUntilMs <= 0L) 0L else caseSearchUntilMs
+
     fun remainingMs(saved: AppleSettings): Long {
         if (saved.caseSearchUntilMs <= 0) return 0
         val sameBoot = saved.caseSearchBoot == boot
-        val end = if (sameBoot) saved.caseSearchElapsedUntilMs else saved.caseSearchUntilMs
+        val end = if (sameBoot) saved.caseSearchElapsedUntilMs else saved.wallDeadlineForRestore()
         val now = if (sameBoot) elapsed() else wall()
         return if (end > now && end <= now + CASE_SEARCH_DAY_MS) end - now else 0L
     }
@@ -38,7 +43,7 @@ internal class CaseSearchTimer(
         if (!saved.caseSearchEnabled || saved.caseSearchUntilMs == 0L || saved.caseSearchBoot == boot) return saved
         // Keep even a recently elapsed deadline. A batched open observation can predate it.
         val now = wall()
-        val end = saved.caseSearchUntilMs
+        val end = saved.wallDeadlineForRestore()
         val deadline = if (end in 1..(now + CASE_SEARCH_DAY_MS)) {
             (elapsed() + (end - now)).coerceAtLeast(0L)
         } else 0L

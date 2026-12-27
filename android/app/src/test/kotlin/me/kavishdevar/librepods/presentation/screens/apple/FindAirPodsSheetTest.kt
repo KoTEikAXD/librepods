@@ -312,6 +312,31 @@ class FindAirPodsSheetTest {
         compose.onNodeWithText("dBm", substring = true).assertDoesNotExist()
     }
 
+    @Test fun olderCaseExpiresWithoutAnotherBroadcastAndLeavesTheNewerSignalAtItsOriginalAge() {
+        val device = saved("My Pro 3", keys = emptyList())
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Material) {
+                FindAirPodsSheet(device, signals, NearbyScanStatus.ACTIVE) {}
+            }
+        }
+        expand()
+        compose.runOnIdle {
+            ShadowSystemClock.advanceBy(Duration.ofSeconds(20))
+            val now = SystemClock.elapsedRealtimeNanos()
+            assertTrue(signals.tryEmit(NearbySignal(SignalKind.MULTIPLE_CASES, -79,
+                now - 5_000_000_000L, otherCaseNanos = now - 14_000_000_000L)))
+        }
+        compose.onNodeWithText("Multiple Pro 3 cases", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("dBm", substring = true).assertDoesNotExist()
+        compose.runOnIdle { ShadowSystemClock.advanceBy(Duration.ofSeconds(2)) }
+        compose.mainClock.advanceTimeBy(1100)
+        compose.onNodeWithText("Multiple Pro 3 cases", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("-79 dBm", substring = true).assertIsDisplayed()
+        compose.runOnIdle { ShadowSystemClock.advanceBy(Duration.ofSeconds(9)) }
+        compose.mainClock.advanceTimeBy(1100)
+        compose.onNodeWithText("dBm", substring = true).assertDoesNotExist()
+    }
+
     @Test fun pairedCaseOutranksEvenANewerSetupSignal() {
         val device = saved("AirPods Pro 3")
         compose.setContent {

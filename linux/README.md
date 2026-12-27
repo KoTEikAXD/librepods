@@ -4,9 +4,10 @@ The Qt desktop app shows AirPods battery levels in the system tray.
 Switch listening modes, toggle Conversation Awareness or bind a listening
 mode to a [keyboard shortcut](#listening-mode-shortcuts).
 
-For earbud and charging case updates, use the [Android updater](../android/README.md#airpods-firmware-updates).
-See [feature availability](../README.md#feature-availability) for the full
-Linux and Android comparison.
+For [earbud and case updates](../android/README.md#airpods-firmware-updates),
+[heart rate](../android/README.md#heart-rate), [head tracking](../android/README.md#spatial-audio)
+or [hearing profile backups](../android/README.md#back-up-hearing-settings),
+connect a supported pair directly to Android. See the [platform comparison](../README.md#feature-availability).
 
 ## Build and connect
 
@@ -38,13 +39,36 @@ Choose **Open** or **Settings** from the tray menu.
 
 | Where | What you can change |
 | --- | --- |
-| Main window | Pick a listening mode, adjust **Adaptive Noise Level** or toggle **Conversational Awareness**. On supported pairs, the window also shows the reported Hearing Aid state. |
-| Settings | Pause when you remove one AirPod, wait until you remove both or choose **Never**. Rename the pair while connected. |
-| Desktop integration | Enable startup at login and system notifications. |
+| Main window | Pick a listening mode or toggle **Conversational Awareness**. **Adaptive Noise Level** appears in Adaptive mode. **Hearing Aid** is read-only and appears when the AirPods report its state. |
+| Settings → Pause Behavior When Removing AirPods | Choose **One Removed**, **Both Removed** or **Never**. With **One Removed**, you can listen with a single AirPod while the other stays in its case. |
+| Settings while connected | Rename the pair or request **One Bud ANC Mode**. |
+| Playback settings | Request **Personalized Volume**, **Allow Off Listening Mode** or **Sleep Detection**. |
+| Stem settings | Change **Press Speed**, **Hold Duration**, **Swipe for Volume** or **Volume Swipe Duration**. |
+| Settings | Choose **Auto-Start on Login**, **Enable System Notifications** and the number of **Bluetooth Retry Attempts**. |
 
-LibrePods connects directly to the AirPods paired with your Linux desktop.
-On compatible AirPods, **One Bud ANC Mode** requests noise cancellation
-when wearing a single AirPod.
+The window and tray show the listening modes available for the connected
+model. Changing modes with a stem updates both when the AirPods report
+the change. On AirPods Pro 2 and 3, **Off** appears when the pair reports
+that it allows Off or reports Off as the current mode without a separate
+preference. An explicit restriction hides Off.
+
+Playback and stem options appear in **Settings** only when a compatible model reports
+the current value on this connection. The highlighted choice follows the
+AirPods' report. If the pair sends no reply, it stays on the last reported
+value. Sleep Detection requires a recognized public build starting with
+version 8 or later. These settings still need a Linux hardware check.
+
+The connection indicator tracks the AirPods control service. Music can
+continue over Bluetooth after the controls disconnect. When you reinsert
+your earbuds, LibrePods keeps an active stereo or call profile. If it
+turned stereo off on removal, it tries to restore the previous codec.
+
+**Conversational Awareness** lowers the volume on the active AirPods output.
+If you mute it or adjust the volume while speaking, LibrePods keeps your
+change. When you switch outputs, the new output keeps its own volume.
+
+**One Bud ANC Mode** requests noise cancellation when wearing one AirPod.
+The effect still needs a listening check on compatible earbuds.
 
 ## Listening mode shortcuts
 
@@ -60,10 +84,11 @@ shortcut, give the full path to the executable.
 
 The command exits with status 0 once the desktop app queues the full request
 on the AirPods connection. Check the tray menu for the mode the AirPods
-report. Availability depends on your model and settings.
+report. Shortcuts use the same available modes as the window and tray.
 
-An invalid command or extra argument returns status 2. A missing desktop app,
-disconnected AirPods, a failed write or a missing reply returns status 1.
+An invalid command or extra argument returns status 2. An unavailable mode,
+missing desktop app, disconnected AirPods, failed write or missing reply
+returns status 1.
 Use the desktop app and command from the same build.
 
 ## If stem presses do not reach the media player
@@ -86,8 +111,8 @@ monitor.bluez.properties = {
 
 ## Run the tests
 
-The device state, command and single-instance tests use Qt. The conversation volume
-test needs `pulseaudio`, `pactl` and `dbus-run-session` (`pulseaudio`,
+The device state, command, audio profile and single-instance tests run offline.
+The conversation volume test needs `pulseaudio`, `pactl` and `dbus-run-session` (`pulseaudio`,
 `pulseaudio-utils` and `dbus-daemon` on Debian or Ubuntu). It runs a test
 player on a private session bus and uses a temporary virtual audio output.
 

@@ -59,7 +59,8 @@ function(eld_add_private_owned_fdk)
             "LibrePods private experiment, 2026-10-26: enabled existing 32-bit PCM paths. "
             "2026-12-13: optional per-encoder quantization floor for test tones. "
             "2026-12-14: preserve quiet stereo bands in sparse 256 kb/s AAC-ELD frames. "
-            "On 2026-12-15 LibrePods extended the stereo adjustment to weak tones beside broadband sound.")
+            "On 2026-12-15 LibrePods extended the stereo adjustment to weak tones beside broadband sound. "
+            "2026-12-26: adjust the music band crossing 8 kHz and limit single-line gain.")
         file(WRITE "${PCM_HEADER}" "/* ${PCM_NOTICE} */\n${PCM_SOURCE}")
         # Only the private translation unit knows FDK's opaque handle layout.
         # Always read the unmodified file, including on repeated configuration.
@@ -76,7 +77,7 @@ function(eld_add_private_owned_fdk)
             file(READ "${fdk_SOURCE_DIR}/${PSY_DIR}/${UNIT}" SOURCE)
             string(REPLACE "\r\n" "\n" SOURCE "${SOURCE}")
             if(UNIT STREQUAL "psy_configuration.h")
-                string(REPLACE "} PSY_CONFIGURATION;" "  bool sparseStereo;\n} PSY_CONFIGURATION;" SOURCE "${SOURCE}")
+                string(REPLACE "} PSY_CONFIGURATION;" "  bool sparseStereo;\n  bool musicStereo;\n} PSY_CONFIGURATION;" SOURCE "${SOURCE}")
             else()
                 set(INIT "useIS, useMS, &(hPsy->psyConf[0]), filterBank);")
                 string(REPLACE "${INIT}"
@@ -99,6 +100,35 @@ function(eld_add_private_owned_fdk)
         endforeach()
         configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/owned_fdk_stereo.inc"
             "${FDK_BUILD_SOURCE}/${PSY_DIR}/owned_fdk_stereo.inc" COPYONLY)
+        # Apply the single-coefficient correction after allocation, before
+        # writing the bitstream. The hearing initializer opts out per handle.
+        configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/owned_fdk_gain.inc"
+            "${FDK_BUILD_SOURCE}/${PSY_DIR}/owned_fdk_gain.inc" COPYONLY)
+        file(READ "${fdk_SOURCE_DIR}/${PSY_DIR}/aacenc.cpp" SOURCE)
+        string(REPLACE "\r\n" "\n" SOURCE "${SOURCE}")
+        set(INIT "  ErrorStatus = FDKaacEnc_QCOutInit(")
+        set(WRITE "    ErrorStatus = FDKaacEnc_WriteBitstream(")
+        set(HEADER "#include \"aacenc.h\"")
+        foreach(ANCHOR IN ITEMS HEADER INIT WRITE)
+            string(FIND "${SOURCE}" "${${ANCHOR}}" MATCH_INDEX)
+            if(MATCH_INDEX EQUAL -1)
+                message(FATAL_ERROR "Pinned FDK AAC encoder changed at ${ANCHOR}")
+            endif()
+        endforeach()
+        string(REPLACE "${HEADER}" "${HEADER}\n#include \"owned_fdk_gain.inc\"" SOURCE "${SOURCE}")
+        string(REPLACE "${INIT}" [=[  hAacEnc->psyKernel->psyConf[0].musicStereo =
+      hAacEnc->psyKernel->psyConf[0].sparseStereo &&
+      config->audioObjectType == AOT_ER_AAC_ELD && config->bitrateMode == AACENC_BR_MODE_CBR;
+  ErrorStatus = FDKaacEnc_QCOutInit(]=] SOURCE "${SOURCE}")
+        string(REPLACE "${WRITE}" [=[    if (hAacEnc->psyKernel->psyConf[0].musicStereo &&
+        cm->nElements == 1 && cm->elInfo[0].elType == ID_CPE &&
+        psyOut->psyOutElement[0]->toolsInfo.msDigest == MS_NONE) {
+      for (INT ch = 0; ch < 2; ++ch)
+        limitQuietGain(psyOut->psyOutElement[0]->psyOutChannel[ch],
+                       qcOut->qcElement[0]->qcOutChannel[ch]);
+    }
+    ErrorStatus = FDKaacEnc_WriteBitstream(]=] SOURCE "${SOURCE}")
+        file(WRITE "${FDK_BUILD_SOURCE}/${PSY_DIR}/aacenc.cpp" "/* ${PCM_NOTICE} */\n${SOURCE}")
         file(WRITE "${FDK_BUILD_SOURCE}/LIBREPODS-MODIFICATIONS.txt" "${PCM_NOTICE}\n")
         set(OWNED_PCM_BITS 32)
     endif()

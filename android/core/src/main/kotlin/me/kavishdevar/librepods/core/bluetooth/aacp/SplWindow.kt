@@ -28,8 +28,15 @@ internal class SplWindow(
         var beat = start
         var state = NoiseCheck(NoisePhase.STARTING)
         var first: List<Double>? = null
+        var completed = false
         progress(state)
-        while (now() - start < 20_000 && allowed()) {
+        while (true) {
+            // A failed heartbeat can itself take us past the deadline.
+            if (now() - start >= 20_000) {
+                completed = true
+                break
+            }
+            if (!allowed()) break
             val sample = current() ?: break
             if (!sample.sameProvider(before)) break
             val elapsed = now() - start
@@ -46,8 +53,12 @@ internal class SplWindow(
             wait(100)
         }
         progress(state.copy(phase = NoisePhase.STOPPING))
-        val lastRoom = if (now() - start >= 20_000 && state.varied && allowed())
-            current()?.takeIf { it.sameProvider(before) && it.received > before.received }?.room else null
+        val lastRoom = if (completed && state.varied && allowed()) {
+            current()?.takeIf {
+                it.sameProvider(before) && it.received > before.received &&
+                    it.ageMs?.let { age -> age in 0L..500L } == true && it.bandsDb.size == 8
+            }?.room
+        } else null
         return state.copy(phase = if (first == null) NoisePhase.NO_DATA else NoisePhase.DONE,
             finalRoom = lastRoom)
     }

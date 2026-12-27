@@ -11,21 +11,25 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToKey
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifier
 import me.kavishdevar.librepods.core.data.StemAction
 import me.kavishdevar.librepods.core.data.StemCameraAction
 import me.kavishdevar.librepods.core.data.StemPressType
+import me.kavishdevar.librepods.core.devices.AirPodsModel
 import me.kavishdevar.librepods.core.devices.AppleSettings
 import me.kavishdevar.librepods.core.devices.AppleState
 import me.kavishdevar.librepods.core.devices.CallControlAction
 import me.kavishdevar.librepods.core.devices.StemGestureControlState
+import me.kavishdevar.librepods.core.devices.stemCapabilities
 import me.kavishdevar.librepods.presentation.design.DesignSystem
 import me.kavishdevar.librepods.presentation.design.LibrePodsTheme
 import org.junit.Assert.assertEquals
@@ -45,6 +49,23 @@ import org.robolectric.annotation.LooperMode
 @LooperMode(LooperMode.Mode.PAUSED)
 class StemControlsScreenTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun liveTelemetryLeavesTheHubUnchangedWhileConnectionCallAndControlUpdatesReachIt() {
+        val state = AppleState(controlSession = 4)
+        val controls = StemGestureControlState(session = 4, ownerGeneration = state.stemActionGeneration,
+            eligible = true, desiredMask = 7, requestedMask = 7, requestedButtonSend = false)
+        val ready = StemControlsStatus(true, null, null)
+        assertEquals(ready, state.stemControlsStatus(controls, true))
+        assertEquals(ready, state.copy(conversationAwarenessSequence = 3, sensorStreamingConfig = 42)
+            .stemControlsStatus(controls, true))
+        val call = ControlCommandIdentifier.CALL_MANAGEMENT_CONFIG
+        val reported = state.copy(controlStates = mapOf(call to byteArrayOf(0, 3)))
+        assertEquals(ready.copy(endCallSinglePress = false), reported.stemControlsStatus(controls, true))
+        assertEquals(ready.copy(endCallSinglePress = true), reported.copy(requestedControls = mapOf(call to byteArrayOf(0, 2)))
+            .stemControlsStatus(controls, true))
+        assertEquals(R.string.stem_ui_unapplied, state.stemControlsStatus(controls.copy(requestedMask = null), true).actionNotice)
+        assertEquals(false, state.copy(controlSession = 0).stemControlsStatus(controls, true).hasSession)
+    }
 
     @Test fun staleOrIncompleteRequestsNeverStandInForTheCurrentControls() {
         val state = AppleState(controlSession = 4)
@@ -132,6 +153,7 @@ class StemControlsScreenTest {
         }
     }
 
+    @Config(qualifiers = "en-rUS-w360dp-h480dp-mdpi")
     @Test fun hubKeepsCameraCallsAndGestureDetailsReachableWithoutDiagnostics() {
         var cameraClicks = 0
         var gestureClicks = 0
@@ -148,8 +170,13 @@ class StemControlsScreenTest {
             }
         }
         compose.onNodeWithText("Connect AirPods to change these controls.").assertIsDisplayed()
+        compose.onNodeWithTag("stem-gesture-settings").assertDoesNotExist()
+        val list = compose.onNode(hasScrollToIndexAction())
+        list.performScrollToKey("actions")
         compose.onNodeWithTag("stem-camera-control").performScrollTo().assertIsEnabled().performClick()
+        list.performScrollToKey("calls")
         compose.onNodeWithText("Hang Up").performScrollTo().performClick()
+        list.performScrollToKey("gestures")
         compose.onNodeWithTag("stem-gesture-settings").performScrollTo().performClick()
         compose.onNodeWithTag("camera-diagnostics-capture").assertDoesNotExist()
         compose.onNodeWithText("Host control requested").assertDoesNotExist()
@@ -243,6 +270,7 @@ class StemControlsScreenTest {
     }
 
     @Test fun rightTriplePressCanBeAssignedConversationAwareness() {
+        val capabilities = AirPodsModel.AIRPODS_4_ANC.stemCapabilities
         var route by mutableStateOf<Pair<String, StemPressType>?>(null)
         val assignments = mutableListOf<Triple<String, StemPressType, StemAction>>()
         compose.setContent {
@@ -255,23 +283,59 @@ class StemControlsScreenTest {
                         navigateToPressAction = { side, type -> route = side to type },
                         navigateToLongPress = {}, navigateToCameraControl = {},
                         navigateToCallControl = {}, navigateToGestureSettings = {},
-                        supportsConversationAwareness = true,
+                        capabilities = capabilities,
                     )
                 } else {
                     StemPressActionContent(
                         settings = AppleSettings(), bud = target.first, press = target.second.name,
                         connected = true, writing = false, error = null, navigateBack = {},
                         onAction = { assignments += Triple(target.first, target.second, it) },
-                        supportsConversationAwareness = true,
+                        capabilities = capabilities,
                     )
                 }
             }
         }
         compose.onNodeWithTag("stem-right-TRIPLE_PRESS").performScrollTo().performClick()
+        compose.onNodeWithTag("stem-action-TOGGLE_HEARING_AID").assertDoesNotExist()
         compose.onNodeWithTag("stem-action-TOGGLE_CONVERSATION_AWARENESS").performScrollTo().performClick()
         compose.runOnIdle {
             assertEquals(listOf(Triple("right", StemPressType.TRIPLE_PRESS, StemAction.TOGGLE_CONVERSATION_AWARENESS)), assignments)
         }
+    }
+
+    @Test fun leftDoublePressCanToggleHearingAidAndKeepsItsAssignmentAcrossModelChanges() {
+        var model by mutableStateOf(AirPodsModel.UNKNOWN)
+        var settings by mutableStateOf(AppleSettings())
+        val actions = mutableListOf<StemAction>()
+        val explanation = RuntimeEnvironment.getApplication().getString(R.string.stem_ui_hearing_aid_description)
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Apple) {
+                StemPressActionContent(
+                    settings = settings, bud = "left", press = "DOUBLE_PRESS", connected = true,
+                    writing = false, error = null, navigateBack = {}, capabilities = model.stemCapabilities,
+                    onAction = {
+                        actions += it
+                        settings = settings.copy(leftDoublePressAction = it)
+                    },
+                )
+            }
+        }
+        val hearingAid = compose.onNodeWithTag("stem-action-TOGGLE_HEARING_AID")
+        hearingAid.assertDoesNotExist()
+        compose.onNodeWithTag("stem-action-TOGGLE_CONVERSATION_AWARENESS").assertDoesNotExist()
+        compose.runOnIdle { model = AirPodsModel.AIRPODS_PRO_2_USBC }
+        compose.onNodeWithText(explanation).assertDoesNotExist()
+        compose.onNodeWithText("Toggle Hearing Aid").performScrollTo().assertIsEnabled().performClick()
+        hearingAid.assertIsSelected()
+        compose.onNodeWithText(explanation).performScrollTo().assertIsDisplayed()
+        compose.runOnIdle { model = AirPodsModel.AIRPODS_4_ANC }
+        hearingAid.performScrollTo().assertIsSelected().assertIsNotEnabled().performClick()
+        compose.onNodeWithText("Unavailable on these AirPods").assertIsDisplayed()
+        compose.onNodeWithText(explanation).assertDoesNotExist()
+        compose.onNodeWithTag("stem-action-TOGGLE_CONVERSATION_AWARENESS").assertIsEnabled()
+        compose.runOnIdle { model = AirPodsModel.AIRPODS_PRO_3 }
+        hearingAid.assertIsSelected().assertIsEnabled()
+        compose.runOnIdle { assertEquals(listOf(StemAction.TOGGLE_HEARING_AID), actions) }
     }
 
     @Test fun unsupportedConversationAwarenessIsHiddenUnlessAlreadySavedAndNeverRewritten() {
@@ -282,7 +346,7 @@ class StemControlsScreenTest {
                 StemPressActionContent(
                     settings = settings, bud = "right", press = "TRIPLE_PRESS", connected = true,
                     writing = false, error = null, navigateBack = {}, onAction = { actions += it },
-                    supportsConversationAwareness = false,
+                    capabilities = AirPodsModel.UNKNOWN.stemCapabilities,
                 )
             }
         }

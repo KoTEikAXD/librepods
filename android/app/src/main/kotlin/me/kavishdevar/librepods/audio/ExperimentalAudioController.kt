@@ -15,12 +15,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import me.kavishdevar.librepods.core.devices.AppleDevice
 import me.kavishdevar.librepods.shizuku.ShizukuAudioClient
+import me.kavishdevar.librepods.utils.captureRecoveryMediaOwner
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Owns microphone capture and restores the selected pair's native playback afterward. */
 class ExperimentalAudioController(
     private val context: Context,
     private val device: AppleDevice,
+    private val callActive: () -> Boolean,
     private val onMicrophoneActive: (Boolean) -> Unit,
 ) : AutoCloseable {
     val bridge = ShizukuAudioClient(context)
@@ -224,10 +227,10 @@ class ExperimentalAudioController(
     }
 
     private fun recoverPlayback(session: Long) {
-        val socket = microphone.transportFor(session) ?: return microphone.completeRecovery(session, false)
+        // A handoff can keep the microphone socket alive while recovery waits for the main thread.
+        val sameMediaOwner = captureRecoveryMediaOwner(device.state)
         scope.launch {
-            fun current() = !closed && aacp.ownsAudioSocket(socket) &&
-                microphone.state.value.generation == session && microphone.state.value.phase == MicrophonePhase.RECOVERING
+            fun current() = !closed && microphone.ownsRecovery(session)
             val callStopped = synchronized(lock) {
                 val permit = callStopRecovery?.takeIf { it.second == session }
                 if (permit == null) false else {
@@ -236,11 +239,19 @@ class ExperimentalAudioController(
                 }
             }
             if (callStopped) return@launch
-            val restored = recoverMicrophonePlayback(::current,
+            // A handset call can leave the AirPods idle. Once the bridge observes a call,
+            // even a failed join must not fall through to a profile cycle after it ends.
+            val interrupted = AtomicBoolean()
+            fun ownsPlayback(): Boolean {
+                if (interrupted.get()) return false
+                if (runCatching(callActive).getOrDefault(true)) interrupted.set(true)
+                return !interrupted.get() && current() && sameMediaOwner?.invoke() == true
+            }
+            val restored = recoverMicrophonePlayback(::ownsPlayback,
                 { microphone.canKeepPlayback(session) },
-                { bridge.connectNativePlayback(device.macAddress.value, ::current) },
-                { bridge.restoreNativePlayback(device.macAddress.value, ::current) })
-            microphone.completeRecovery(session, restored && current())
+                { bridge.connectNativePlayback(device.macAddress.value, ::ownsPlayback) },
+                { bridge.restoreNativePlayback(device.macAddress.value, ::ownsPlayback) })
+            microphone.completeRecovery(session, restored && ownsPlayback())
         }
     }
 

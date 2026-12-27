@@ -6,8 +6,10 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import me.kavishdevar.librepods.core.bluetooth.MacAddress
@@ -16,6 +18,7 @@ import me.kavishdevar.librepods.core.data.apple.MotionReport
 import me.kavishdevar.librepods.core.devices.AppleDevice
 import me.kavishdevar.librepods.core.devices.AppleMetadata
 import me.kavishdevar.librepods.core.devices.AppleState
+import me.kavishdevar.librepods.core.utils.MotionSample
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -57,11 +60,15 @@ class SpatialMotionCaptureTest {
         target.device.startHeadTracking(otherOwner)
         val directory = temporary.newFolder("raw")
         val ticks = AtomicLong(1_000)
-        val source = flow<MotionReport?> {
-            emit(report(999_999))
-            repeat(600) { emit(report(it.toLong())) }
+        val source = flow<MotionSample?> {
+            emit(MotionSample(report(999_999), 999L))
+            repeat(600) {
+                val receipt = 1_001L + it
+                ticks.set(receipt + 10_000L)
+                emit(MotionSample(report(it.toLong()), receipt))
+            }
         }
-        val result = SpatialMotionCapture(directory, source, ticks::getAndIncrement)
+        val result = SpatialMotionCapture(directory, source, ticks::get)
             .capture(SpatialMotionCaptureRequest(MAC.lowercase(), "yaw"), target.device, { true })
         assertEquals(500, result.samples)
         assertEquals("Sample limit reached.", result.reason)
@@ -101,19 +108,46 @@ class SpatialMotionCaptureTest {
         verify(target.device, never()).stopHeadTracking()
     }
 
+    @Test fun expiredReadsAreSkippedAndASensorResetStopsCaptureBeforeANewReport() = runBlocking {
+        val target = Target()
+        val now = AtomicLong(100)
+        val source = flow<MotionSample?> {
+            now.set(300_000_000L)
+            emit(MotionSample(report(1), 200))
+            emit(MotionSample(report(2), 299_000_000))
+            emit(null)
+            emit(MotionSample(report(3), 300_000_000))
+        }
+        val result = SpatialMotionCapture(temporary.newFolder(), source, now::get)
+            .capture(SpatialMotionCaptureRequest(MAC, "pitch"), target.device, { true })
+        assertEquals(1, result.samples)
+        assertEquals("Motion stream changed.", result.reason)
+        val saved = JSONObject(requireNotNull(result.file).readLines().last())
+        assertEquals(299_000_000L, saved.getLong("arrival_ns"))
+        assertEquals(2L, saved.getJSONObject("report").getLong("counter"))
+        assertSame(target.started.single(), target.stopped.single())
+    }
+
     @Test fun disconnectOrMotionOffClosesTheFileAndReleasesOnlyTheCaptureOwner() = runBlocking {
-        for (disconnect in listOf(true, false)) {
+        for (change in 0..5) {
             val target = Target()
             val current = AtomicBoolean(true)
             val arrivals = AtomicLong(123)
             val source = flow<MotionReport?> {
                 emit(null)
                 emit(report(1))
-                if (disconnect) current.set(false)
-                else target.states.value = AppleState(headTrackingState = BuddyState.INACTIVE)
+                val live = target.states.value
+                when (change) {
+                    0 -> current.set(false)
+                    1 -> target.states.value = live.copy(headTrackingState = BuddyState.INACTIVE)
+                    2 -> target.states.value = live.copy(controlSession = 2)
+                    3 -> target.states.value = live.copy(stemOwnerGeneration = 1)
+                    4 -> target.states.value = live.copy(stemPrimaryGeneration = 2)
+                    5 -> target.states.value = live.copy(budRoleRaw = listOf(1, 0))
+                }
                 emit(report(2))
             }
-            val result = SpatialMotionCapture(temporary.newFolder(), source, arrivals::getAndIncrement)
+            val result = SpatialMotionCapture(temporary.newFolder(), source.timed(arrivals), arrivals::get)
                 .capture(SpatialMotionCaptureRequest(MAC, "pitch"), target.device, current::get)
             assertEquals(1, result.samples)
             assertTrue(result.reason.startsWith("Stopped:"))
@@ -134,7 +168,7 @@ class SpatialMotionCaptureTest {
                 target.states.value = target.states.value.copy(leftIsPrimary = !leftIsPrimary)
                 emit(report(2))
             }
-            val result = SpatialMotionCapture(temporary.newFolder(), source, arrivals::getAndIncrement)
+            val result = SpatialMotionCapture(temporary.newFolder(), source.timed(arrivals), arrivals::get)
                 .capture(SpatialMotionCaptureRequest(MAC, "yaw"), target.device, { true })
             assertEquals(1, result.samples)
             assertEquals("Stopped: primary bud changed.", result.reason)
@@ -150,7 +184,7 @@ class SpatialMotionCaptureTest {
         val target = Target()
         val collecting = CompletableDeferred<Unit>()
         val arrivals = AtomicLong(123)
-        val blocked = SpatialMotionCapture(temporary.newFolder(), flow<MotionReport?> {
+        val blocked = SpatialMotionCapture(temporary.newFolder(), flow<MotionSample?> {
             emit(null)
             collecting.complete(Unit)
             awaitCancellation()
@@ -158,7 +192,7 @@ class SpatialMotionCaptureTest {
         val first = async { blocked.capture(SpatialMotionCaptureRequest(MAC, "neutral"), target.device, { true }) }
         try {
             withTimeout(2_000) { collecting.await() }
-            val second = SpatialMotionCapture(temporary.newFolder(), flowOf(null, report(1)), arrivals::getAndIncrement)
+            val second = SpatialMotionCapture(temporary.newFolder(), flowOf(null, report(1)).timed(arrivals), arrivals::get)
                 .capture(SpatialMotionCaptureRequest(MAC, "roll"), target.device, { true })
             assertNull(second.file)
             assertEquals(0, second.samples)
@@ -168,7 +202,7 @@ class SpatialMotionCaptureTest {
             first.cancelAndJoin()
             assertSame(target.started.single(), target.stopped.single())
 
-            val retry = SpatialMotionCapture(temporary.newFolder(), flowOf(null, report(2)), arrivals::getAndIncrement)
+            val retry = SpatialMotionCapture(temporary.newFolder(), flowOf(null, report(2)).timed(arrivals), arrivals::get)
                 .capture(SpatialMotionCaptureRequest(MAC, "roll"), target.device, { true })
             assertEquals(1, retry.samples)
             assertEquals(2, target.started.size)
@@ -188,7 +222,7 @@ class SpatialMotionCaptureTest {
             emit(report(2).copy(timestampNs = 1_020_000_000))
             emit(report(1).copy(timestampNs = 1_030_000_000)) // A real backward step still stops capture.
         }
-        val result = SpatialMotionCapture(temporary.newFolder(), source, arrivals::getAndIncrement)
+        val result = SpatialMotionCapture(temporary.newFolder(), source.timed(arrivals), arrivals::get)
             .capture(SpatialMotionCaptureRequest(MAC, "roll"), target.device, { true })
         assertEquals(3, result.samples)
         assertTrue(result.reason.contains("counter moved backward"))
@@ -206,7 +240,7 @@ class SpatialMotionCaptureTest {
             emit(null)
             for (counter in counters) emit(report(counter))
         }
-        val result = SpatialMotionCapture(temporary.newFolder(), source, arrivals::getAndIncrement)
+        val result = SpatialMotionCapture(temporary.newFolder(), source.timed(arrivals), arrivals::get)
             .capture(SpatialMotionCaptureRequest(MAC, "roll"), target.device, { true })
         assertEquals(3, result.samples)
         assertTrue(result.reason.contains("counter moved backward"))
@@ -221,7 +255,7 @@ class SpatialMotionCaptureTest {
         val target = Target()
         val arrivals = AtomicLong(100)
         val unknown = report(1).copy(timestampNs = null, counter = null)
-        val result = SpatialMotionCapture(temporary.newFolder(), flowOf(null, unknown), arrivals::getAndIncrement)
+        val result = SpatialMotionCapture(temporary.newFolder(), flowOf(null, unknown).timed(arrivals), arrivals::get)
             .capture(SpatialMotionCaptureRequest(MAC, "neutral"), target.device, { true })
         assertEquals(1, result.samples)
         val raw = JSONObject(requireNotNull(result.file).readLines()[1]).getJSONObject("report")
@@ -234,7 +268,7 @@ class SpatialMotionCaptureTest {
     @Test fun aCaptureWithoutMotionEndsAtItsExplicitOneSecondDeadline() = runBlocking {
         val target = Target()
         val arrivals = AtomicLong(100)
-        val source = flow<MotionReport?> { emit(null); awaitCancellation() }
+        val source = flow<MotionSample?> { emit(null); awaitCancellation() }
         val result = withTimeout(3_000) {
             SpatialMotionCapture(temporary.newFolder(), source, arrivals::getAndIncrement)
                 .capture(SpatialMotionCaptureRequest(MAC, "neutral", 1), target.device, { true })
@@ -260,6 +294,9 @@ class SpatialMotionCaptureTest {
     }
 
     companion object {
+        private fun Flow<MotionReport?>.timed(clock: AtomicLong) = map { report ->
+            report?.let { MotionSample(it, clock.incrementAndGet()) }
+        }
         private const val MAC = "00:AA:22:33:44:55"
         private fun report(counter: Long) = MotionReport(
             timestampNs = 12_000_000 + counter,

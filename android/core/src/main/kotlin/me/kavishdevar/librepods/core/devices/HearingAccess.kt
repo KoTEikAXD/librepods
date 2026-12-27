@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothSocket
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -16,15 +17,44 @@ import me.kavishdevar.librepods.core.bluetooth.att.types.HearingSelfCheckBaselin
 import me.kavishdevar.librepods.core.bluetooth.att.types.SavedHearingDiagnostics
 import me.kavishdevar.librepods.core.data.apple.BuddyState
 
+/** A primary can change and return to the same side without replacing the control socket. */
+internal class HearingRoute(initial: AppleState) {
+    private val ownerGeneration = initial.stemOwnerGeneration
+    private val primaryGeneration = initial.stemPrimaryGeneration
+    private val primary = initial.budRoleRaw.firstOrNull()
+    private val metadata = initial.liveFirmwareMetadata
+
+    fun matches(live: AppleState): Boolean = !live.stemPrimarySwitching &&
+        ownerGeneration == live.stemOwnerGeneration && primaryGeneration == live.stemPrimaryGeneration &&
+        primary == live.budRoleRaw.firstOrNull() && metadata == live.liveFirmwareMetadata
+}
+
 /** Only a real device observation can serve as the baseline for a restore. */
 class HearingReading internal constructor(
     val profile: HearingBackup,
     internal val session: Long,
     internal val owner: Any,
+    internal val route: HearingRoute,
 )
 
 suspend fun AppleDevice.readHearingBackup(session: Long, pair: String): HearingReading? =
     withHearingBackup(session, pair, false) { it.reading() }
+
+/** A verified, re-opened backup and the reviewed reading must refer to the same settings.
+ * The restore transaction checks the session and a fresh snapshot again before its single
+ * fitting write, then verifies all settings against the target. */
+suspend fun AppleDevice.applyAudiogram(
+    reviewed: HearingReading, left: FloatArray, right: FloatArray, backup: () -> HearingBackup?,
+): HearingRestoreResult = restoreHearingBackup(reviewed, HearingRestore(reviewed.profile) {
+    backup()?.let { reviewed.audiogramTarget(it, left, right) }
+})
+
+internal fun HearingReading.audiogramTarget(
+    backup: HearingBackup, left: FloatArray, right: FloatArray,
+): HearingBackup? {
+    if (backup.changesFrom(profile).isNotEmpty()) return null
+    return profile.withAudiogram(left, right)
+}
 
 /** A saved-results read is independent of permission to read or replace a fitting. */
 @ConsistentCopyVisibility
@@ -103,16 +133,17 @@ suspend fun AppleDevice.readSpeakerCheck(target: SavedDiagnosticsTarget): SavedH
 }
 
 suspend fun AppleDevice.restoreHearingBackup(saved: HearingBackup, reviewed: HearingReading): HearingRestoreResult =
-    withHearingBackup(reviewed.session, saved.pair, true) { access ->
-        if (access.socket !== reviewed.owner) HearingRestoreResult.RECHECK
+    restoreHearingBackup(reviewed, HearingRestore(saved, reviewed.profile))
+
+private suspend fun AppleDevice.restoreHearingBackup(reviewed: HearingReading, restore: HearingRestore): HearingRestoreResult =
+    withHearingBackup(reviewed.session, reviewed.profile.pair, true) { access ->
+        if (access.socket !== reviewed.owner || !reviewed.route.matches(state.value)) HearingRestoreResult.RECHECK
         else {
             var attempted = false
             var verified = false
             try {
-                HearingRestore(saved, reviewed.profile).run(access::read) { before, step ->
-                    attempted = true
-                    access.apply(before, step)
-                }.also { verified = it == HearingRestoreResult.RESTORED }
+                restore.run(access::read, { attempted = true }, access::apply)
+                    .also { verified = it == HearingRestoreResult.RESTORED }
             } finally {
                 if (attempted && !verified) updateState { live ->
                     if (live.controlSession == reviewed.session) live.copy(hearingRestoreUnconfirmed = true) else live
@@ -121,12 +152,19 @@ suspend fun AppleDevice.restoreHearingBackup(saved: HearingBackup, reviewed: Hea
         }
     } ?: HearingRestoreResult.RECHECK
 
+val AppleState.awaitingHearingReports: Boolean
+    get() = gainSwipeUnconfirmed || boostUnconfirmed || hearingModes.hearingAidRequested != null
+
+private fun AppleState.hearingSettingsSettled(): Boolean {
+    if (awaitingHearingReports || hearingModes.pending != null || hearingModes.uncertain != null) return false
+    return !accommodationsRequest.pending && accommodationsRequest.requested == null &&
+        accommodationsRequest.result != AccommodationsResult.UNCONFIRMED
+}
+
 internal fun AppleState.backupReady(writing: Boolean, caseCheck: Boolean = false): Boolean {
-    if (!liveWearReport || hearingRestoreUnconfirmed || gainSwipeUnconfirmed || !localControlPermitted ||
-        hearingModes.pending != null || hearingModes.uncertain != null ||
-        accommodationsRequest.pending || accommodationsRequest.requested != null ||
-        accommodationsRequest.result == AccommodationsResult.UNCONFIRMED ||
-        hrmState != BuddyState.INACTIVE || headTrackingState != BuddyState.INACTIVE) return false
+    if (!liveWearReport || hearingRestoreUnconfirmed) return false
+    if (!localControlPermitted || stemPrimarySwitching || !hearingSettingsSettled()) return false
+    if (hrmState != BuddyState.INACTIVE || headTrackingState != BuddyState.INACTIVE) return false
     return listOf(DeviceComponent.LEFT, DeviceComponent.RIGHT).all { side ->
         val status = componentState.singleOrNull { it.component == side }?.status
         status.permitsHearingAccess(writing, caseCheck)
@@ -151,9 +189,7 @@ internal class HearingAccess(
     private val att get() = device.att
     private val link get() = device.aacp
     private val state get() = device.state.value
-    private val generation = state.stemOwnerGeneration
-    private val ownerMetadata = state.liveFirmwareMetadata
-    private val primary = state.budRoleRaw.firstOrNull()
+    private val route = HearingRoute(state)
     private var attOwner: Any? = null
 
     fun current(): Boolean = ownsRoute() && device.idleForStemTest()
@@ -161,14 +197,13 @@ internal class HearingAccess(
     // The seal check has its own guarded player. Its audio must not invalidate its lease.
     fun ownsRoute(): Boolean {
         val live = state
-        return live.controlSession == session && session > 0 && live.liveFirmwareMetadata == ownerMetadata &&
-            generation == live.stemOwnerGeneration && live.budRoleRaw.firstOrNull() == primary &&
+        return live.controlSession == session && session > 0 && route.matches(live) &&
             device.connectionState.value == ConnectionState.CONNECTED &&
             link.captureSettingsSocket() === socket && (attOwner == null || att.ownsSession(attOwner)) &&
             !link.firmwareOperation.value.busy && live.backupReady(writing, caseCheck)
     }
 
-    suspend fun reading(): HearingReading? = read()?.let { HearingReading(it, session, socket) }
+    suspend fun reading(): HearingReading? = read()?.let { HearingReading(it, session, socket, route) }
 
     suspend fun read(): HearingBackup? {
         val start = state
@@ -182,7 +217,7 @@ internal class HearingAccess(
             !transparency.contentEquals(att.readCharacteristic(ATTHandle.TRANSPARENCY, ::current)) ||
             !current() || !sameControls(baseline)) return null
         synchronized(link) {
-            if (!link.ownsAudioSocket(socket) || state.controlSession != session) return null
+            if (!ownsRoute() || !sameControls(baseline)) return null
             if (!state.hearingAidData.contentEquals(fitting)) publish(ATTHandle.HEARING_AID, fitting)
             if (!state.transparencyData.contentEquals(transparency)) publish(ATTHandle.TRANSPARENCY, transparency)
         }
@@ -194,7 +229,7 @@ internal class HearingAccess(
         return before.changesFrom(now).isEmpty()
     }
 
-    suspend fun apply(before: HearingBackup, step: HearingRestore.Step): Boolean {
+    suspend fun apply(before: HearingBackup, step: HearingRestore.Step, markAttempt: () -> Unit): Boolean {
         fun unchanged() = writing && current() && sameControls(before) &&
             state.hearingAidData.contentEquals(before.fitting) && state.transparencyData.contentEquals(before.transparency)
         if (!unchanged()) return false
@@ -212,8 +247,17 @@ internal class HearingAccess(
         }
 
         // Send only a validated, single-record change. A successful socket write isn't confirmation.
-        val prior = state
-        if (!current() || !link.sendAudioPacket(socket, step.bytes) { check(unchanged()) }) return false
+        lateinit var prior: AppleState
+        val caller = currentCoroutineContext()
+        val sent = link.sendAudioPacket(socket, step.bytes) {
+            check(unchanged())
+            caller.ensureActive()
+            // A repeated PME report while waiting for the socket predates the source change.
+            prior = state
+            markAttempt()
+        }
+        caller.ensureActive()
+        if (!sent) return false
         fun confirmed(): Boolean {
             val live = state
             val modes = live.hearingModes
@@ -221,8 +265,7 @@ internal class HearingAccess(
                 HearingChange.ACTIVATION -> modes.hearingRevision > prior.hearingModes.hearingRevision &&
                     modes.hearingReport.contentEquals(step.bytes)
                 HearingChange.SOURCE -> modes.confirmsBackupSource(prior.hearingModes, step.bytes)
-                HearingChange.DESTINATIONS -> modes.pmeRevision > prior.hearingModes.pmeRevision &&
-                    modes.pmeReport?.let { it[10] == step.bytes[10] && it[11] == step.bytes[11] } == true
+                HearingChange.DESTINATIONS -> modes.confirmsBackupDestinations(prior.hearingModes, step.bytes)
                 HearingChange.GAIN_SWIPE -> live.controlStates[HPS_GAIN_SWIPE] !== prior.controlStates[HPS_GAIN_SWIPE] &&
                     live.controlStates[HPS_GAIN_SWIPE]?.singleOrNull() == step.bytes[7]
                 else -> false
@@ -241,3 +284,9 @@ internal class HearingAccess(
 internal fun HearingModes.confirmsBackupSource(before: HearingModes, command: ByteArray) =
     assistRevision > before.assistRevision && assistReport.contentEquals(command) &&
         pmeRevision > before.pmeRevision && pmeReport != null
+
+// A legacy write can change only the curves. Byte 9 is enrollment in the report, selector 2 in the command.
+internal fun HearingModes.confirmsBackupDestinations(before: HearingModes, command: ByteArray): Boolean {
+    val enrollment = before.pmeReport?.get(9) ?: return false
+    return pmeRevision > before.pmeRevision && pmeReport.contentEquals(command.copyOf().apply { this[9] = enrollment })
+}

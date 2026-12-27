@@ -25,7 +25,7 @@ void send_packet_type(uint16_t handle,uint16_t mask) {
     if(cancel_packet_send) { cancel_packet_send=false; pixel17_game_cancel_owner(42); }
 }
 void packet_event(std::initializer_list<uint8_t> bytes) {
-    packet_policy.event(bytes.begin(),bytes.size()); pixel17_game_packet_changed();
+    packet_policy.event(bytes.begin(),bytes.size(),clock_us); pixel17_game_packet_changed();
 }
 void packet_changed(uint16_t mask) {
     packet_event({0x1d,5,0,uint8_t(route.acl_handle),uint8_t(route.acl_handle>>8),uint8_t(mask),uint8_t(mask>>8)});
@@ -97,10 +97,13 @@ int main(int argc,char** argv) {
     const std::string scenario=argv[1];
     const bool priority=scenario.rfind("priority-",0)==0;
     const bool with_packets=priority || scenario.rfind("packets-",0)==0;
-    if(with_packets) {
+    const auto connected=[] {
         const auto o=expected();
         packet_event({3,11,0,uint8_t(o.acl_handle),uint8_t(o.acl_handle>>8),
             o.peer[5],o.peer[4],o.peer[3],o.peer[2],o.peer[1],o.peer[0],1,0});
+    };
+    if(with_packets) {
+        connected();
         if(scenario!="packets-no-baseline") packet_changed((priority && scenario!="priority-media-mask") || scenario=="packets-no-change"?0xee1c:0xcc18);
     }
     const auto bindings=Pixel17MainBindings{&loop,Loop::construct,Loop::post,Loop::destroy,now,nullptr};
@@ -111,12 +114,24 @@ int main(int argc,char** argv) {
     const auto submit=[&](Pixel17GameOperation op) {
         return pixel17_game_submit(op,42,expected(),(clock_us+5000000)*1000);
     };
+    const auto tick=[&]{ pixel17_game_runtime_monitor_for_test(); loop.run(); };
+    const auto reconnect=[&] {
+        const auto count=radio.transmissions, masks=packet_commands.size();
+        packet_event({5,4,0,uint8_t(route.acl_handle),uint8_t(route.acl_handle>>8),0x13});
+        connected(); packet_changed(0xcc08); tick(); // Same handle, new link before the next poll.
+        const auto state=pixel17_game_status();
+        assert(!state.busy && !state.holding && !state.restore_pending);
+        assert(radio.transmissions==count && packet_commands.size()==masks);
+        assert(submit(Pixel17GameOperation::Prepare)>state.serial); loop.run();
+        assert(radio.transmissions==count+1 && radio.command[8]==0x27);
+        pixel17_game_cancel_owner(42); radio.reply(read_event(320)); loop.run();
+        assert(radio.transmissions==count+1 && packet_commands.size()==masks);
+    };
     assert(pixel17_game_status().supported);
     assert(pixel17_game_status().version == 7);
     assert(pixel17_game_refresh()); loop.run(); assert(refreshes==1);
     if(priority) {
         const auto serial=submit(Pixel17GameOperation::Prepare); assert(serial); loop.run();
-        const auto tick=[&]{ pixel17_game_runtime_monitor_for_test(); loop.run(); };
         const auto reply=[&](uint8_t status){ radio.reply({0x0e,4,1,0x57,0xfc,status}); loop.run(); };
         const auto sent=[&](uint8_t value){
             assert(radio.command[8]==0x57 && radio.command[9]==0xfc && radio.command[13]==value);
@@ -130,10 +145,11 @@ int main(int argc,char** argv) {
             packet_policy.stock_complete(slot,&result); pixel17_game_packet_changed();
         };
         assert(!pixel17_game_enable_acl_priority());
-        radio.reply(read_event(96)); loop.run(); radio.reply(write_event()); loop.run();
+        const uint16_t initial=scenario=="priority-media-mask" ? 0 : 96;
+        radio.reply(read_event(initial)); loop.run(); radio.reply(write_event()); loop.run();
         if(scenario=="priority-stock-start-idle") stock_end(stock_begin(0));
         else if(scenario!="priority-stock-missing") stock_end(stock_begin(0xf6));
-        radio.reply(read_event(96)); loop.run();
+        radio.reply(read_event(target_slots(initial))); loop.run();
         if(scenario=="priority-stock-start-idle" || scenario=="priority-stock-missing") {
             tick(); assert(radio.transmissions==3 && !pixel17_game_status().holding);
             stock_end(stock_begin(0xf6),0x0c); tick(); assert(radio.transmissions==3);
@@ -223,10 +239,7 @@ int main(int argc,char** argv) {
                 reply(0); tick(); assert(radio.transmissions==6 && !pixel17_game_status().restore_pending); return 0;
             }
             if(scenario=="priority-reconnect") {
-                const auto o=expected();
-                packet_event({3,11,0,uint8_t(o.acl_handle),uint8_t(o.acl_handle>>8),
-                    o.peer[5],o.peer[4],o.peer[3],o.peer[2],o.peer[1],o.peer[0],1,0});
-                tick();
+                connected(); tick();
                 const auto state=pixel17_game_status();
                 assert(!state.holding && !state.restore_pending && radio.transmissions==4); return 0;
             }
@@ -235,7 +248,8 @@ int main(int argc,char** argv) {
                 assert(pixel17_game_restore(42,serial)); tick(); sent(0xf6); reply(0); tick();
                 const auto s=pixel17_game_status();
                 assert(!s.holding && !s.busy && packet_commands.size()<=1);
-                assert(s.restore_pending==!packet_commands.empty()); return 0;
+                assert(s.restore_pending==!packet_commands.empty());
+                reconnect(); return 0;
             }
             if(scenario=="priority-media-closed") refresh_available=false;
             if(scenario=="priority-expiry") { clock_us+=3000001; tick(); }
@@ -256,23 +270,35 @@ int main(int argc,char** argv) {
         assert(radio.transmissions==(scenario=="priority-retry"?6U:5U)); return 0;
     }
     if(with_packets) {
-        const auto tick=[&] { pixel17_game_runtime_monitor_for_test(); loop.run(); };
+        const bool timeout=scenario=="packets-timeout" || scenario=="packets-timeout-before-poll";
         const auto accepted=[&] { packet_event({0x0f,4,0,1,0x0f,4}); tick(); };
-        const auto restored=[&] {
+        const auto flush_restored=[&] {
             if(keep_flush_baseline) assert(radio.transmissions==3 && radio.command[8]==0x27);
             else {
-                assert(radio.command[8]==0x28 && radio.command[13]==0);
+                assert(radio.transmissions==4 && radio.command[8]==0x28 && radio.command[13]==0);
                 radio.reply(write_event()); loop.run();
-                assert(radio.command[8]==0x27);
+                assert(radio.transmissions==5 && radio.command[8]==0x27);
                 radio.reply(read_event(0)); loop.run();
             }
+            assert(pixel17_game_status().current_known && pixel17_game_status().current_slots==0);
+        };
+        const auto restored=[&] {
+            flush_restored();
             const auto done=pixel17_game_status();
             assert(!done.holding && !done.busy && !done.restore_pending);
-            assert(!done.packets.dirty && !done.packets.pending && done.current_slots==0);
+            assert(!done.packets.dirty && !done.packets.pending);
         };
-        const auto serial=submit(Pixel17GameOperation::Prepare); assert(serial); loop.run();
+        const bool roundtrip=scenario=="packets-roundtrip-owner";
+        const auto serial=submit(roundtrip ? Pixel17GameOperation::Roundtrip : Pixel17GameOperation::Prepare);
+        assert(serial); loop.run();
         radio.reply(read_event(0)); loop.run();
         radio.reply(write_event()); loop.run();
+        if(roundtrip) {
+            ++route.media_generation;
+            radio.reply(read_event(target_slots(0))); loop.run(); tick();
+            assert(pixel17_game_status().restore_pending && radio.transmissions==3 && packet_commands.empty());
+            reconnect(); return 0;
+        }
         if(scenario=="packets-unverified-profile") {
             assert(radio.command[8]==0x27);
             radio.reply(read_event(0)); loop.run();
@@ -297,12 +323,13 @@ int main(int argc,char** argv) {
             }
             accepted();
             assert(!pixel17_game_status().holding); // Command Status is not readback.
-            if(scenario=="packets-timeout" || scenario=="packets-cancel-send") {
-                if(scenario=="packets-timeout") clock_us+=1000001;
-                tick();
+            if(timeout || scenario=="packets-cancel-send") {
+                if(timeout) clock_us+=1000001;
+                if(scenario!="packets-timeout-before-poll") tick();
                 assert(!pixel17_game_status().holding && pixel17_game_status().restore_pending);
                 assert(radio.transmissions==3 && packet_commands.size()==1);
                 packet_changed(0xee1c); tick(); // Late event unlocks bounded same-owner restoration.
+                if(timeout) assert(!pixel17_game_status().holding && pixel17_game_status().error==Pixel17HciStatus::Timeout);
             } else if(scenario=="packets-mismatch") {
                 packet_changed(0xcc18); tick(); restored(); return 0;
             } else {
@@ -380,7 +407,7 @@ int main(int argc,char** argv) {
             ++route.media_generation; tick();
             assert(!pixel17_game_status().holding && pixel17_game_status().restore_pending);
             assert(packet_commands.size()==1 && radio.transmissions==3);
-            return 0;
+            reconnect(); return 0;
         }
         if(scenario=="packets-clock-conflict") {
             packet_policy.command(route.acl_handle,0xcc18,false);
@@ -389,9 +416,24 @@ int main(int argc,char** argv) {
             return 0;
         }
         if(scenario=="packets-expiry") { clock_us+=3000001; tick(); }
-        else if(scenario!="packets-timeout" && scenario!="packets-cancel-send") { assert(pixel17_game_restore(42,serial)); loop.run(); }
+        else if(!timeout && scenario!="packets-cancel-send") { assert(pixel17_game_restore(42,serial)); loop.run(); }
         if(scenario!="packets-no-change" && scenario!="packets-stock-policy") {
             assert(packet_commands.size()==2 && packet_commands.back()==0xcc18);
+            if(scenario=="packets-restore-rejected" || scenario=="packets-restore-rejected-owner") {
+                const bool changed=scenario=="packets-restore-rejected-owner";
+                if(changed) ++route.media_generation;
+                packet_event({0x0f,4,0x0c,1,0x0f,4}); tick();
+                if(changed) assert(radio.transmissions==3);
+                else flush_restored();
+                const auto failed=pixel17_game_status();
+                assert(!failed.holding && !failed.busy && failed.restore_pending);
+                assert(failed.phase==Pixel17GamePhase::Quarantined && failed.error==Pixel17HciStatus::ControllerError);
+                assert(failed.packets.dirty && !failed.packets.pending && failed.packets.current==0xee1c);
+                const auto count=radio.transmissions;
+                assert(pixel17_game_restore(42,serial)); tick();
+                assert(packet_commands.size()==2 && radio.transmissions==count && pixel17_game_status().restore_pending);
+                return 0;
+            }
             accepted(); assert(pixel17_game_status().restore_pending);
             if(scenario=="packets-late-restore") { clock_us+=1000001; tick(); }
             packet_changed(0xcc18); tick();

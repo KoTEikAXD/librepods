@@ -188,7 +188,7 @@
     <string name="permissions_required">使用此应用需要以下权限。请授予它们以继续。</string>
     <string name="shake_your_head_or_nod">摇摇头或点点头！</string>
     <string name="troubleshooting_steps">故障排查步骤</string>
-    <string name="hearing_test_value_instruction">请输入以 dbHL 为单位的听力损失值</string>
+    <string name="hearing_test_value_instruction">请输入 −10 至 90 dB HL 范围内的听阈。轻点“完成”或离开输入框时，更改会发送到你的 AirPods。</string>
     <string name="about">关于</string>
     <string name="model_name">型号名称</string>
     <string name="model_number">型号</string>
@@ -282,7 +282,8 @@
     <string name="one_second">1 秒</string>
     <string name="one_minute">1 分钟</string>
     <string name="permission_healthconnect">将心率写入健康连接</string>
-    <string name="permission_description_healthconnect">允许应用将心率数据写入 Android 的「健康连接」平台。</string>
+    <string name="permission_description_healthconnect">保存监测期间的新心率读数及其测量时间。即使不授予此权限，也可以查看实时心率和使用提醒功能。</string>
+    <string name="privacy_healthconnect">经你授权后，LibrePods 会在监测期间将新的心率读数及其测量时间写入「健康连接」。LibrePods 不会读取「健康连接」中的记录，也不会在之后补写遗漏的读数。你可以在「健康连接」中撤销权限，仍可查看实时心率和使用提醒功能。</string>
     <string name="required_permissions">必需权限</string>
     <string name="bluetooth">蓝牙</string>
     <string name="permission_description_bluetooth">与 AirPods 通信所必需。</string>
@@ -293,11 +294,10 @@
     <string name="permission_overlay">显示在其他应用上层</string>
     <string name="permission_description_overlay">当 AirPods 在附近、或音频切换到 AirPods 时显示弹窗。</string>
     <string name="swipe_anywhere_to_go_back">从左侧边缘滑动返回</string>
-    <string name="use_highest_refresh_rate">使用设备支持的最高刷新率</string>
     <string name="debug_mode_description">显示额外的信息和设置。</string>
     <string name="interaction">交互</string>
     <string name="heart_rate_monitoring">心率监测</string>
-    <string name="hrm_alert_description">心率超过阈值时发送通知。会增加耗电。</string>
+    <string name="hrm_alert_description">开启提醒会启动心率监测并增加耗电。允许发送通知后，心率超过阈值时你将收到提醒。轻点暂停可停止监测。</string>
     <string name="heart_rate_alert">心率提醒</string>
     <string name="heart_rate_alert_threshold">提醒阈值</string>
     <string name="call_rejected">已拒接来电</string>
@@ -309,7 +309,7 @@
     <string name="high_heart_rate_notification_text">你的心率已超过设定阈值。（当前：%d bpm）</string>
     <string name="high_heart_rate">心率过高</string>
     <string name="hrm_alert_warning">此提醒目前不会考虑运动或体力活动的影响，仅供参考，不构成医疗建议。</string>
-    <string name="heart_rate_alerts_disabled_warning">提醒已关闭，直到重新连接或重新开启心率监测为止。</string>
+    <string name="heart_rate_alerts_disabled_warning">请启动心率监测以接收提醒。</string>
     <string name="eq_low">低频</string>
     <string name="eq_mid">中频</string>
     <string name="eq_high">高频</string>

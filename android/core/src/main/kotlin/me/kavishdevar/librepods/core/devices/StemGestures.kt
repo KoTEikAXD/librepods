@@ -9,6 +9,16 @@ import me.kavishdevar.librepods.core.data.StemSwipeAction
 /** Classified swipe forwarding has been captured on Pro 3; other families remain unverified. */
 fun supportsStemSwipeScrolling(metadata: AppleMetadata): Boolean = metadata.model == AirPodsModel.AIRPODS_PRO_3
 
+// Headphones may support Conversation Awareness without supporting stem controls.
+val AirPodsModel.stemCapabilities: Set<BaseCapability>
+    get() = AirPodsSpecs.getSpec(this).baseCapabilities.takeIf { BaseCapability.STEM_CONFIG in it }.orEmpty()
+
+fun StemAction.supportedBy(capabilities: Set<BaseCapability>): Boolean = when (this) {
+    StemAction.TOGGLE_CONVERSATION_AWARENESS -> BaseCapability.CONVERSATION_AWARENESS in capabilities
+    StemAction.TOGGLE_HEARING_AID -> BaseCapability.HEARING_AID in capabilities
+    else -> true
+}
+
 /** Host policy only: a completed write is not accessory readback or an acknowledgement. */
 data class StemGestureControlState(
     val desiredMask: Int = 0,
@@ -30,6 +40,7 @@ internal data class StemGestureContext(
     val scrollingAvailable: Boolean = false,
     val ownerGeneration: Long = 0,
     val primarySwitching: Boolean = false,
+    val capabilities: Set<BaseCapability> = emptySet(),
 ) {
     val eligible: Boolean get() = localControlConnection && !callActive && !primarySwitching
 }
@@ -113,29 +124,34 @@ internal fun AppleSettings.stemGesturePlan(context: StemGestureContext): StemGes
     val camera = cameraTrigger(context)
     val scrolling = context.scrollingAvailable && context.foregroundAppPackage != null &&
         effectiveStemSwipeAction(context.foregroundAppPackage) == StemSwipeAction.SCROLL_SCREEN
-    val mask = gestureMask(context.foregroundAppPackage, camera)
-    val actions = delegatedActions(mask, scrolling, context.foregroundAppPackage, camera)
+    val mask = gestureMask(context, camera)
+    val actions = delegatedActions(mask, scrolling, context, camera)
     // Button Send replaces the general dispatch as well as the separate swipe path.
     return StemGesturePlan(if (scrolling) 0 else mask, actions, camera != null, scrolling)
 }
 
-private fun AppleSettings.gestureMask(foregroundAppPackage: String?, camera: StemPressType?): Int {
+// A saved shortcut can outlive model identification. Both the shared mask and its fallbacks
+// must use the same usable assignment without replacing the stored preference.
+private fun AppleSettings.availableClick(type: StemPressType, bud: StemPressBud, context: StemGestureContext): StemAction =
+    stemClickAction(type, bud, context.foregroundAppPackage).takeIf { it.supportedBy(context.capabilities) } ?: StemAction.NATIVE
+
+private fun AppleSettings.gestureMask(context: StemGestureContext, camera: StemPressType?): Int {
     var mask = camera?.delegationMask() ?: 0
     for (type in clickPressTypes) {
-        if (StemPressBud.entries.any { stemClickAction(type, it, foregroundAppPackage) != StemAction.NATIVE })
+        if (StemPressBud.entries.any { availableClick(type, it, context) != StemAction.NATIVE })
             mask = mask or type.delegationMask()
     }
     if (StemPressBud.entries.any { holdAction(it) == StemAction.DIGITAL_ASSISTANT }) mask = mask or 0x08
     return mask
 }
 
-private fun AppleSettings.delegatedActions(mask: Int, scrolling: Boolean, foregroundAppPackage: String?,
+private fun AppleSettings.delegatedActions(mask: Int, scrolling: Boolean, context: StemGestureContext,
                                           camera: StemPressType?): Map<Pair<StemPressType, StemPressBud>, StemAction> =
     buildMap {
         for (type in clickPressTypes + StemPressType.LONG_PRESS) {
             if (!scrolling && mask and type.wireBit() == 0) continue
             for (bud in StemPressBud.entries) {
-                put(type to bud, delegatedAction(type, bud, foregroundAppPackage, camera))
+                put(type to bud, delegatedAction(type, bud, context, camera))
             }
         }
         if (scrolling) for (bud in StemPressBud.entries) {
@@ -145,8 +161,8 @@ private fun AppleSettings.delegatedActions(mask: Int, scrolling: Boolean, foregr
     }
 
 private fun AppleSettings.delegatedAction(type: StemPressType, bud: StemPressBud,
-                                         foregroundAppPackage: String?, camera: StemPressType?): StemAction {
+                                         context: StemGestureContext, camera: StemPressType?): StemAction {
     if (type == camera) return StemAction.CAMERA_SHUTTER
-    val choice = if (type == StemPressType.LONG_PRESS) holdAction(bud) else stemClickAction(type, bud, foregroundAppPackage)
+    val choice = if (type == StemPressType.LONG_PRESS) holdAction(bud) else availableClick(type, bud, context)
     return if (choice == StemAction.NATIVE) StemAction.defaultActions.getValue(type) else choice
 }

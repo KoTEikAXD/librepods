@@ -224,6 +224,38 @@ class IslandConnectTest {
         assertTrue(window.isVisible)
     }
 
+    @Test fun swipeCancelsConnectAndChangingContextDuringExitReleasesThePair() = withWindow { window, first, _ ->
+        val answer = CompletableDeferred<Boolean>()
+        var cancelled = false
+        window.showPairedLid(first, onConnect = {
+            try { answer.await() } finally { cancelled = true }
+        }, isAudioConnected = { false })
+        request(window)
+        assertEquals(IslandConnectState.CONNECTING, state(window))
+        window.changeState(IslandState.CLOSE)
+        idle()
+        assertTrue("Dismissal must cancel Connect before the exit animation finishes", cancelled)
+        window.updateContext(RuntimeEnvironment.getApplication())
+        assertFalse(window.isVisible)
+        assertNull(getter(window, "getOwnerDevice"))
+        assertNull(field(window, "onConnect"))
+        assertNull(field(window, "composeView"))
+    }
+
+    @Test fun replacingTheWindowDuringConnectRestoresNormalDismissal() = withWindow { window, first, _ ->
+        val answer = CompletableDeferred<Boolean>()
+        window.showPairedLid(first, onConnect = { answer.await() }, isAudioConnected = { false })
+        request(window)
+        assertEquals(IslandConnectState.CONNECTING, state(window))
+        window.updateContext(RuntimeEnvironment.getApplication())
+        assertSame(first, getter(window, "getOwnerDevice"))
+        assertEquals(IslandConnectState.IDLE, state(window))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(4_400))
+        assertTrue(window.isVisible)
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
+        assertEquals(IslandState.CLOSE, window.islandState)
+    }
+
     @Test fun previewsModeNoticesAndAnAlreadyConnectedPairCannotStartTheAction() = withWindow { window, first, _ ->
         var calls = 0
         val action: suspend () -> Boolean = { calls++; true }
@@ -342,6 +374,27 @@ class IslandConnectTest {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(6))
         assertTrue("The normal dismissal cannot run before the reconnect hint resolves", window.isVisible)
         assertEquals(IslandConnectState.IDLE, state(window))
+    }
+
+    @Test fun automaticReconnectStartingAfterTheInvitationPausesItsExistingDismissal() = withWindow { window, first, _ ->
+        var deferred = false
+        window.showPairedLid(first, onConnect = { false }, isAudioConnected = { false },
+            deferConnectAction = { deferred })
+        val main = shadowOf(Looper.getMainLooper())
+        main.idleFor(Duration.ofSeconds(3))
+        deferred = true
+        window.updatePairedBattery(first)
+        main.idleFor(Duration.ofSeconds(3))
+        assertTrue("The original dismissal must not hide an ongoing reconnect", window.isVisible)
+        assertTrue(getter(window, "getConnectActionDeferred") as Boolean)
+
+        deferred = false
+        window.updatePairedBattery(first)
+        assertFalse(getter(window, "getConnectActionDeferred") as Boolean)
+        main.idleFor(Duration.ofMillis(4_400))
+        assertTrue("The restored Connect action needs a full dismissal window", window.isVisible)
+        main.idleFor(Duration.ofMillis(200))
+        assertEquals(IslandState.CLOSE, window.islandState)
     }
 
     @Test fun failedAutomaticReconnectRevealsConnectWithoutReshowingAndRestartsItsDismissalWindow() = withWindow { window, first, _ ->

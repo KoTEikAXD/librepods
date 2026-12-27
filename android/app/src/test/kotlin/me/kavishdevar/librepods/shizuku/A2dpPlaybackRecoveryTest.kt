@@ -168,6 +168,40 @@ class A2dpPlaybackRecoveryTest {
         assertEquals(1, connects)
     }
 
+    @Test fun aCallStartingDuringTheProfileReadVetoesTheDisconnect() {
+        state = BluetoothProfile.STATE_CONNECTED
+        `when`(profile.getConnectionState(device)).thenAnswer { ownerCurrent = false; state }
+        assertFalse(run(connectOnly = false))
+        assertEquals(0, disconnects)
+        assertEquals(0, connects)
+    }
+
+    private fun timedOutAfterDisconnect(): A2dpPlaybackRecovery {
+        state = BluetoothProfile.STATE_CONNECTED
+        val recovery = A2dpPlaybackRecovery(mock(Context::class.java), address, owner)
+        `when`(profile.getConnectionState(device)).thenAnswer {
+            if (disconnects > 0) elapsed = 1500
+            state
+        }
+        assertFalse(recovery.connectProfile(profile, device, 5500, now = { elapsed }))
+        assertEquals(1, disconnects)
+        assertEquals(0, connects)
+        return recovery
+    }
+
+    @Test fun aLateDisconnectStillAllowsRollbackForTheSameOwner() {
+        timedOutAfterDisconnect().rollbackIfDisconnected(profile, device)
+        assertEquals(1, connects)
+    }
+
+    @Test fun aCallStartingDuringTheFinalStateReadVetoesRollback() {
+        val recovery = timedOutAfterDisconnect()
+        `when`(profile.getConnectionState(device)).thenAnswer { ownerCurrent = false; state }
+        recovery.rollbackIfDisconnected(profile, device)
+        assertFalse(ownerCurrent)
+        assertEquals(0, connects)
+    }
+
     @Test fun microphoneRecoveryJoinsADuplicateReconnectAfterItsOwnDisconnect() {
         state = BluetoothProfile.STATE_CONNECTED
         stub("connect") { connects++; state = BluetoothProfile.STATE_CONNECTING; false }

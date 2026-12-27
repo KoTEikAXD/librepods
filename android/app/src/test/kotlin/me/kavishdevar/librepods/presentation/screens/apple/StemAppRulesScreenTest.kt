@@ -10,17 +10,21 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performTextInput
 import me.kavishdevar.librepods.core.data.StemAction
 import me.kavishdevar.librepods.core.data.StemPressType
 import me.kavishdevar.librepods.core.data.StemSwipeAction
+import me.kavishdevar.librepods.core.devices.AirPodsModel
 import me.kavishdevar.librepods.core.devices.AppleSettings
 import me.kavishdevar.librepods.core.devices.StemAppRule
+import me.kavishdevar.librepods.core.devices.stemCapabilities
 import me.kavishdevar.librepods.presentation.design.DesignSystem
 import me.kavishdevar.librepods.presentation.design.LibrePodsTheme
 import org.junit.Assert.assertEquals
@@ -61,13 +65,16 @@ class StemAppRulesScreenTest {
         var swipes = 0
         var removals = 0
         compose.setContent { LibrePodsTheme(designSystem = DesignSystem.Apple) {
-            StemAppRuleContent(AppleSettings(leftTriplePressAction = StemAction.TOGGLE_CONVERSATION_AWARENESS),
+            StemAppRuleContent(AppleSettings(leftTriplePressAction = StemAction.TOGGLE_CONVERSATION_AWARENESS,
+                rightDoublePressAction = StemAction.TOGGLE_HEARING_AID),
                 app, "Reader", connected = true, writing = false, supportsSwipeActions = true,
+                capabilities = AirPodsModel.AIRPODS_4_ANC.stemCapabilities,
                 accessibilityAvailable = true, error = null, navigateBack = {},
                 onPress = { side, type -> presses += side to type }, onSwipe = { swipes++ },
                 onAccessibility = {}, onRemove = { removals++ })
         } }
         compose.onNodeWithText("Default · Toggle Conversation Awareness").assertIsDisplayed()
+        compose.onNodeWithText("Default · Toggle Hearing Aid · Unavailable").assertExists()
         compose.onNodeWithTag("stem-app-left-TRIPLE_PRESS").performClick()
         compose.onNodeWithTag("stem-app-right-DOUBLE_PRESS").performScrollTo().performClick()
         compose.onNodeWithTag("stem-app-swipe").performScrollTo().performClick()
@@ -87,7 +94,7 @@ class StemAppRulesScreenTest {
                 error = null, navigateBack = {}, onAction = {
                     changes += it
                     settings = settings.copy(stemAppRules = mapOf(app to StemAppRule(rightTriplePressAction = it)))
-                }, supportsConversationAwareness = true, packageName = app, appName = "Reader",
+                }, capabilities = AirPodsModel.AIRPODS_PRO_2_USBC.stemCapabilities, packageName = app, appName = "Reader",
                 onUseDefault = { changes += null; settings = settings.copy(stemAppRules = emptyMap()) })
         } }
         compose.onNodeWithTag("stem-action-INHERIT").assertIsSelected()
@@ -101,6 +108,49 @@ class StemAppRulesScreenTest {
             assertEquals(listOf(StemAction.NATIVE, null), changes)
             assertEquals(StemAction.TOGGLE_CONVERSATION_AWARENESS, settings.rightTriplePressAction)
         }
+    }
+
+    @Test fun appHearingAidOverrideCanBeClearedWhenTheConnectedModelNoLongerSupportsIt() {
+        var model by mutableStateOf(AirPodsModel.AIRPODS_PRO_3)
+        var settings by mutableStateOf(AppleSettings(rightSinglePressAction = StemAction.TOGGLE_CONVERSATION_AWARENESS))
+        val changes = mutableListOf<StemAction?>()
+        compose.setContent { LibrePodsTheme(designSystem = DesignSystem.Apple) {
+            StemPressActionContent(settings, "right", "SINGLE_PRESS", connected = true, writing = false,
+                error = null, navigateBack = {}, capabilities = model.stemCapabilities, packageName = app,
+                appName = "Reader", onAction = {
+                    changes += it
+                    settings = settings.copy(stemAppRules = mapOf(app to StemAppRule(rightSinglePressAction = it)))
+                }, onUseDefault = { changes += null; settings = settings.copy(stemAppRules = emptyMap()) })
+        } }
+        val inherit = compose.onNodeWithTag("stem-action-INHERIT")
+        val hearingAid = compose.onNodeWithTag("stem-action-TOGGLE_HEARING_AID")
+        inherit.assertIsSelected()
+        hearingAid.performScrollTo().assertIsEnabled().performClick()
+        hearingAid.assertIsSelected()
+        inherit.assertIsNotSelected()
+        compose.runOnIdle { model = AirPodsModel.AIRPODS_4_ANC }
+        hearingAid.assertIsSelected().assertIsNotEnabled().performClick()
+        inherit.performScrollTo().assertIsEnabled().performClick()
+        inherit.assertIsSelected()
+        hearingAid.assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(listOf(StemAction.TOGGLE_HEARING_AID, null), changes)
+            assertEquals(StemAction.TOGGLE_CONVERSATION_AWARENESS, settings.rightSinglePressAction)
+            assertTrue(settings.stemAppRules.isEmpty())
+        }
+    }
+
+    @Test fun savedAppScrollingShowsUnavailableUntilTheModelSupportsIt() {
+        var supported by mutableStateOf(false)
+        val settings = AppleSettings(stemAppRules = mapOf(app to StemAppRule(swipeAction = StemSwipeAction.SCROLL_SCREEN)))
+        compose.setContent { LibrePodsTheme(designSystem = DesignSystem.Material) {
+            StemAppRuleContent(settings, app, "Reader", connected = true, writing = false,
+                supportsSwipeActions = supported, accessibilityAvailable = true, error = null, navigateBack = {},
+                onPress = { _, _ -> }, onSwipe = {}, onAccessibility = {}, onRemove = {})
+        } }
+        compose.onNodeWithText("Scroll screen · Unavailable").performScrollTo().assertIsDisplayed()
+        compose.runOnIdle { supported = true }
+        compose.onNodeWithText("Scroll screen").performScrollTo().assertIsDisplayed()
     }
 
     @Test fun appSwipeCanOverrideGlobalScrollingWithVolumeAndReturnToInheritance() {
@@ -177,6 +227,7 @@ class StemAppRulesScreenTest {
                 navigateToCallControl = {}, navigateToGestureSettings = {},
                 navigateToSwipeAction = { opens++ }, supportsSwipeActions = false)
         } }
+        compose.onNode(hasScrollToIndexAction()).performScrollToKey("actions")
         compose.onNodeWithTag("stem-swipe-action").performScrollTo().assertIsEnabled().performClick()
         compose.onNodeWithText("Scroll screen · Unavailable").assertIsDisplayed()
         compose.runOnIdle { assertEquals(1, opens) }

@@ -7,7 +7,10 @@ private fun percentage(raw: ByteArray?): Int? {
     return (raw[0].toInt() and 255).takeIf { it in 0..100 }
 }
 
-// Neither the optimistic overlay nor the previous report after a timeout is a usable answer.
+// Only the switch may use a silent selection or the last value before a failed read.
+val AppleState.selectedGainSwipe: Boolean?
+    get() = if (controlSession > 0) sentGainSwipe ?: confirmedGainSwipe ?: staleGainSwipe else null
+
 val AppleState.confirmedGainSwipe: Boolean?
     get() {
         val id = ControlCommandIdentifier.HPS_GAIN_SWIPE
@@ -20,6 +23,11 @@ internal fun normalizedControl(value: ByteArray): ByteArray =
     value.dropLastWhile { it == 0.toByte() }.toByteArray().takeIf { it.isNotEmpty() } ?: byteArrayOf(0)
 
 internal fun AppleState.withControlReport(id: ControlCommandIdentifier, rawValue: ByteArray): AppleState {
+    // 9B47 can report zero when the swipe preference lookup fails. Retire only its live status.
+    if (id == ControlCommandIdentifier.HPS_GAIN_SWIPE && rawValue.size in 1..4 && rawValue.all { it == 0.toByte() }) {
+        if (id !in liveControlReports) return this
+        return copy(staleGainSwipe = confirmedGainSwipe, liveControlReports = liveControlReports - id)
+    }
     val value = normalizedControl(rawValue)
     // Adaptive strength can apply silently and later report a rounded value.
     val confirmsRequest = when (id) {
@@ -39,7 +47,8 @@ internal fun AppleState.withControlReport(id: ControlCommandIdentifier, rawValue
         }
         else -> requestedControls[id]?.contentEquals(value) == true
     }
-    return copy(gainSwipeUnconfirmed = gainSwipeUnconfirmed && id != ControlCommandIdentifier.HPS_GAIN_SWIPE,
+    return copy(sentGainSwipe = sentGainSwipe.takeUnless { id == ControlCommandIdentifier.HPS_GAIN_SWIPE },
+        staleGainSwipe = staleGainSwipe.takeUnless { id == ControlCommandIdentifier.HPS_GAIN_SWIPE },
         controlStates = controlStates + (id to value), liveControlReports = liveControlReports + id, requestedControls =
         if (confirmsRequest) requestedControls - id else requestedControls)
 }
@@ -48,11 +57,13 @@ internal fun AppleState.withControlRequest(id: ControlCommandIdentifier, value: 
     previousReport: ByteArray?): AppleState {
     // Reports received while a write was in progress remain authoritative.
     if (controlStates[id] !== previousReport) return this
+    if (id == ControlCommandIdentifier.HPS_GAIN_SWIPE) {
+        val enabled = id.decodeBoolean(value) ?: return this
+        // Keep even an explicit return to the last reported value until a fresh report arrives.
+        return if (selectedGainSwipe == null) this else copy(sentGainSwipe = enabled)
+    }
     val requested = normalizedControl(value)
-    // The optimistic switch expires after ten seconds. That timeout cannot make the
-    // previously reported value suitable for comparing or restoring a hearing backup.
-    return copy(gainSwipeUnconfirmed = gainSwipeUnconfirmed || id == ControlCommandIdentifier.HPS_GAIN_SWIPE,
-        requestedControls = if (id != ControlCommandIdentifier.CONVERSATION_DETECT_CONFIG &&
+    return copy(requestedControls = if (id != ControlCommandIdentifier.CONVERSATION_DETECT_CONFIG &&
             controlStates[id]?.contentEquals(requested) == true)
         requestedControls - id else requestedControls + (id to requested))
 }

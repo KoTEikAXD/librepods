@@ -29,9 +29,45 @@ static QByteArray pactl(const QStringList &args)
     return command.readAllStandardOutput();
 }
 
+static void checkProfiles()
+{
+    pa_card_profile_info2 aac{"a2dp-sink-aac", nullptr, 1, 0, 10, 1};
+    pa_card_profile_info2 sbc{"a2dp-sink-sbc", nullptr, 1, 0, 20, 1};
+    pa_card_profile_info2 mic{"headset-head-unit", nullptr, 1, 1, 30, 1};
+    pa_card_profile_info2 off{"off", nullptr, 0, 0, 0, 1};
+    pa_card_profile_info2 *profiles[]{&aac, &sbc, &mic, &off, nullptr};
+    pa_card_info card{};
+    card.n_profiles = 4;
+    card.profiles2 = profiles;
+    const auto select = [&](const QString &previous = {}) { return PlaybackProfile::fromCard(card, previous); };
+    if (select().state != PlaybackProfile::Missing) qFatal("Unknown active profile must not be changed");
+    card.active_profile2 = &mic;
+    if (select().state != PlaybackProfile::InUse || !select().stereoName.isEmpty())
+        qFatal("Active call profile exposed for a stereo change");
+    card.active_profile2 = &aac;
+    if (select().state != PlaybackProfile::Stereo || select(sbc.name).stereoName != aac.name)
+        qFatal("Current codec lost to a cached selection");
+    card.active_profile2 = &off;
+    if (select().state != PlaybackProfile::Off || select().stereoName != sbc.name ||
+        select(aac.name).stereoName != aac.name) qFatal("Desktop priority or previous codec ignored");
+    aac.available = 0;
+    if (select(aac.name).stereoName != sbc.name) qFatal("Restoring an unavailable codec");
+    sbc.available = 0;
+    if (!select().stereoName.isEmpty()) qFatal("Unavailable profile replaced a missing stereo profile");
+    pa_card_profile_info legacy{"a2dp_sink", nullptr, 1, 0, 10};
+    card.profiles2 = nullptr;
+    card.profiles = &legacy;
+    card.n_profiles = 1;
+    if (select().stereoName != legacy.name) qFatal("Lost PulseAudio stereo profile");
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
+    if (app.arguments().contains("--profiles")) {
+        checkProfiles();
+        return 0;
+    }
     const QString mac = "AA_BB_CC_DD_EE_FF";
     const QString buds = "bluez_output." + mac + ".1";
     const auto volume = [](const QString &sink) { return pactl({"get-sink-volume", sink}); };
@@ -85,7 +121,7 @@ int main(int argc, char **argv)
     auto *audio = media.findChild<PulseAudioController *>();
     if (!audio || audio->setCardProfile("absent", "a2dp-sink"))
         qFatal("A rejected profile switch must report failure");
-    if (audio->isProfileAvailable("absent", "a2dp-sink"))
+    if (audio->playbackProfile("absent").state != PlaybackProfile::Missing)
         qFatal("An absent card has no usable profiles");
 
     // Null sinks do not publish Bluetooth cards. Retry once without disturbing them.
@@ -103,6 +139,12 @@ int main(int argc, char **argv)
     const auto event = [&](char flag) {
         media.handleConversationalAwareness(QByteArray::fromHex("040004004b00020001") + flag);
     };
+    const auto mute = [&](bool muted) { pactl({"set-sink-mute", buds, muted ? "1" : "0"}); };
+    mute(true);
+    event(1);
+    if (volume(buds) != initial) qFatal("Speech rewrote a muted output");
+    event(8);
+    mute(false);
     event(1);
     const auto lowered = volume(buds);
     if (!lowered.contains("8247 /") || !lowered.contains("6564 /")) qFatal("Wrong channel volumes");
@@ -111,7 +153,28 @@ int main(int argc, char **argv)
     event(8);
     if (volume(buds) != initial) qFatal("Disable did not restore balance");
 
-    for (char end : {4, 6, 7, 8, 9}) {
+    media.handleConversationalAwareness(QByteArray::fromHex("040004004b0002000101"), QDeadlineTimer(0));
+    event(2);
+    event(12);
+    if (volume(buds) != initial) qFatal("Stale, isolated or provisional speech lowered the output");
+    event(2);
+    if (volume(buds) != lowered) qFatal("Confirmed alternate speech start ignored");
+    event(10);
+    event(12);
+    event(6);
+    event(2);
+    if (volume(buds) != initial) qFatal("Cancelled conversation left an active or pending reduction");
+
+    event(1);
+    mute(true);
+    media.setConnectedDeviceMacAddress({});
+    if (volume(buds) != lowered || !pactl({"get-sink-mute", buds}).contains("yes"))
+        qFatal("Handoff overrode a manual mute");
+    media.setConnectedDeviceMacAddress(mac);
+    mute(false);
+    pactl({"set-sink-volume", buds, "41239", "32820"});
+
+    for (char end : {4, 6, 7, 8, 9, 10}) {
         event(1);
         for (char active : {2, 3, 5, 0xff}) {
             event(active);

@@ -29,14 +29,25 @@ import java.time.Duration
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [37], application = Application::class, shadows = [BluetoothVolumeDumpOsShadow::class])
 class BluetoothVolumeSupportTest {
+    private val address = "00:11:22:33:44:55"
     private val descriptors = mutableListOf<ParcelFileDescriptor>()
+    private fun parse(dump: String) = BluetoothVolumeSupport.parse(dump, address)
 
     @Before fun setUp() { BluetoothVolumeDumpOsShadow.reset() }
     @After fun tearDown() { descriptors.forEach { it.close() } }
 
     @Test fun theNativeGlobalFlagIsIndependentOfMaskedPerDeviceCapabilityReports() {
-        assertTrue(BluetoothVolumeSupport.parse(fixture))
-        assertFalse(BluetoothVolumeSupport.parse(fixture.replace("Enabled: true", "Enabled: false")))
+        assertTrue(parse(fixture))
+        assertFalse(parse(fixture.replace("Enabled: true", "Enabled: false")))
+    }
+
+    @Test fun aStaleAvrcpDeviceCannotAuthorizeTheReturningMediaRoute() {
+        fun active(value: String) = fixture.replace("xx:xx:xx:xx:44:55 <Active>", "$value <Active>")
+        assertTrue(parse(active(address)))
+        assertTrue(BluetoothVolumeSupport.parse(active("XX:XX:XX:XX:4a:5B"), "00:11:22:33:4A:5b"))
+        assertFalse(parse(active("xx:xx:xx:xx:66:77")))
+        assertFalse(parse(active("00:11:22:99:44:55")))
+        assertFalse(parse(active("xx:xx:xx:xx:xx:xx")))
     }
 
     @Test fun unknownMissingAndMalformedNativeReportsCannotEnableRecovery() {
@@ -46,7 +57,7 @@ class BluetoothVolumeSupportTest {
             fixture.replace("1 devices", "unknown devices"),
             fixture.replace("Absolute Volume Enabled: true", "Absolute Volume Enabled: true (cached)"),
             fixture + '\u0000',
-        ).forEach { assertFalse(BluetoothVolumeSupport.parse(it)) }
+        ).forEach { assertFalse(parse(it)) }
     }
 
     @Test fun duplicateSectionsOrFlagsAreAmbiguousEvenIfTheyAgree() {
@@ -54,14 +65,14 @@ class BluetoothVolumeSupportTest {
             fixture.replace("Absolute Volume Enabled: true", "Absolute Volume Enabled: true\n  Absolute Volume Enabled: true"),
             fixture + "Absolute Volume Enabled: true\n",
             fixture + "AVRCP Target Native Service: unsupported\n",
-        ).forEach { assertFalse(BluetoothVolumeSupport.parse(it)) }
+        ).forEach { assertFalse(parse(it)) }
     }
 
     @Test fun aFlagOutsideTheNativeSectionOrAnIncompleteSectionIsRejected() {
-        assertFalse(BluetoothVolumeSupport.parse(fixture.replace("  Absolute Volume Enabled: true\n", "") +
+        assertFalse(parse(fixture.replace("  Absolute Volume Enabled: true\n", "") +
             "Absolute Volume Enabled: true\n"))
-        assertFalse(BluetoothVolumeSupport.parse("AVRCP Target Native Service: 1 devices\n  Absolute Volume Enabled: true\n"))
-        assertFalse(BluetoothVolumeSupport.parse(fixture.replace("  Absolute Volume Enabled: true",
+        assertFalse(parse("AVRCP Target Native Service: 1 devices\n  Absolute Volume Enabled: true\n"))
+        assertFalse(parse(fixture.replace("  Absolute Volume Enabled: true",
             "Other native service:\n  Absolute Volume Enabled: true")))
     }
 
@@ -74,9 +85,9 @@ class BluetoothVolumeSupportTest {
             fixture.replace("Current Volume: 61", "Current Volume: 128"),
             fixture.replace("Current Volume: 61", "Current Volume: unknown"),
             fixture.replace("Current Volume: 61", "Current Volume: 61\n    Current Volume: 61"),
-        ).forEach { assertFalse(BluetoothVolumeSupport.parse(it)) }
-        assertTrue(BluetoothVolumeSupport.parse(fixture.replace("Current Volume: 61", "Current Volume: 0")))
-        assertTrue(BluetoothVolumeSupport.parse(fixture.replace("Current Volume: 61", "Current Volume: 127")))
+        ).forEach { assertFalse(parse(it)) }
+        assertTrue(parse(fixture.replace("Current Volume: 61", "Current Volume: 0")))
+        assertTrue(parse(fixture.replace("Current Volume: 61", "Current Volume: 127")))
     }
 
     @Test fun theShizukuAdapterUsesOnlyAnAsynchronousBluetoothDumpWithAnFdAndEmptyArguments() {
@@ -88,7 +99,7 @@ class BluetoothVolumeSupportTest {
                 assertEquals(listOf(native), construction.arguments())
                 respond(wrapper)
             }.use { wrappers ->
-                assertTrue(BluetoothVolumeSupport().isEnabled())
+                assertTrue(BluetoothVolumeSupport().isEnabled(address))
                 assertEquals(1, wrappers.constructed().size)
             }
         }
@@ -101,7 +112,7 @@ class BluetoothVolumeSupportTest {
         BluetoothVolumeDumpOsShadow.holdOpen = true
         val binder = mock(IBinder::class.java)
         respond(binder)
-        assertFalse(BluetoothVolumeSupport { binder }.isEnabled())
+        assertFalse(BluetoothVolumeSupport { binder }.isEnabled(address))
         assertFalse(BluetoothVolumeDumpOsShadow.eofSeen)
         assertTrue(BluetoothVolumeDumpOsShadow.timeoutSeen)
     }
@@ -110,7 +121,7 @@ class BluetoothVolumeSupportTest {
         BluetoothVolumeDumpOsShadow.payload = (fixture + "x".repeat(512 * 1_024)).toByteArray()
         val binder = mock(IBinder::class.java)
         respond(binder)
-        assertFalse(BluetoothVolumeSupport { binder }.isEnabled())
+        assertFalse(BluetoothVolumeSupport { binder }.isEnabled(address))
         assertFalse(BluetoothVolumeDumpOsShadow.eofSeen)
         assertTrue(BluetoothVolumeDumpOsShadow.offset <= 512 * 1_024 + 8_192)
     }
@@ -118,9 +129,9 @@ class BluetoothVolumeSupportTest {
     @Test fun transactionRefusalOrFailureDoesNotReadOrEnableAnything() {
         val binder = mock(IBinder::class.java)
         respond(binder, accepted = false)
-        assertFalse(BluetoothVolumeSupport { binder }.isEnabled())
+        assertFalse(BluetoothVolumeSupport { binder }.isEnabled(address))
         assertEquals(0, BluetoothVolumeDumpOsShadow.polls)
-        assertFalse(BluetoothVolumeSupport { throw SecurityException("Shizuku denied") }.isEnabled())
+        assertFalse(BluetoothVolumeSupport { throw SecurityException("Shizuku denied") }.isEnabled(address))
         assertEquals(0, BluetoothVolumeDumpOsShadow.polls)
     }
 
@@ -128,10 +139,10 @@ class BluetoothVolumeSupportTest {
         val binder = mock(IBinder::class.java)
         respond(binder)
         BluetoothVolumeDumpOsShadow.invalidEvents = true
-        assertFalse(BluetoothVolumeSupport { binder }.isEnabled())
+        assertFalse(BluetoothVolumeSupport { binder }.isEnabled(address))
         BluetoothVolumeDumpOsShadow.reset()
         BluetoothVolumeDumpOsShadow.payload = fixture.toByteArray() + byteArrayOf(0xc3.toByte(), 0x28)
-        assertFalse(BluetoothVolumeSupport { binder }.isEnabled())
+        assertFalse(BluetoothVolumeSupport { binder }.isEnabled(address))
         assertTrue(BluetoothVolumeDumpOsShadow.eofSeen)
     }
 

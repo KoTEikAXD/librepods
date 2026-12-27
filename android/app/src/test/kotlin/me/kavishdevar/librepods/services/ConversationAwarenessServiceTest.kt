@@ -1,11 +1,18 @@
 package me.kavishdevar.librepods.services
 
+import android.Manifest
 import android.app.Application
+import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
+import android.content.BroadcastReceiver
+import android.content.Intent
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -50,6 +57,7 @@ import org.mockito.ArgumentMatchers.eq
 import org.mockito.Mockito.*
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
@@ -104,6 +112,9 @@ class ConversationAwarenessServiceTest {
         }
         val output = mock(AudioDeviceInfo::class.java)
         val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
+        val player = mock(AudioPlaybackConfiguration::class.java)
+        `when`(player.audioAttributes).thenReturn(attributes)
+        `when`(audio.activePlaybackConfigurations).thenReturn(listOf(player))
         `when`(output.address).thenReturn(address.value)
         `when`(audio.getAudioDevicesForAttributes(any(AudioAttributes::class.java) ?: attributes)).thenReturn(listOf(output))
         `when`(audio.getStreamVolume(AudioManager.STREAM_MUSIC)).thenAnswer { currentVolume.get() }
@@ -125,6 +136,119 @@ class ConversationAwarenessServiceTest {
         synchronized(MediaController) { volume.owner?.let { MediaController.cancelConversation(it) } }
         mediaAudio.set(null, previousAudio)
         Dispatchers.resetMain()
+    }
+
+    @Test fun deferredSpeechStartsAtSecondLevelAndRestoresTheActualBaseline() = runBlocking {
+        observe()
+        stage(12)
+        stage(2)
+        awaitVolume(2)
+        stage(12)
+        stage(3)
+        awaitVolume(4)
+        stage(4)
+        awaitVolume(10)
+        assertTrue(mediaKeys().isEmpty())
+    }
+
+    @Test fun queuedSpeechCannotPauseOrDuckLaterPlayback() {
+        val received = SystemClock.elapsedRealtime()
+        idle(2_000)
+        for (pause in listOf(false, true)) {
+            val options = settings.value.copy(conversationAwarenessPauseMusicEnabled = pause)
+            MediaController.startSpeaking(1, socket, address.value, options, received)
+            MediaController.startSpeaking(2, socket, address.value, options)
+            assertFalse(volume.speaking)
+        }
+        idle(500)
+        assertTrue(mediaKeys().isEmpty())
+        verify(audio, never()).setStreamVolume(anyInt(), anyInt(), anyInt())
+        MediaController.startSpeaking(1, socket, address.value, settings.value)
+        assertTrue(volume.speaking)
+    }
+
+    @Test fun aNotificationAloneCannotStartADuckOrClaimAPause() {
+        val alert = mock(AudioPlaybackConfiguration::class.java)
+        val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
+        `when`(alert.audioAttributes).thenReturn(attributes)
+        `when`(audio.activePlaybackConfigurations).thenReturn(listOf(alert))
+        for (pause in listOf(false, true)) {
+            val options = settings.value.copy(conversationAwarenessPauseMusicEnabled = pause)
+            for (stage in listOf(12, 2, 1)) MediaController.startSpeaking(stage, socket, address.value, options)
+            assertFalse(volume.speaking)
+        }
+        idle(500)
+        assertTrue(mediaKeys().isEmpty())
+        verify(audio, never()).setStreamVolume(anyInt(), anyInt(), anyInt())
+    }
+
+    @Test fun onlyConfirmedSpeechCanPauseAndAChangeOfSourceCannotSendPlay() {
+        val pause = settings.value.copy(conversationAwarenessPauseMusicEnabled = true)
+        fun send(stage: Int) = MediaController.startSpeaking(stage, socket, address.value, pause)
+        send(12)
+        assertFalse(volume.speaking)
+        assertTrue(mediaKeys().isEmpty())
+        send(2)
+        send(2)
+        `when`(audio.isMusicActive).thenReturn(false)
+        idle(350)
+        MediaController.cancelConversation(socket)
+        idle(1000)
+        assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_PAUSE), mediaKeys())
+        verify(audio, never()).setStreamVolume(anyInt(), anyInt(), anyInt())
+    }
+
+    @Test fun pendingStartCannotOutliveItsOwnerOrAnInterruption() {
+        fun send(stage: Int, source: Any = socket) =
+            MediaController.startSpeaking(stage, source, address.value, settings.value)
+        fun orphan() {
+            send(2)
+            assertFalse(volume.speaking)
+            assertFalse(volume.owns(socket))
+        }
+        send(12)
+        send(2, Any())
+        assertFalse(volume.speaking)
+        MediaController.stopSpeaking(socket) { true }
+        orphan()
+        send(12)
+        idle(1900)
+        send(12)
+        idle(100)
+        orphan()
+        send(12)
+        MediaController.cancelConversation(socket)
+        orphan()
+        send(12)
+        MediaController.setMicrophoneCaptureActive(true)
+        MediaController.setMicrophoneCaptureActive(false)
+        orphan()
+        send(12)
+        assertEquals(Unit, runBlocking { MediaController.withFitVolume {} })
+        orphan()
+        send(12)
+        send(3)
+        orphan()
+        verify(audio, never()).setStreamVolume(anyInt(), anyInt(), anyInt())
+        assertTrue(mediaKeys().isEmpty())
+    }
+
+    @Test fun periodicVolumeChecksWaitOnlyForAFreshProvisionalStart() {
+        fun report(stage: Int) = MediaController.startSpeaking(stage, socket, address.value, settings.value)
+        report(12)
+        assertFalse(MediaController.withIdleMediaVolume { fail("Speech confirmation pending") })
+        report(2)
+        idle(500)
+        assertEquals(2, currentVolume.get())
+        MediaController.cancelConversation(socket)
+        assertEquals(10, currentVolume.get())
+        report(12)
+        idle(2_000)
+        assertTrue(MediaController.withIdleMediaVolume {})
+        report(2)
+        idle(500)
+        assertEquals(10, currentVolume.get())
     }
 
     @Test fun silentOnIntentAllowsSpeechAndOffIntentCancelsItBeforeAnEcho() = runBlocking {
@@ -301,6 +425,31 @@ class ConversationAwarenessServiceTest {
         awaitVolume(10)
     }
 
+    @Test fun cancellationReleasesOnlyTheCurrentDuckAndLateEndIsInert() = runBlocking {
+        observe()
+        stage(1)
+        awaitVolume(4)
+        stage(2)
+        awaitVolume(2)
+        stage(10)
+        awaitVolume(10)
+        stage(9)
+        idle(500)
+        assertFalse(volume.speaking)
+        assertEquals(10, currentVolume.get())
+        assertTrue(mediaKeys().isEmpty())
+    }
+
+    @Test fun cancellationCannotResumeAPausedPlayerEvenAfterAnOrdinaryEnd() = runBlocking {
+        startPausedConversation()
+        stage(10)
+        await { !volume.speaking }
+        stage(9)
+        idle(500)
+        assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_PAUSE), mediaKeys())
+        verify(audio, never()).setStreamVolume(anyInt(), anyInt(), anyInt())
+    }
+
     @Test fun aPauseIsSharedAcrossAdjacentPhrasesAndNeverChangesTheMusicSlider() = runBlocking {
         startPausedConversation()
         stage(4)
@@ -330,6 +479,89 @@ class ConversationAwarenessServiceTest {
         await { !volume.owns(socket) }
         idle(500)
         assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_PAUSE), mediaKeys())
+    }
+
+    @Test fun aKnownPeerTakingPlaybackWithoutARoutingRequestCancelsDelayedPlay() = runBlocking {
+        states.value = states.value.copy(controlSession = 22)
+        startPausedConversation()
+        stage(4)
+        await { !volume.speaking }
+        states.value = states.value.copy(stemPeerSelected = true, peerMediaGeneration = 1)
+        assertTrue(states.value.localControlPermitted)
+        await { !volume.owns(socket) }
+        idle(500)
+        assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_PAUSE), mediaKeys())
+    }
+
+    @Test fun peerPlaybackAndReturnDuringTheFinalModeCheckCannotRevivePlay() = runBlocking {
+        states.value = states.value.copy(controlSession = 22)
+        startPausedConversation()
+        stage(4)
+        await { !volume.speaking }
+        // The release callback already checked its owner. The service cannot
+        // cancel the pause while that callback holds the MediaController lock.
+        `when`(audio.mode).thenAnswer {
+            val peer = states.value.copy(stemPeerSelected = true, peerMediaGeneration = 1)
+            states.value = peer
+            states.value = peer.copy(stemPeerSelected = false)
+            AudioManager.MODE_NORMAL
+        }
+        idle(500)
+        assertEquals(1L, states.value.wearMediaGeneration)
+        assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_PAUSE), mediaKeys())
+    }
+
+    @Test fun anEarlierActiveDeviceBroadcastCancelsPlayEvenAfterTheRouteReturns() = runBlocking {
+        shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(
+            Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
+        val receiver = field("bluetoothReceiver").get(service) as BroadcastReceiver
+        val action = "android.bluetooth.a2dp.profile.action.ACTIVE_DEVICE_CHANGED"
+        val local = mock(BluetoothDevice::class.java)
+        val other = mock(BluetoothDevice::class.java)
+        `when`(local.address).thenReturn(address.value)
+        `when`(device.bluetoothDevice).thenReturn(local)
+        `when`(other.address).thenReturn("00:11:22:33:44:99")
+        fun report(active: BluetoothDevice?) =
+            receiver.onReceive(service, Intent(action).putExtra(BluetoothDevice.EXTRA_DEVICE, active))
+
+        startPausedConversation()
+        stage(4)
+        await { !volume.speaking }
+        receiver.onReceive(service, Intent(action))
+        report(local)
+        assertTrue(volume.owns(socket))
+        // AudioManager already reports the original pair for both queued broadcasts.
+        report(other)
+        report(local)
+        idle(500)
+        assertFalse(volume.owns(socket))
+        assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_PAUSE), mediaKeys())
+
+        `when`(audio.isMusicActive).thenReturn(true)
+        MediaController.startSpeaking(12, socket, address.value, settings.value)
+        report(null)
+        MediaController.startSpeaking(2, socket, address.value, settings.value)
+        assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_PAUSE), mediaKeys())
+        verify(audio, never()).setStreamVolume(anyInt(), anyInt(), anyInt())
+    }
+
+    @Test fun aBriefOutputChangeDuringTheReleaseDelayCancelsPlay() = runBlocking {
+        startPausedConversation()
+        stage(4)
+        await { !volume.speaking }
+        val callback = field("nativeAudioCallback").get(service) as AudioDeviceCallback
+        callback.onAudioDevicesRemoved(emptyArray())
+        assertTrue(volume.owns(socket))
+        val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
+        val output = mock(AudioDeviceInfo::class.java)
+        `when`(output.address).thenReturn("00:11:22:33:44:99")
+        `when`(audio.getAudioDevicesForAttributes(any(AudioAttributes::class.java) ?: attributes)).thenReturn(listOf(output))
+        callback.onAudioDevicesRemoved(emptyArray())
+        `when`(output.address).thenReturn(address.value)
+        idle(500)
+        assertEquals(listOf(KeyEvent.KEYCODE_MEDIA_PAUSE), mediaKeys())
+        assertFalse(volume.owns(socket))
+        verify(audio, never()).setStreamVolume(anyInt(), anyInt(), anyInt())
     }
 
     @Test fun doNotPlayAfterTheListenerResumedAndPausedThePlayerManually() = runBlocking {
@@ -402,6 +634,52 @@ class ConversationAwarenessServiceTest {
             idle(1_000)
             verify(audio, never()).setStreamVolume(anyInt(), anyInt(), anyInt())
             assertFalse(volume.owns(socket))
+        }
+    }
+
+    @Test fun aSwipeDuringTheRouteCheckStopsBothTheDuckAndTheRestore() {
+        val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
+        val outputs = audio.getAudioDevicesForAttributes(attributes)
+        var swipe = false
+        `when`(audio.getAudioDevicesForAttributes(any(AudioAttributes::class.java) ?: attributes)).thenAnswer {
+            if (swipe) {
+                swipe = false
+                currentVolume.set(0)
+            }
+            outputs
+        }
+        for (restore in listOf(false, true)) {
+            currentVolume.set(10)
+            MediaController.startSpeaking(1, socket, address.value, settings.value)
+            if (restore) {
+                idle(500)
+                assertEquals(4, currentVolume.get())
+                MediaController.stopSpeaking(socket) { true }
+            }
+            clearInvocations(audio)
+            swipe = true
+            idle(1_000)
+            MediaController.cancelConversation(socket)
+            assertEquals(0, currentVolume.get())
+            verify(audio, never()).setStreamVolume(anyInt(), anyInt(), anyInt())
+        }
+    }
+
+    @Test fun aChangedScaleCannotTurnAHalfVolumeRestoreIntoFullVolume() {
+        for (handoff in listOf(false, true)) {
+            currentVolume.set(10)
+            `when`(audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)).thenReturn(20)
+            MediaController.startSpeaking(1, socket, address.value, settings.value)
+            idle(500)
+            assertEquals(4, currentVolume.get())
+            clearInvocations(audio)
+            `when`(audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)).thenReturn(10)
+            if (handoff) MediaController.cancelConversation(socket)
+            else MediaController.stopSpeaking(socket) { true }
+            idle(1_000)
+            assertEquals(4, currentVolume.get())
+            verify(audio, never()).setStreamVolume(anyInt(), anyInt(), anyInt())
+            assertTrue(MediaController.withIdleMediaVolume {})
         }
     }
 
@@ -489,6 +767,45 @@ class ConversationAwarenessServiceTest {
         assertEquals(10, currentVolume.get())
         assertFalse(volume.owns(socket))
         verify(audio, times(1)).setStreamVolume(AudioManager.STREAM_MUSIC, 8, 0)
+    }
+
+    @Test fun aMissedHandoffRestoreRetriesOnceOnlyWhileTheSameOutputStillOwnsTheDuck() {
+        for (change in listOf("none", "throw", "delay", "mute", "manual", "route", "denied")) {
+            currentVolume.set(10)
+            doAnswer { currentVolume.set(it.getArgument(1)); null }.`when`(audio)
+                .setStreamVolume(eq(AudioManager.STREAM_MUSIC), anyInt(), anyInt())
+            MediaController.startSpeaking(1, socket, address.value, settings.value)
+            idle(500)
+            assertEquals(4, currentVolume.get())
+            var attempts = 0
+            doAnswer {
+                if (++attempts == 2 && change != "denied") currentVolume.set(it.getArgument(1))
+                if (attempts == 1 && change == "throw") error("Audio service temporarily unavailable")
+                null
+            }.`when`(audio).setStreamVolume(eq(AudioManager.STREAM_MUSIC), anyInt(), anyInt())
+            MediaController.cancelConversation(socket)
+            idle(100)
+            assertEquals(1, attempts)
+            assertFalse(MediaController.withIdleMediaVolume { fail("Restore still pending") })
+            when (change) {
+                "delay" -> currentVolume.set(10)
+                "mute" -> currentVolume.set(0)
+                "manual" -> currentVolume.set(7)
+                "route" -> MediaController.retireConversationForOtherRoute { false }
+            }
+            idle(1_000)
+            assertEquals(change, if (change in listOf("none", "throw", "denied")) 2 else 1, attempts)
+            val expected = when (change) {
+                "mute" -> 0
+                "manual" -> 7
+                "route", "denied" -> 4
+                else -> 10
+            }
+            assertEquals(change, expected, currentVolume.get())
+            assertFalse(volume.owns(socket))
+            assertTrue(MediaController.withIdleMediaVolume {})
+            assertTrue(mediaKeys().isEmpty())
+        }
     }
 
     @Test fun aLateDuckAfterMicrophoneCaptureStartsIsRestoredOnTheSameRoute() {
@@ -646,7 +963,8 @@ class ConversationAwarenessServiceTest {
     }
 
     @Test fun queuedSpeechBeforeAQuickHandoffCannotAffectNewPlaybackOnTheSameSocket() = runBlocking {
-        states.value = states.value.copy(controlSession = 22, stemOwnerGeneration = 3)
+        // The known peer took playback and returned it before this collector ran.
+        states.value = states.value.copy(controlSession = 22, stemOwnerGeneration = 2, peerMediaGeneration = 1)
         val accepted = CompletableDeferred<Unit>()
         `when`(aacp.ownsAudioSocket(socket)).thenAnswer { accepted.complete(Unit); true }
         observe()
@@ -667,8 +985,9 @@ class ConversationAwarenessServiceTest {
 
     private suspend fun stage(stage: Int, source: BluetoothSocket = socket) {
         // Activity state is deliberately unchanged: events must carry repeated and conflated stages.
+        val state = states.value
         events.emit(AppleEvent.ConversationAwareness(stage, source,
-            states.value.controlSession, states.value.stemOwnerGeneration))
+            state.controlSession, state.wearMediaGeneration ?: state.stemOwnerGeneration))
     }
 
     private suspend fun awaitSpeaking() = await { volume.speaking }

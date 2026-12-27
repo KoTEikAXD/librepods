@@ -43,19 +43,34 @@ class HearingBackup private constructor(
     val hasSupport get() = support != null
     val fittingWritable get() = hearingAidSettingsWritable(fitting)
 
+    fun matchesFitting(data: ByteArray): Boolean = sameFitting(fitting, data)
+
+    /** Replace only the eight dB HL thresholds per ear, ordered from 250 to 8000 Hz.
+     * Keep the original adjustments, including their precise floating-point representation. */
+    fun withAudiogram(left: FloatArray, right: FloatArray): HearingBackup? {
+        if (!fittingWritable || left.size != 8 || right.size != 8) return null
+        val bytes = ByteBuffer.wrap(fitting.copyOf()).order(ByteOrder.LITTLE_ENDIAN)
+        fun replace(start: Int, thresholds: FloatArray) {
+            thresholds.forEachIndexed { index, value ->
+                val offset = start + index * Float.SIZE_BYTES
+                if (bytes.getFloat(offset) != value) bytes.putFloat(offset, value)
+            }
+        }
+        replace(4, left)
+        replace(52, right)
+        // checked() validates both ears, including non-finite and out-of-range values.
+        val target = checked(pair, bytes.array(), transparency, modes, gain, support) ?: return null
+        return target.takeIf { it.restorableFrom(this) && restorableFrom(it) }
+    }
+
     // Private on-device storage check. Recreate this from the immutable original on each
     // connection. Only the sixteen float fields differ, never the fine adjustments.
     fun temporaryAudiogram(): HearingBackup? {
-        if (!fittingWritable) return null
-        val copy = fitting.copyOf()
-        val bytes = ByteBuffer.wrap(copy).order(ByteOrder.LITTLE_ENDIAN)
-        for (start in intArrayOf(4, 52)) for (i in 0 until 8) {
-            val offset = start + i * 4
-            val original = bytes.getFloat(offset)
-            bytes.putFloat(offset, if (original >= 1f) original - 1f else original + 1f)
+        val parsed = parseHearingAidSettingsResponse(fitting) ?: return null
+        fun shifted(ear: FloatArray) = FloatArray(ear.size) { i ->
+            if (ear[i] >= 1f) ear[i] - 1f else ear[i] + 1f
         }
-        val trial = checked(pair, copy, transparency, modes, gain, support) ?: return null
-        return trial.takeIf { it.restorableFrom(this) && restorableFrom(it) }
+        return withAudiogram(shifted(parsed.leftEQ), shifted(parsed.rightEQ))
     }
 
     /** One direction per consent. Reject a different fitting even when it also differs by 16 points. */
@@ -85,7 +100,7 @@ class HearingBackup private constructor(
     fun changesFrom(live: HearingBackup): Set<HearingChange> = buildSet {
         if (pair != live.pair || !support.contentEquals(live.support) || hearing[7] != live.hearing[7] ||
             pme[9] != live.pme[9]) add(HearingChange.SUPPORT)
-        if (!sameFitting(fitting, live.fitting)) add(HearingChange.FITTING)
+        if (!matchesFitting(live.fitting)) add(HearingChange.FITTING)
         if (!transparency.contentEquals(live.transparency)) add(HearingChange.TRANSPARENCY)
         if (active != live.active) add(HearingChange.ACTIVATION)
         if (shared != live.shared) add(HearingChange.SOURCE)
@@ -120,11 +135,11 @@ class HearingBackup private constructor(
                 (3..103).all { a[it] == b[it] }
 
         internal fun capture(pair: String, state: AppleState, fitting: ByteArray, transparency: ByteArray): HearingBackup? {
+            // A cached comparison must meet the same eligibility checks as a fresh backup read.
+            if (state.controlSession <= 0 || !state.backupReady(writing = false)) return null
             val modes = state.hearingModes
-            if (modes.pending != null || modes.uncertain != null || state.controlSession <= 0 ||
-                modes.hearingRevision <= 0 || modes.assistRevision <= 0 || modes.pmeRevision <= 0 ||
-                state.gainSwipeUnconfirmed || HPS_GAIN_SWIPE in state.requestedControls ||
-                HEARING_AID_GENERIC in state.requestedControls) return null
+            if (modes.hearingRevision <= 0 || modes.assistRevision <= 0 || modes.pmeRevision <= 0) return null
+            if (HPS_GAIN_SWIPE in state.requestedControls || HEARING_AID_GENERIC in state.requestedControls) return null
             fun reported(id: ControlCommandIdentifier) = state.controlStates[id]?.takeIf { id in state.liveControlReports }
             val swipe = reported(HPS_GAIN_SWIPE)
             if (swipe != null && HPS_GAIN_SWIPE.decodeBoolean(swipe) == null) return null

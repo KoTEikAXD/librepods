@@ -83,6 +83,7 @@ import androidx.compose.ui.graphics.ClipOp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.graphicsLayer
@@ -93,6 +94,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.imageResource
 import androidx.compose.ui.res.stringResource
@@ -107,6 +109,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -315,6 +318,9 @@ fun NoiseControlSettings(
             ))
 
             val density = LocalDensity.current
+            // Mode offsets run from the start of the row. Drawing, translation and touch use physical X.
+            val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+            val direction = if (rtl) -1f else 1f
             val adaptiveAudioLabel = stringResource(R.string.adaptive_audio)
             val labelLineHeight = MaterialTheme.typography.labelSmall.lineHeight
             val labelRowHeight = with(density) { maxOf(44.dp, labelLineHeight.toDp() * 3 + 10.dp) }
@@ -337,12 +343,12 @@ fun NoiseControlSettings(
             var adjustingAdaptive by remember { mutableStateOf(false) }
             var lastDragStrength by remember { mutableIntStateOf(0) }
 
-            val offOffset = if (currentShowOff  && currentMode != 4) 1f else 0f
-
             val adaptiveSelected = showAdaptiveMode && currentMode == 4
+            val selectionVisible = (currentMode != 1 || currentShowOff) && (currentMode != 4 || adaptiveSelected)
+            val offOffset = if (currentShowOff && !adaptiveSelected) 1f else 0f
             val targetModeWidth = currentWidth / if (adaptiveSelected) 5f else (2f + (if (showAdaptiveMode) 1f else 0f) + offOffset)
             val targetAdaptiveWidth = if (!showAdaptiveMode) 0f else targetModeWidth * if (adaptiveSelected) 3f else 1f
-            val targetOffWidth = if (currentShowOff && currentMode != 4) targetModeWidth else 0f
+            val targetOffWidth = targetModeWidth * offOffset
             val motion = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)
 
             val modeWidth by animateFloatAsState(
@@ -368,6 +374,11 @@ fun NoiseControlSettings(
             val targetAncStart by rememberUpdatedState(targetOffWidth + targetModeWidth + targetAdaptiveWidth)
             val currentTargetModeWidth by rememberUpdatedState(targetModeWidth)
 
+            fun DrawScope.thumbCenterX(): Float {
+                val distance = (offset.value.coerceAtLeast(0f) + modeWidth / 2f).dp.toPx()
+                return if (rtl) size.width - distance else distance
+            }
+
             val momentum = rememberMomentumAnimation(maxScale = 78f / 56f,
                 scaleXAnimationSpec = spring(0.6f, 250f, 0.001f),
                 scaleYAnimationSpec = spring(0.7f, 250f, 0.001f))
@@ -376,7 +387,7 @@ fun NoiseControlSettings(
             val glassActive by remember(momentum, surfaceBackdrop) {
                 derivedStateOf { surfaceBackdrop != null || momentum.isActive }
             }
-            val backdrop = if (glassActive) rememberLayerBackdrop() else null
+            val backdrop = if (selectionVisible && glassActive) rememberLayerBackdrop() else null
             val lensScaleX by remember {
                 derivedStateOf {
                     val restingWidth = currentModeWidth - 8f
@@ -517,7 +528,7 @@ fun NoiseControlSettings(
                                     val scaleY = momentum.scaleY
                                     val lensWidth = restingWidth * scaleX
                                     val lensHeight = restingHeight * scaleY
-                                    val centerX = offset.value.coerceAtLeast(0f).dp.toPx() + modeWidth.dp.toPx() / 2f
+                                    val centerX = thumbCenterX()
                                     val centerY = size.height / 2f
                                     val radius = minOf(restingWidth, restingHeight) / 2f
                                     val path = Path().apply {
@@ -549,7 +560,7 @@ fun NoiseControlSettings(
                                             0f to Color.White.copy(alpha = 0.15f * pressed),
                                             0.5f to Color.White.copy(alpha = 0.15f * pressed),
                                             1f to Color.Transparent,
-                                            center = Offset(offset.value.coerceAtLeast(0f).dp.toPx() + modeWidth.dp.toPx() / 2f, radius),
+                                            center = Offset(thumbCenterX(), radius),
                                             radius = size.height * 1.5f
                                         ), blendMode = BlendMode.Plus)
                                     }
@@ -597,24 +608,24 @@ fun NoiseControlSettings(
                                 .fillMaxHeight()
                                 .width(adaptiveWidth.dp)
                                 .modeOption(4, currentMode, stringResource(R.string.adaptive), enabled, currentModeChanged)
-                                .pointerInput(enabled) {
+                                .pointerInput(enabled, rtl) {
                                     if (!enabled) return@pointerInput
                                     detectTapGestures { tapOffset ->
                                         if (currentMode != 4) {
                                             currentModeChanged(4)
                                         } else {
-                                            val tapXInDp =
-                                                with(density) { tapOffset.x.toDp().value }
+                                            val fromStart = if (rtl) size.width - tapOffset.x else tapOffset.x
+                                            val tapXInDp = with(density) { fromStart.toDp().value }
 
                                             val maxTravel =
                                                 targetAncStart - targetAdaptiveStart - currentTargetModeWidth
 
                                             if (maxTravel > 0f) {
-                                                val thumbLeftEdge =
+                                                val thumbStart =
                                                     tapXInDp - (currentTargetModeWidth / 2f)
 
                                                 val newStrength =
-                                                    ((thumbLeftEdge / maxTravel) * 100f)
+                                                    ((thumbStart / maxTravel) * 100f)
                                                         .roundToInt()
                                                         .coerceIn(0, 100)
 
@@ -747,10 +758,11 @@ fun NoiseControlSettings(
                     }
                 }
 
-                Box(
+                // A report for a hidden mode must not highlight a different segment.
+                if (selectionVisible) Box(
                     modifier = Modifier
                         .graphicsLayer {
-                            translationX = with(density) { offset.value.coerceAtLeast(0f).dp.toPx() }
+                            translationX = direction * with(density) { offset.value.coerceAtLeast(0f).dp.toPx() }
                         }
                         .width(modeWidth.dp)
                         .height(iconRowHeight.value)
@@ -762,14 +774,15 @@ fun NoiseControlSettings(
                                 contentDescription = adaptiveAudioLabel
                                 progressBarRangeInfo = ProgressBarRangeInfo(currentStrength.toFloat(), 0f..100f)
                                 setProgress { value ->
-                                    if (!enabled || !value.isFinite()) false else {
-                                        currentStrengthChanged(value.coerceIn(0f, 100f).roundToInt())
-                                        true
-                                    }
+                                    if (!enabled || !value.isFinite()) return@setProgress false
+                                    val strength = value.coerceIn(0f, 100f).roundToInt()
+                                    if (strength == currentStrength) return@setProgress false
+                                    currentStrengthChanged(strength)
+                                    true
                                 }
                             }
                         }
-                        .pointerInput(enabled, showAdaptiveMode, showOffListeningMode) {
+                        .pointerInput(enabled, showAdaptiveMode, showOffListeningMode, rtl) {
                             if (!enabled) return@pointerInput
                             var dragStartRootX: Float? = null
                             var adaptiveDragRange: ClosedFloatingPointRange<Float>? = null
@@ -836,7 +849,8 @@ fun NoiseControlSettings(
                                     val startRootX = dragStartRootX
                                         ?: coordinates.localToRoot(change.position - Offset(dragAmount, 0f)).x
                                     dragStartRootX = startRootX
-                                    val newOffset = dragStartOffset + with(density) { (rootX - startRootX).toDp().value }
+                                    val delta = with(density) { (rootX - startRootX).toDp().value }
+                                    val newOffset = dragStartOffset + direction * delta
                                     val maxTravel = (currentWidth - currentModeWidth).coerceAtLeast(0f)
                                     val resistedOffset = adaptiveDragRange?.let {
                                         val reachedEnd = when {
@@ -939,6 +953,7 @@ internal fun AdaptiveAudioStrengthSlider(
     enabled: Boolean
 ) {
     StyledSlider(
+        label = stringResource(R.string.adaptive_audio),
         value = 100f - (requestedAdaptiveStrength ?: adaptiveStrength).coerceIn(0, 100),
         onValueChange = { onAdaptiveStrengthChanged((100f - it).roundToInt().coerceIn(0, 100)) },
         valueRange = 0f..100f,

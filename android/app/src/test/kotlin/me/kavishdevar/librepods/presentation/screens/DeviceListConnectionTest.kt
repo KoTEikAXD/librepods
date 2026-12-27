@@ -6,13 +6,16 @@ import android.bluetooth.BluetoothDevice
 import android.provider.Settings
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
 import me.kavishdevar.librepods.R
@@ -58,13 +61,35 @@ class DeviceListConnectionTest {
         assertEquals(Settings.ACTION_BLUETOOTH_SETTINGS, shadowOf(context).nextStartedActivity.action)
     }
 
-    @Test fun nearbyAndDisconnectedRowsAndIconsConnectTheSelectedAirPods() {
-        fun pod(name: String, address: String, state: ConnectionState): AppleDevice {
-            val bluetooth = mock(BluetoothDevice::class.java)
-            `when`(bluetooth.address).thenReturn(address)
-            `when`(bluetooth.name).thenReturn(name)
-            return AppleDevice(ApplicationProvider.getApplicationContext(), mock(BluetoothAdapter::class.java), bluetooth, state)
+    private fun pod(name: String, address: String, state: ConnectionState): AppleDevice {
+        val bluetooth = mock(BluetoothDevice::class.java)
+        `when`(bluetooth.address).thenReturn(address)
+        `when`(bluetooth.name).thenReturn(name)
+        return AppleDevice(ApplicationProvider.getApplicationContext(), mock(BluetoothAdapter::class.java), bluetooth, state)
+    }
+
+    @Config(sdk = [33])
+    @Test fun releasingAConnectionButtonAfterItsDeviceDisappearsCannotConnectTheReplacement() {
+        val first = pod("First pair", "AA:BB:CC:DD:EE:01", ConnectionState.AVAILABLE)
+        val next = pod("Second pair", "AA:BB:CC:DD:EE:02", ConnectionState.AVAILABLE)
+        val current = mutableStateOf(first)
+        val connections = mutableListOf<AppleDevice>()
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Material) {
+                DeviceListScreen(mapOf(current.value.macAddress to current.value), {}, {}, {},
+                    onConnectDevice = { connections += it })
+            }
         }
+        compose.onNodeWithContentDescription("Connect First pair").performTouchInput { down(center) }
+        compose.runOnIdle { current.value = next }
+        compose.onNodeWithContentDescription("Connect Second pair").assertIsDisplayed()
+        compose.onRoot().performTouchInput { up() }
+        compose.runOnIdle { assertTrue(connections.isEmpty()) }
+        compose.onNodeWithContentDescription("Connect Second pair").performClick()
+        compose.runOnIdle { assertEquals(listOf(next), connections) }
+    }
+
+    @Test fun nearbyAndDisconnectedRowsAndIconsConnectTheSelectedAirPods() {
         val nearby = pod("Nearby AirPods", "AA:BB:CC:DD:EE:01", ConnectionState.AVAILABLE)
         val disconnected = pod("Saved AirPods", "AA:BB:CC:DD:EE:02", ConnectionState.DISCONNECTED)
         val connections = mutableListOf<AppleDevice>()

@@ -35,7 +35,8 @@ private const val NEARBY_SCAN_TAG = "NearbyScan"
 internal const val FIND_TAG = "FindSignal"
 
 internal enum class SignalKind { PAIR, CASE, IDENTIFIED_CASE, SETUP_CASE, MULTIPLE_CASES }
-internal data class NearbySignal(val kind: SignalKind, val rssi: Int, val observedNanos: Long)
+internal data class NearbySignal(val kind: SignalKind, val rssi: Int, val observedNanos: Long,
+                                 val otherCaseNanos: Long? = null)
 
 /**
  * Battery from BLE advertisements for paired pairs: the owned proximity reports (bud and case levels), the
@@ -118,8 +119,8 @@ internal class PairedBatteryTracker(
 
         fun lid(open: Boolean, observed: Long) {
             val saved = device.settings.value
-            if (saved.caseSearchLidOpen == open || device.state.value.caseSignal !== match ||
-                !match.belongsTo(device.metadata.value)) return
+            if (observed < armedAt || saved.caseSearchLidOpen == open) return
+            if (device.state.value.caseSignal !== match || !match.belongsTo(device.metadata.value)) return
             device.updateSettings { timer.lid(it, open, observed) }
             // Android can deliver the opening and the next setup signal in the same scan batch.
             if (saved.caseSearchUntilMs != 0L && device.settings.value.caseSearchUntilMs == 0L)

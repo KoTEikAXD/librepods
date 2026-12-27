@@ -2,6 +2,7 @@ package me.kavishdevar.librepods.core.devices
 
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import me.kavishdevar.librepods.core.bluetooth.aacp.packet.StemPressPacket
 import me.kavishdevar.librepods.core.data.StemAction
 import me.kavishdevar.librepods.core.data.StemCameraAction
 import me.kavishdevar.librepods.core.data.StemPressBud
@@ -11,7 +12,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class StemGesturesTest {
-    private val local = StemGestureContext(localControlConnection = true)
+    private val local = StemGestureContext(localControlConnection = true, capabilities = AirPodsModel.AIRPODS_PRO_3.stemCapabilities)
     private val camera = local.copy(foregroundCameraPackage = "example.camera")
 
     @Test fun oldSettingsKeepNativeClicksAndNewChoicesSurviveSerialization() {
@@ -63,6 +64,59 @@ class StemGesturesTest {
         }
         assertFalse(validStemAction(StemPressType.LONG_PRESS, StemAction.TOGGLE_CONVERSATION_AWARENESS))
         assertEquals(0, settings.stemGesturePlan(local.copy(callActive = true)).mask)
+    }
+
+    @Test fun hearingAidClickPersistsPerSideAndAppWithoutTakingOverHoldsOrSwipes() {
+        val action = StemAction.TOGGLE_HEARING_AID
+        val app = "example.reader"
+        for (bud in StemPressBud.entries) for (type in StemPressType.entries) {
+            assertEquals(type in clickPressTypes, validStemAction(type, action))
+            if (type !in clickPressTypes) continue
+            val other = StemPressBud.entries.single { it != bud }
+            val settings = AppleSettings().withStemAction(type, bud, action)
+                .withStemAppAction(app, type, other, action)
+            val saved = Json.decodeFromString<AppleSettings>(Json.encodeToString(settings))
+            assertEquals(action, saved.stemGesturePlan(local).action(type, bud))
+            assertEquals(StemAction.defaultActions[type], saved.stemGesturePlan(local).action(type, other))
+            assertEquals(action, saved.stemGesturePlan(local.copy(foregroundAppPackage = app)).action(type, other))
+            assertEquals(0, saved.stemGesturePlan(local.copy(callActive = true)).mask)
+        }
+    }
+
+    @Test fun classifiedTripleReportsKeepTheirPhysicalSideAndRejectInvalidButtons() {
+        assertEquals(StemPressBud.fromByte(1), StemPressBud.fromSide("left"))
+        assertEquals(StemPressBud.fromByte(2), StemPressBud.fromSide("right"))
+        assertNull(StemPressBud.fromSide("both"))
+        val saved = AppleSettings(leftTriplePressAction = StemAction.TOGGLE_HEARING_AID,
+            rightTriplePressAction = StemAction.TOGGLE_CONVERSATION_AWARENESS)
+        val plan = saved.stemGesturePlan(local)
+        fun action(press: Byte, bud: Byte): StemAction? {
+            val packet = StemPressPacket.parse(byteArrayOf(4, 0, 4, 0, 0x19, 0, press, bud))
+            return plan.action(packet.stemPressType, packet.stemPressBud)
+        }
+        assertEquals(StemAction.TOGGLE_HEARING_AID, action(7, 1))
+        assertEquals(StemAction.TOGGLE_CONVERSATION_AWARENESS, action(7, 2))
+        assertNull(action(6, 1))
+        assertThrows(IllegalArgumentException::class.java) { action(7, 0) }
+        assertThrows(IllegalArgumentException::class.java) { action(7, 3) }
+        assertThrows(IllegalArgumentException::class.java) { action(1, 2) }
+    }
+
+    @Test fun unsupportedShortcutsDoNotClaimClicksAndReturnWhenTheModelIsIdentified() {
+        val saved = AppleSettings(leftSinglePressAction = StemAction.TOGGLE_HEARING_AID,
+            rightTriplePressAction = StemAction.TOGGLE_CONVERSATION_AWARENESS)
+        assertFalse(BaseCapability.STEM_CONFIG in AirPodsSpecs.getSpec(AirPodsModel.UNKNOWN).baseCapabilities)
+        for (model in listOf(AirPodsModel.UNKNOWN, AirPodsModel.AIRPODS_MAX_2)) {
+            val plan = saved.stemGesturePlan(local.copy(capabilities = model.stemCapabilities))
+            assertEquals(0, plan.mask)
+            assertTrue(plan.actions.isEmpty())
+        }
+        val restricted = saved.stemGesturePlan(local.copy(capabilities = AirPodsModel.AIRPODS_4_ANC.stemCapabilities))
+        assertEquals(4, restricted.mask)
+        assertNull(restricted.action(StemPressType.SINGLE_PRESS, StemPressBud.LEFT))
+        val full = saved.stemGesturePlan(local)
+        assertEquals(7, full.mask)
+        assertEquals(StemAction.TOGGLE_HEARING_AID, full.action(StemPressType.SINGLE_PRESS, StemPressBud.LEFT))
     }
 
     @Test fun cameraComposesWithHoldsAndClicksWithoutErasingTheirSavedActions() {

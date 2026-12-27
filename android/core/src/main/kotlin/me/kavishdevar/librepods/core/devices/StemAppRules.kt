@@ -26,7 +26,7 @@ data class StemAppRule(
         StemPressType.DOUBLE_PRESS -> if (bud == StemPressBud.LEFT) leftDoublePressAction else rightDoublePressAction
         StemPressType.TRIPLE_PRESS -> if (bud == StemPressBud.LEFT) leftTriplePressAction else rightTriplePressAction
         else -> null
-    }
+    }?.takeIf { it in StemAction.clickActions }
 
     internal fun withClickAction(type: StemPressType, bud: StemPressBud, action: StemAction?): StemAppRule = when (type) {
         StemPressType.SINGLE_PRESS -> if (bud == StemPressBud.LEFT) copy(leftSinglePressAction = action) else copy(rightSinglePressAction = action)
@@ -46,8 +46,7 @@ private fun AppleSettings.stemAppRule(foregroundAppPackage: String?): StemAppRul
 
 /** Package matching is exact. An unavailable foreground app always uses the general choices. */
 fun AppleSettings.stemClickAction(type: StemPressType, bud: StemPressBud, foregroundAppPackage: String?): StemAction =
-    stemAppRule(foregroundAppPackage)?.clickAction(type, bud)?.takeIf { it in StemAction.clickActions }
-        ?: clickAction(type, bud)
+    stemAppRule(foregroundAppPackage)?.clickAction(type, bud) ?: clickAction(type, bud)
 
 fun AppleSettings.effectiveStemSwipeAction(foregroundAppPackage: String?): StemSwipeAction =
     stemAppRule(foregroundAppPackage)?.swipeAction ?: stemSwipeAction

@@ -32,7 +32,7 @@ enum class HearingBackupAction { SAVE, VERIFY, RESTORE, TRIAL }
 
 enum class HearingBackupStatus {
     LOADING, EMPTY, STORED, BUSY, SAVED, MATCH, DIFFERENT, GUARDED, RESTORED,
-    PARTIAL, RECHECK, UNAVAILABLE, UNREADABLE, FAILED, WAIT_FOR_SWIPE, TRIAL_WRITTEN
+    PARTIAL, RECHECK, UNAVAILABLE, UNREADABLE, FAILED, WAIT_FOR_SETTINGS, TRIAL_WRITTEN
 }
 
 @Composable
@@ -41,6 +41,7 @@ internal fun HearingBackupPanel(
     changes: List<String> = emptyList(),
     coverage: String? = null,
     canTest: Boolean = false,
+    beforeImport: Boolean = false,
     onAction: (HearingBackupAction) -> Unit,
 ) {
     // A restore prompt belongs only to the current review, never a resumed activity.
@@ -60,7 +61,7 @@ internal fun HearingBackupPanel(
         HearingBackupStatus.RESTORED -> R.string.hearing_backup_restored
         HearingBackupStatus.PARTIAL -> R.string.hearing_backup_partial
         HearingBackupStatus.RECHECK -> R.string.hearing_backup_recheck
-        HearingBackupStatus.WAIT_FOR_SWIPE -> R.string.hearing_backup_wait_for_swipe
+        HearingBackupStatus.WAIT_FOR_SETTINGS -> R.string.hearing_backup_wait_for_settings
         HearingBackupStatus.UNAVAILABLE -> R.string.hearing_backup_unavailable
         HearingBackupStatus.UNREADABLE -> R.string.hearing_backup_unreadable
         HearingBackupStatus.FAILED -> R.string.hearing_backup_failed
@@ -70,7 +71,7 @@ internal fun HearingBackupPanel(
     } else null
     SoundEffectOnInteraction(enabled = false) {
         StyledList(
-            title = stringResource(R.string.hearing_backup_title),
+            title = stringResource(if (beforeImport) R.string.audiogram_previous else R.string.hearing_backup_title),
             description = stringResource(R.string.hearing_backup_storage),
             key = listOf(status, trial, differences, coverage),
         ) {
@@ -101,7 +102,11 @@ internal fun HearingBackupPanel(
         if (confirming && (trial || status == HearingBackupStatus.DIFFERENT)) {
             AlertDialog(
                 onDismissRequest = { confirming = false },
-                title = { Text(stringResource(if (trial) R.string.hearing_trial_question else R.string.hearing_backup_question)) },
+                title = { Text(stringResource(when {
+                    trial -> R.string.hearing_trial_question
+                    beforeImport -> R.string.audiogram_restore_question
+                    else -> R.string.hearing_backup_question
+                })) },
                 text = {
                     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         differences?.let { Text(it) }

@@ -2,6 +2,7 @@
 #define MEDIACONTROLLER_H
 
 #include <QHash>
+#include <QDeadlineTimer>
 #include <QObject>
 #include <QTimer>
 #include "pulseaudiocontroller.h"
@@ -25,7 +26,7 @@ public:
 
   void handleEarDetection(EarDetection*);
   bool isActiveOutputDeviceAirPods();
-  void handleConversationalAwareness(const QByteArray &data);
+  void handleConversationalAwareness(const QByteArray &data, QDeadlineTimer fresh = QDeadlineTimer(2000));
   void endConversation() { m_pulseAudio->restoreAfterConversation(); }
   void activateA2dpProfile();
   void removeAudioOutputDevice();
@@ -39,7 +40,6 @@ public:
 
 private:
   void tryActivateA2dpProfile(bool allowRetry);
-  QString getPreferredA2dpProfile();
   QString getAudioDeviceName();
   QTimer m_profileRetry{this};
 

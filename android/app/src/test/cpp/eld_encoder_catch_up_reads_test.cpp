@@ -216,14 +216,40 @@ void startup_shortage_cases() {
 }
 
 void first_complete_read_cases() {
+    // Tick 27 was skipped. The read 2 ms before tick 28 owns that input
+    // slot even though the first of six misses is more than 60 ms old.
+    for (size_t returned : {kTestPcmBytes, kTestPcmBytes / 2, size_t(0)}) {
+        begin_case();
+        pcm_available = 0;
+        for (unsigned i = 21; i <= 26; ++i) tick(i);
+        const auto normal = reads, extra = try_reads;
+        pcm_available = returned;
+        send_at(1278000);
+        send_at(1278000);
+        assert(reads == normal + 1 && try_reads == extra && !pcm_available);
+
+        // Only resident data may finish the block or serve the nominal tick.
+        pcm_available = returned == kTestPcmBytes ? kTestPcmBytes : kTestPcmBytes - returned;
+        tick(28);
+        assert(reads == normal + 1 && try_reads == extra + 1 && !pcm_available);
+        pcm_available = kTestPcmBytes;
+        tick(29);
+        assert(reads == normal + 2 && try_reads == extra + 1 && !pcm_available);
+        const auto status = eld::encoder_status();
+        assert(status.pcm_shortage_expirations == 1 && status.pcm_shortage_expired_aus == 6);
+        assert(status.underflows == 6 + unsigned(returned != kTestPcmBytes));
+        assert(status.packets == 23 + unsigned(returned == kTestPcmBytes));
+        assert(timestamps.back() == (status.packets - 1) * 480);
+    }
+
     // Time spent waiting inside the read counts just like late timer delivery.
     // Keep the 60 ms boundary inclusive for both paths.
-    for (unsigned delay : {0U, 1U, 1000U, 8000U}) {
+    for (unsigned delay : {0U, 1U, 1000U, 7999U, 8000U, 9999U}) {
         for (bool inside_read : {false, true}) {
             begin_case();
             pcm_available = 0;
             for (unsigned i = 21; i <= 26; ++i) tick(i);
-            const auto tries = try_reads;
+            const auto normal = reads, tries = try_reads;
             pcm_available = 7 * kTestPcmBytes;
             pcm_read_delay_us = inside_read ? delay : 0;
             send_at(1270000 + (inside_read ? 0 : delay));
@@ -234,9 +260,37 @@ void first_complete_read_cases() {
             const auto status = eld::encoder_status();
             assert(status.underflows == 6 && status.pcm_shortage_expirations == unsigned(delay != 0));
             assert(status.pcm_shortage_expired_aus == (delay ? 6 : 0));
-            assert(try_reads == tries + (delay ? 0 : 6));
+            // Only a read starting in the 2 ms tolerance owns tick 28.
+            // Finishing in that window leaves its ordinary read available.
+            const bool early = !inside_read && delay >= 8000;
+            assert(reads == normal + (early ? 1 : 2));
+            assert(try_reads == tries + (delay ? unsigned(early) : 6));
             assert(pcm_available == (delay ? 6 * kTestPcmBytes : 0));
         }
+    }
+
+    // A read started at tick 27 pays that slot even if it finishes after
+    // tick 28 or 29. Only the six earlier slots have expired.
+    for (unsigned delay : {10000u, 11000u, 21000u}) {
+        ProducerModel source;
+        begin_case();
+        producer_model = &source;
+        for (unsigned i = 21; i <= 26; ++i) tick(i);
+        source.produce_until(60000);
+        pcm_read_delay_us = delay;
+        tick(27);
+        assert(monotonic_now == 1270000 + delay && source.encoded == 480);
+        pcm_read_delay_us = 0;
+        const auto elapsed = delay / 10000;
+        source.produce_until((6 + elapsed) * 10000);
+        send_at(monotonic_now);
+        assert(source.resident() == 6 * 480 && source.consumed == source.encoded);
+        source.produce_until((7 + elapsed) * 10000);
+        tick(28 + elapsed);
+        const auto status = eld::encoder_status();
+        assert(status.pcm_shortage_expirations == 1 && status.pcm_shortage_expired_aus == 6);
+        assert(source.resident() == 6 * 480 && source.encoded == (2 + elapsed) * 480);
+        producer_model = nullptr;
     }
 }
 
@@ -330,6 +384,34 @@ void late_shortage_cases() {
     encoder->queue_length(12); encoder->queue_length(0);
     tick(23); pcm_available = 4 * kTestPcmBytes; tick(24);
     assert(pcm_available == 2 * kTestPcmBytes && eld::encoder_status().packets == 23);
+}
+
+void shortage_after_missed_tick() {
+    // A previous shortage may still be waiting for its first complete read
+    // or for a deferred catch-up. The early tick owns one blocking read.
+    for (bool deferred : {false, true}) {
+        for (bool empty : {false, true}) {
+            begin_case();
+            pcm_available = kTestPcmBytes / 2;
+            tick(21);
+            if (deferred) {
+                pcm_available = kTestPcmBytes / 2;
+                tick(22);
+            }
+            const auto normal = reads, extra = try_reads;
+            const auto owed = 3 * kTestPcmBytes - (deferred ? 0 : kTestPcmBytes / 2);
+            pcm_available = empty ? 0 : owed;
+            const unsigned tick_us = deferred ? 1238000 : 1228000;
+            send_at(tick_us);
+            send_at(tick_us);
+            assert(reads == normal + 1 && !pcm_available);
+            if (!empty) assert(try_reads == extra + 2);
+            pcm_available = kTestPcmBytes + (empty ? owed : 0);
+            send_at(tick_us + 10000);
+            assert(reads == normal + 2 && !pcm_available);
+            assert(eld::encoder_status().packets == (deferred ? 26U : 25U));
+        }
+    }
 }
 
 void full_read_after_missed_tick() {
@@ -677,6 +759,91 @@ void full_read_during_clock_cases() {
             assert(encoder_status().packets == (interval == 9 ? 83u : 79u));
         }
     }
+}
+
+void missed_tick_after_clock_cancel() {
+    // Cancelling leaves the media deadline 1 ms away from the input slot.
+    // After skipping tick 22, an early tick 23 owns the only ordinary wait.
+    for (unsigned interval : {9u, 11u}) {
+        for (unsigned delay : {0u, 7000u}) {
+            for (size_t prefix : {size_t(0), kTestPcmBytes / 2, kTestPcmBytes}) {
+                begin_case();
+                const auto serial = eld::encoder_clock_begin(target_peer, 6, eld::encoder_status().generation, interval, 90);
+                assert(serial);
+                tick(21);
+                assert(eld::encoder_clock_cancel(serial));
+                const auto before = reads;
+                pcm_read_delay_us = delay;
+                pcm_available = prefix;
+                send_at(1228000);
+                send_at(monotonic_now);
+                assert(reads == before + 1 && monotonic_now == 1228000 + delay);
+                assert(eld::encoder_status().underflows == unsigned(prefix < kTestPcmBytes));
+                pcm_read_delay_us = 0;
+                pcm_available = 3 * kTestPcmBytes - prefix;
+                send_at(1242000);
+                assert(reads == before + 2 && !pcm_available && timestamps.back() == 24 * 480);
+            }
+        }
+    }
+}
+
+void missed_tick_at_clock_anchor(bool anchored) {
+    using namespace eld;
+    // The first short read cancels the clock change. The queued callback
+    // must not wait on the same input slot, even if the first read took 7 ms.
+    for (unsigned interval : {9u, 11u}) {
+        for (unsigned skipped : {1u, 2u}) {
+            for (unsigned delay : {0u, 7000u}) {
+                for (size_t prefix : {size_t(0), kTestPcmBytes / 2}) {
+                    begin_case();
+                    assert(encoder_clock_begin(target_peer, 6, encoder_status().generation, interval, anchored ? 90 : 130));
+                    if (anchored) {
+                        tick(21);
+                        assert(encoder_clock_status().phase == EncoderClockPhase::Active);
+                    }
+                    const auto miss = 21 + unsigned(anchored) + skipped;
+                    ProducerModel source;
+                    producer_model = &source;
+                    source.produce_until(0);
+                    const auto normal = reads, extra = try_reads;
+                    read_limit = prefix;
+                    pcm_read_delay_us = delay;
+                    send_at(1000000 + miss * 10000 - 2000);
+                    const auto clock = encoder_clock_status();
+                    assert(clock.phase == EncoderClockPhase::Cancelled &&
+                           clock.stop_reason == EncoderClockStopReason::Underflow);
+                    send_at(monotonic_now);
+                    assert(reads == normal + 1 && try_reads == extra && encoder_status().underflows == 1);
+
+                    // Finish any retained prefix and repay the missing slots
+                    // from resident PCM without changing the next deadline.
+                    read_limit = kTestPcmBytes;
+                    pcm_read_delay_us = 0;
+                    source.produce_until((skipped + 1) * 10000);
+                    tick(miss + 1);
+                    assert(reads == normal + 2 && try_reads == extra + skipped + 1);
+                    assert(source.encoded == source.produced && timestamps.back() == (miss + 1) * 480);
+                    source.produce_until((skipped + 2) * 10000);
+                    tick(miss + 2);
+                    assert(source.encoded == source.produced && timestamps.back() == (miss + 2) * 480);
+                    producer_model = nullptr;
+                }
+            }
+        }
+    }
+
+    if (!anchored) return;
+    // At 11 ms per AU the next deadline is 1243 ms. Skipping tick 24,
+    // which is too early to serve it, must not create another PCM debt.
+    begin_case();
+    assert(encoder_clock_begin(target_peer, 6, encoder_status().generation, 11, 90));
+    tick(21); tick(22); tick(23);
+    pcm_available = 0;
+    tick(25);
+    pcm_available = 3 * kTestPcmBytes;
+    tick(26);
+    assert(pcm_available == kTestPcmBytes && timestamps.back() == 25 * 480);
 }
 
 void shortage_during_clock_cases() {
@@ -1076,6 +1243,7 @@ int main() {
     first_complete_read_cases();
     delayed_shortage_cases();
     late_shortage_cases();
+    shortage_after_missed_tick();
     full_read_after_missed_tick();
     late_read_collision_cases();
     late_clock_anchor_cases();
@@ -1083,6 +1251,9 @@ int main() {
     timer_after_cancel_cases();
     clock_during_shortage_cases();
     full_read_during_clock_cases();
+    missed_tick_after_clock_cancel();
+    missed_tick_at_clock_anchor(false);
+    missed_tick_at_clock_anchor(true);
     shortage_during_clock_cases();
     retirement_and_starvation_cases();
     pair_and_clock_cases();

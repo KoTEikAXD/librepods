@@ -52,7 +52,12 @@ data class NativeHeadTrackingState(val enabled: Boolean? = null, val calibrated:
     val spatialSupported: Boolean = false, val actualAudio: Boolean = false,
     val renderedSpatial: Boolean? = null, val renderedTracking: Boolean? = null,
     val appliedGeneration: Long = 0, val desiredSpatialEnabled: Boolean? = null,
-    val desiredTrackingEnabled: Boolean? = null, val externalMotionConnected: Boolean = false)
+    val desiredTrackingEnabled: Boolean? = null, val externalMotionConnected: Boolean = false) {
+    val audioBusy get() = busy || spatialBusy
+    val trackingRecoveryOff get() = enabled == null && (desiredTrackingEnabled == true ||
+        calibrated && desiredTrackingEnabled == false)
+    val showTrackingControl get() = calibrated || enabled == true || trackingRecoveryOff
+}
 
 /** Native preference is the user's choice; reporting owns only this controller's motion source. */
 class NativeHeadTrackingController internal constructor(
@@ -78,7 +83,7 @@ class NativeHeadTrackingController internal constructor(
     private data class Choice(val epoch: Long, val enabled: Boolean, val started: Long, val spatial: Boolean = false,
         val retryNativeStart: Boolean = false)
     private data class MotionSource(val socket: BluetoothSocket, val key: SpatialPoseProfileKey,
-        val controlSession: Long, val ownerGeneration: Long)
+        val session: MotionSession)
     private data class RestoreRetry(val source: MotionSource, val profile: SpatialPoseProfile)
     private val preferences = device.context.getSharedPreferences("spatial-controls", android.content.Context.MODE_PRIVATE)
     private val preferencePrefix = device.macAddress.value + ":"
@@ -194,7 +199,8 @@ class NativeHeadTrackingController internal constructor(
     /** Spatial choices set fixed spatial audio (turning head tracking off first when disabling); others turn tracking off. */
     private suspend fun writeNativeChoice(choice: Choice, owns: () -> Boolean): Bundle {
         if (!choice.spatial) return access.disableHeadTracking(device.macAddress.value, owns)
-        if (!choice.enabled) access.disableHeadTracking(device.macAddress.value, owns)
+        if (!choice.enabled && (device.metadata.value.model == AirPodsModel.AIRPODS_PRO_3 || nativeOn == true))
+            access.disableHeadTracking(device.macAddress.value, owns)
         return access.setFixedSpatialEnabled(device.macAddress.value, choice.enabled, owns)
     }
 
@@ -298,7 +304,7 @@ class NativeHeadTrackingController internal constructor(
 
     fun setEnabled(enabled: Boolean) {
         synchronized(choiceLock) {
-            if (closed.get()) return
+            if (!current() || device.metadata.value.model != AirPodsModel.AIRPODS_PRO_3) return
             val choice = Choice(choiceEpoch.incrementAndGet(), enabled, SystemClock.elapsedRealtime())
             saveChoice(if (enabled) true else desiredSpatial ?: nativeSpatialOn ?: false, enabled, choice.epoch)
             pending.set(choice)
@@ -324,7 +330,7 @@ class NativeHeadTrackingController internal constructor(
     }
 
     private fun spatialChoiceRejected(currentState: NativeHeadTrackingState, enabled: Boolean): Boolean {
-        if (!current() || !currentState.spatialSupported) return true
+        if (!current() || device.metadata.value.model == AirPodsModel.UNKNOWN || !currentState.spatialSupported) return true
         val enablingUnavailable = enabled && (!currentState.spatialAvailable || currentState.spatialEnabled == null)
         return enablingUnavailable || currentState.spatialEnabled == enabled
     }
@@ -336,7 +342,7 @@ class NativeHeadTrackingController internal constructor(
     private fun publishSpatial(snapshot: Bundle) {
         val backend = atmosControls
         val optionalReady = !needsAtmos(backend) || backend?.let(::atmosRouteReady) == true
-        val writable = optionalReady && fixedSpatialWritable(snapshot)
+        val writable = optionalReady && fixedSpatialRouteSelected(snapshot)
         nativeSpatialOn = snapshot.spatialEnabled()
         mutableState.update {
             val supported = it.spatialSupported || writable
@@ -353,9 +359,6 @@ class NativeHeadTrackingController internal constructor(
 
     private fun atmosRouteReady(backend: Bundle): Boolean = backend.getInt("version") == SUPPORTED_SNAPSHOT_VERSION &&
         backend.flag("supported") == true && backend.flag("available") == true && backend.flag("route_verified") == true
-
-    private fun fixedSpatialWritable(snapshot: Bundle): Boolean = snapshot.knownSnapshot() &&
-        snapshot.flag("fixed_supported") == true && snapshot.flag("route_selected") == true
 
     /** The backend reports committed output whose applied generation is the accepted, current choice. */
     private fun backendRendersActualAudio(backend: Bundle): Boolean {
@@ -397,7 +400,7 @@ class NativeHeadTrackingController internal constructor(
         return true
     }
 
-    private fun fixedSpatialRouteSelected(snapshot: Bundle): Boolean =
+    private fun fixedSpatialRouteSelected(snapshot: Bundle): Boolean = snapshot.knownSnapshot() &&
         snapshot.flag("route_selected") == true && snapshot.flag("fixed_supported") == true
 
     private fun hasSavedOrPendingChoice() = desiredSpatial != null || desiredTracking != null || pending.get() != null
@@ -478,7 +481,8 @@ class NativeHeadTrackingController internal constructor(
     private fun key() = spatialPoseProfileKey(device)
 
     internal fun offersSpatialMotion(): Boolean =
-        nativeSpatialVersion && current() && device.state.value.localControlPermitted &&
+        nativeSpatialVersion && current() && device.metadata.value.model == AirPodsModel.AIRPODS_PRO_3 &&
+            device.state.value.localControlPermitted &&
             desiredSpatial == true && desiredTracking == true && atmosPolicyCurrent()
 
     internal fun openSpatialMotion(scope: CoroutineScope, owner: android.os.IBinder, uid: Int): ISpatialMotionLease? {
@@ -530,15 +534,14 @@ class NativeHeadTrackingController internal constructor(
             currentBasis?.headFromRaw == profile.headFromRaw && sourceCurrent(source)
 
     private fun motionSource(socket: BluetoothSocket?, key: SpatialPoseProfileKey?): MotionSource? {
+        if (socket == null || key == null) return null
         val live = device.state.value
-        if (socket == null || key == null || !live.localControlPermitted) return null
-        return MotionSource(socket, key, live.controlSession, live.stemOwnerGeneration)
+        if (!live.localControlPermitted || live.stemPrimarySwitching || live.budRoleRaw != key.rawRole) return null
+        return MotionSource(socket, key, MotionSession(live))
     }
 
     private fun sourceCurrent(source: MotionSource): Boolean {
-        val live = device.state.value
-        return live.localControlPermitted && live.controlSession == source.controlSession &&
-            live.stemOwnerGeneration == source.ownerGeneration && sourceRejection(source.socket, source.key) == null
+        return source.session.matches(device.state.value) && sourceRejection(source.socket, source.key) == null
     }
 
     private fun sourceRejection(reason: String, checkedAt: Long = hostCheckedAt.get(),
@@ -576,8 +579,9 @@ class NativeHeadTrackingController internal constructor(
         return sessionLive?.get() != true || session?.isActive != true
     }
 
-    private fun canDriveNativeHeadTracking() = !isCalibrationActive() && current() &&
-        nativeSpatialVersion && device.metadata.value.model == AirPodsModel.AIRPODS_PRO_3
+    // Android verifies fixed playback for the selected route. Only motion needs a Pro 3 profile.
+    private fun canInspectSpatialAudio() = !isCalibrationActive() && current() &&
+        nativeSpatialVersion && device.metadata.value.model != AirPodsModel.UNKNOWN
 
     private fun fixedSpatialPrepared(result: Bundle): Boolean {
         if (!result.getBoolean("applied") || result.spatialEnabled() != true) return false
@@ -626,7 +630,7 @@ class NativeHeadTrackingController internal constructor(
                     }
                     if (choice?.spatial == true) { delay(POLL_INTERVAL_MILLISECONDS); continue }
                     if (choice?.enabled == true && needsAtmos() && acceptedAtmosEpoch.get() != epoch) { delay(POLL_INTERVAL_MILLISECONDS); continue }
-                    if (choice?.enabled != false && canDriveNativeHeadTracking()) {
+                    if (choice?.enabled != false && canInspectSpatialAudio()) {
                         access.connect() // Reconnects existing authorization; it never requests a root grant.
                         if (access.hasRootPrivileges) {
                             val now = SystemClock.elapsedRealtime()
@@ -641,25 +645,18 @@ class NativeHeadTrackingController internal constructor(
                                 }
                                 if (choiceEpoch.get() != epoch) { forceInspect.set(true); delay(POLL_INTERVAL_MILLISECONDS); continue }
                                 inspectedAt = now
-                                spatialEligible = false
-                                spatialReady = false
-                                withChoice(epoch) { publishSpatial(snapshot) }
-                                if (snapshot.knownSnapshot()) {
-                                    @Suppress("DEPRECATION")
-                                    val headPreference = snapshot.flag("head_tracker_enabled")
-                                    withChoice(epoch) {
-                                        if (nativeOn == false && headPreference == true) clearPoseFault()
-                                        nativeOn = headPreference
-                                        spatialEligible = headPreference != null && snapshot.flag("device_enabled") == true &&
-                                            snapshot.flag("enabled") == true && snapshot.flag("route_selected") == true
-                                        spatialReady = headPreference != null && snapshot.flag("fixed_supported") == true &&
-                                            snapshot.flag("route_selected") == true
-                                        mutableState.update { it.copy(available = eligible && spatialReady,
-                                            enabled = displayedTracking(),
-                                            reason = snapshot.getString("reason") ?: "unavailable") }
-                                    }
-                                    if (nativeOn == false && choice == null) stopSession()
+                                withChoice(epoch) {
+                                    publishSpatial(snapshot)
+                                    val headPreference = snapshot.flag("head_tracker_enabled").takeIf { snapshot.knownSnapshot() }
+                                    if (nativeOn == false && headPreference == true) clearPoseFault()
+                                    nativeOn = headPreference
+                                    spatialEligible = headPreference != null && nativeSpatialOn == true &&
+                                        snapshot.flag("route_selected") == true
+                                    spatialReady = headPreference != null && fixedSpatialRouteSelected(snapshot)
+                                    mutableState.update { it.copy(available = eligible && spatialReady, enabled = displayedTracking(),
+                                        reason = snapshot.getString("reason") ?: "unavailable") }
                                 }
+                                if (nativeOn == false && choice == null) stopSession()
                             }
                             inspectedSpatial?.let { snapshot ->
                                 if (migrateNativeChoice(snapshot, eligible)) forceInspect.set(true)
@@ -770,6 +767,7 @@ class NativeHeadTrackingController internal constructor(
                                 onFastRetry = { if (fallbackSocket === socket) fallbackSocket = null },
                                 recovery = recovery, recoveryActive = { reporting.value && owns() },
                                 gameMode = motionGameMode()) { pose, arrivalNs ->
+                                check(owns()) { "owner_changed" }
                                 val frame = HeadTrackerUhidProtocol.little(ByteArray(HeadTrackerUhidProtocol.FRAME_BYTES))
                                     .putInt(HeadTrackerUhidProtocol.FRAME_MAGIC).putInt(pose.discontinuity)
                                     .putLong(arrivalNs)

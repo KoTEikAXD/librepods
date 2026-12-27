@@ -23,9 +23,9 @@
     <string name="watch_report">Possible receiver matches</string>
     <string name="watch_run">%1$s · Run %2$d</string>
     <string name="watch_duration">Duration %1$d s · Timing corrections %2$d</string>
-    <string name="watch_packets">Silent packets %1$d · Loud packets %2$d</string>
+    <string name="watch_packets">Audio counts · Low %1$d · High %2$d</string>
     <string name="watch_swaps">Swaps completed %1$d · Requested %2$d</string>
-    <string name="watch_caveat">These counts cover whole runs and can wrap. The buds can send older results. A match cannot identify what caused a glitch.</string>
+    <string name="watch_caveat">AirPods can round down or reset audio counts. Timing correction counts can wrap. A report may cover an earlier run and cannot explain a glitch on its own.</string>
     <string name="watch_details">View reports and export</string>
     <string name="watch_marks">Listening marks · %1$d</string>
     <string name="watch_mark_row">Run %1$d · %2$.1f s · %3$s</string>

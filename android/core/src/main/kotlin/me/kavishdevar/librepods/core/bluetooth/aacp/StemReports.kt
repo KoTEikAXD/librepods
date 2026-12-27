@@ -228,19 +228,19 @@ internal class StemReports {
         wear = wear?.snapshot(nowMs), gestures = gestures.history, providerGeneration = binding?.generation)
 
     fun receive(data: SensorDataWX, payload: ByteArray, nowMs: Long, allowed: Boolean,
-                gestureOwner: StemBinding? = null, splAllowed: Boolean = false) {
+                gestureOwner: StemBinding? = null, splReadAtMs: Long? = null) {
         val previous = binding
         catalog.receive(data)
         if (previous !== binding) clearSamples()
         window?.bind(wear)
         val stemInput = allowed && observed
-        val splService = if (splAllowed && spl.observed) spl.service else null
-        if (splService != null && data.anotherSensorStreamCount > 0) spl.packed(data, nowMs)
+        val splService = if (splReadAtMs != null && spl.observed) spl.service else null
+        if (splService != null && data.anotherSensorStreamCount > 0) spl.packed(data, splReadAtMs ?: 0L)
         val meter = host.run?.takeIf { it.owner === host.provider && data.logType in 0..7 }
         meter?.receive(data, payload, nowMs)
         if ((!stemInput && splService == null && meter == null) || payload.size <= 6) return
         if (data.hasCommand()) receiveInputs(payload, data.logType, nowMs, gestureOwner != null && gestureOwner === binding,
-            stemInput, splService, meter)
+            stemInput, splService, meter, splReadAtMs ?: 0L)
         if (!stemInput) return
         if (data.unknownFields.hasField(11) && data.logType in REPLY_TYPES) {
             val reader = wear ?: return
@@ -252,7 +252,7 @@ internal class StemReports {
     // Generated SensorDataWX.command is singular. WX delivers *repeated* field 7 in the
     // same envelope (often native force, relay force, native touch, relay touch).
     private fun receiveInputs(bytes: ByteArray, type: Int, nowMs: Long, gesturesEnabled: Boolean,
-                              stemInput: Boolean, splService: Int?, meter: HostLibMeter.Window?) {
+                              stemInput: Boolean, splService: Int?, meter: HostLibMeter.Window?, splReadAtMs: Long) {
         val input = CodedInputStream.newInstance(bytes, 6, bytes.size - 6)
         try {
             while (!input.isAtEnd) {
@@ -262,7 +262,7 @@ internal class StemReports {
                     val length = input.readUInt64()
                     if (length !in 0L..input.bytesUntilLimit.toLong()) return
                     val limit = input.pushLimit(length.toInt())
-                    readInput(input, bytes, type, nowMs, gesturesEnabled, stemInput, splService, meter)
+                    readInput(input, bytes, type, nowMs, gesturesEnabled, stemInput, splService, meter, splReadAtMs)
                     input.skipRawBytes(input.bytesUntilLimit)
                     input.popLimit(limit)
                 } else if (!input.skipField(tag)) return
@@ -274,7 +274,7 @@ internal class StemReports {
     }
 
     private fun readInput(input: CodedInputStream, bytes: ByteArray, type: Int, nowMs: Long, gesturesEnabled: Boolean,
-                          stemInput: Boolean, splService: Int?, meter: HostLibMeter.Window?) {
+                          stemInput: Boolean, splService: Int?, meter: HostLibMeter.Window?, splReadAtMs: Long) {
         if (input.readTag() != 8) return
         val service = input.readUInt64()
         val noise = splService?.toLong() == service && type in REPLY_TYPES
@@ -290,7 +290,7 @@ internal class StemReports {
         if (hostInput != null) {
             hostInput.input(bytes, start, size, nowMs)
         } else if (noise) {
-            spl.input(bytes, start, size, nowMs)
+            spl.input(bytes, start, size, splReadAtMs)
         } else if (reader != null && type in REPLY_TYPES) {
             val before = reader.reportCount
             reader.input(bytes, start, size, nowMs)

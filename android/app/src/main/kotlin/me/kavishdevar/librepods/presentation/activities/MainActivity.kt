@@ -23,11 +23,9 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
-import android.hardware.display.DisplayManager
 import android.os.Bundle
 import android.os.IBinder
 import android.util.Log
-import android.view.Display
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -41,6 +39,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
@@ -77,12 +76,11 @@ private data class ActivitySettings(
     val accessibilitySettings: AccessibilitySettings,
     val fontSettings: FontSettings,
     val debugMode: Boolean,
-    val useHighestRefreshRate: Boolean,
 )
 
 private fun AppSettingsEntity.activitySettings() = ActivitySettings(
     nightMode, designSystem, overrideMaterialColor, accessibilitySettings, fontSettings,
-    debugMode, useHighestRefreshRate,
+    debugMode,
 )
 
 private data class AppNavigationState(val hasCompletedOnboarding: Boolean, val lastVersionShown: String?)
@@ -131,7 +129,7 @@ class MainActivity: ComponentActivity() {
                 WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = !darkTheme
             }
 
-            RefreshRatePreference(settings.useHighestRefreshRate)
+            RequestHighestRefreshRate()
 
             CompositionLocalProvider(
                 LocalDebugMode provides settings.debugMode
@@ -166,13 +164,20 @@ class MainActivity: ComponentActivity() {
 }
 
 @Composable
-internal fun RefreshRatePreference(enabled: Boolean) {
-    val context = LocalContext.current
-    val window = (LocalView.current.context as Activity).window
-    LaunchedEffect(enabled, window) {
-        val display = context.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
-        window.attributes = window.attributes.apply {
-            preferredRefreshRate = if (enabled) display.supportedModes.maxOfOrNull { it.refreshRate } ?: 0f else 0f
+internal fun RequestHighestRefreshRate() {
+    val view = LocalView.current
+    val window = (view.context as Activity).window
+
+    // Re-evaluate the window's display on a move or resolution change. A different
+    // resolution's fastest mode may not be usable for this window.
+    DisposableEffect(window, view, LocalConfiguration.current) {
+        val original = window.attributes.preferredRefreshRate
+        val rate = view.display?.supportedRefreshRates?.maxOrNull() ?: original
+        if (rate != original) window.attributes = window.attributes.apply { preferredRefreshRate = rate }
+        onDispose {
+            if (rate != original && window.attributes.preferredRefreshRate == rate) {
+                window.attributes = window.attributes.apply { preferredRefreshRate = original }
+            }
         }
     }
 }

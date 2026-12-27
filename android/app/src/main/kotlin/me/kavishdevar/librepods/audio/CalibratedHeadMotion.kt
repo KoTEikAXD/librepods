@@ -16,6 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import me.kavishdevar.librepods.core.devices.AirPodsModel
 import me.kavishdevar.librepods.core.devices.AppleDevice
+import me.kavishdevar.librepods.core.devices.AppleState
 import me.kavishdevar.librepods.core.utils.MotionSample
 import me.kavishdevar.librepods.shizuku.HeadTrackerUhidProtocol
 import me.kavishdevar.librepods.utils.NativeGameModeController
@@ -28,6 +29,19 @@ private const val POLL_INTERVAL_US = 20_000L
 private enum class FastRateRetry { AVAILABLE, WAITING, SPENT }
 
 internal class CalibratedHeadMotionFault(reason: String, val verifiedSensorGap: Boolean = false) : IllegalStateException(reason)
+
+/** A handoff or bud swap can reverse between two reads on the same socket. */
+internal data class MotionSession private constructor(
+    private val session: Long, private val owner: Long, private val primary: Long,
+    val role: List<Int>, val leftIsPrimary: Boolean,
+) {
+    constructor(state: AppleState) : this(state.controlSession, state.stemOwnerGeneration,
+        state.stemPrimaryGeneration, state.budRoleRaw.toList(), state.leftIsPrimary)
+
+    fun matches(state: AppleState) = state.localControlPermitted && !state.stemPrimarySwitching &&
+        state.controlSession == session && state.stemOwnerGeneration == owner &&
+        state.stemPrimaryGeneration == primary && state.budRoleRaw == role && state.leftIsPrimary == leftIsPrimary
+}
 
 internal fun spatialPoseProfileKey(device: AppleDevice): SpatialPoseProfileKey? {
     val metadata = device.metadata.value

@@ -64,7 +64,11 @@ data class AirPodsSpec(
     @DrawableRes val primaryImageRes: Int = R.drawable.img_airpods_pro_2_buds,
     @DrawableRes val caseImageRes: Int? = R.drawable.img_airpods_pro_2_case,
     val baseCapabilities: Set<BaseCapability>,
-)
+) {
+    val supportsSingleBudAnc: Boolean
+        get() = BaseCapability.LISTENING_MODE in baseCapabilities &&
+            components.any { it.type == DeviceComponent.LEFT } && components.any { it.type == DeviceComponent.RIGHT }
+}
 
 object AirPodsSpecs {
     internal val specs = mapOf(
@@ -483,20 +487,7 @@ object AirPodsSpecs {
             displayName = "Unknown AirPods",
             components = emptySet(),
             genericIconName = "AirPodsMax",
-            baseCapabilities = setOf(
-                BaseCapability.LISTENING_MODE,
-                BaseCapability.CONVERSATION_AWARENESS,
-                BaseCapability.HEAD_GESTURES,
-                BaseCapability.STEM_CONFIG,
-                BaseCapability.LOUD_SOUND_REDUCTION,
-                BaseCapability.PPE,
-                BaseCapability.SLEEP_DETECTION,
-                BaseCapability.HEARING_AID,
-                BaseCapability.ADAPTIVE_AUDIO,
-                BaseCapability.ADAPTIVE_VOLUME,
-                BaseCapability.SWIPE_FOR_VOLUME,
-                BaseCapability.HRM
-            )
+            baseCapabilities = emptySet()
         )
     )
     fun getSpec(model: AirPodsModel): AirPodsSpec = specs[model] ?: specs[AirPodsModel.UNKNOWN]!!

@@ -19,9 +19,9 @@ internal class BluetoothVolumeSupport(
         ShizukuBinderWrapper(checkNotNull(SystemServiceHelper.getSystemService("bluetooth_manager")))
     },
 ) {
-    fun isEnabled(): Boolean = try {
+    fun isEnabled(address: String): Boolean = try {
         val dump = readDump(binder())
-        dump != null && parse(dump)
+        dump != null && parse(dump, address)
     } catch (_: Exception) {
         false
     }
@@ -74,7 +74,7 @@ internal class BluetoothVolumeSupport(
         private val currentVolume = Regex("Current Volume: ([0-9]{1,3})")
 
         // shortcut: Unknown dump formats disable repair; replace this when Android exposes AVRCP readiness.
-        fun parse(dump: String): Boolean {
+        fun parse(dump: String, address: String): Boolean {
             if ('\u0000' in dump) return false
             val lines = dump.lineSequence().toList()
             val headings = lines.indices.filter { lines[it].trim().startsWith("AVRCP Target Native Service:") }
@@ -88,13 +88,29 @@ internal class BluetoothVolumeSupport(
             val flags = lines.indices.filter { lines[it].trim().startsWith("Absolute Volume Enabled:") }
             if (flags.size != 1 || flags.single() !in start + 1 until end ||
                 lines[flags.single()].trim() != "Absolute Volume Enabled: true") return false
-            val active = (start + 1 until end).filter { "<Active>" in lines[it] }
-            if (active.size != 1 || !activeDevice.matches(lines[active.single()].trim())) return false
-            val volumes = (start + 1 until end).filter { lines[it].trim().startsWith("Current Volume:") }
-            if (volumes.size != 1 || volumes.single() <= active.single()) return false
-            val volume = currentVolume.matchEntire(lines[volumes.single()].trim())
+            return activeVolumeReady(lines, start + 1 until end, address)
+        }
+
+        private fun activeVolumeReady(lines: List<String>, section: IntRange, address: String): Boolean {
+            val active = section.singleOrNull { "<Active>" in lines[it] } ?: return false
+            val device = lines[active].trim()
+            if (!activeDevice.matches(device)) return false
+            if (!matchesAddress(device.substringBefore(' '), address)) return false
+            val volumeLine = section.singleOrNull { lines[it].trim().startsWith("Current Volume:") } ?: return false
+            if (volumeLine <= active) return false
+            val volume = currentVolume.matchEntire(lines[volumeLine].trim())
                 ?.groupValues?.get(1)?.toIntOrNull() ?: return false
             return volume in 0..127
+        }
+
+        private fun matchesAddress(device: String, address: String): Boolean {
+            // A2DP can return before AVRCP. Pixel exposes only the last two octets.
+            val reported = device.split(':')
+            val selected = address.split(':')
+            if (selected.size != reported.size) return false
+            return reported.indices.all { i ->
+                (i < 4 && reported[i].equals("xx", true)) || reported[i].equals(selected[i], true)
+            }
         }
     }
 }

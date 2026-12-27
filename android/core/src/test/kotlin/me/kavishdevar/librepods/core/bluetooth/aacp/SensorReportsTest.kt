@@ -277,6 +277,22 @@ class SensorReportsTest {
         repeat(3) { assertFalse(parser.receive(restart, 16).mappingChanged) }
     }
 
+    @Test fun onlyRetiringTheLastValidLegacySourceClearsTheLiveReading() {
+        val parser = SensorReports()
+        val sample = ByteArray(18).apply {
+            this[1] = 72; this[2] = 180.toByte(); this[15] = 0x10
+        }
+        assertEquals(72, parser.receive(command(20, sample), 16).heartRate?.bpm)
+        assertNull(parser.receive(command(19, ByteArray(18)), 16).heartRate)
+        assertFalse(parser.receive(announcement(3, 19, dictionary("HostLibHID")), 16).heartRateMappingChanged)
+        val withdrawal = SensorDataWX.parseFrom(byteArrayOf(8, 4, 16, 3, 50, 2, 8, 20))
+        assertTrue(parser.receive(withdrawal, 16).heartRateMappingChanged)
+        assertFalse(parser.receive(withdrawal, 16).heartRateMappingChanged)
+        assertNull(parser.receive(command(20, sample), 16).heartRate)
+        assertEquals(72, parser.receive(command(84, sample), 16).heartRate?.bpm)
+        assertTrue(parser.receive(announcement(5, 84, dictionary()), 16).heartRateMappingChanged)
+    }
+
     @Test fun withdrawnHeartMappingBlocksLegacyReportsUntilANewConnection() {
         fun heart() = ByteArray(18).apply {
             this[1] = 72; this[2] = 180.toByte(); this[15] = 0x10

@@ -20,6 +20,10 @@ import me.kavishdevar.librepods.core.bluetooth.MacAddress
 import me.kavishdevar.librepods.core.bluetooth.aacp.AACPManager
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifier
 import me.kavishdevar.librepods.core.devices.AppleDevice
+import me.kavishdevar.librepods.core.devices.AirPodsModel
+import me.kavishdevar.librepods.core.devices.AppleMetadata
+import me.kavishdevar.librepods.core.devices.AppleSettings
+import me.kavishdevar.librepods.core.devices.AppleState
 import me.kavishdevar.librepods.core.devices.ConnectionState
 import me.kavishdevar.librepods.core.devices.Device
 import me.kavishdevar.librepods.database.widget.WidgetConfigDao
@@ -66,6 +70,10 @@ class WidgetAncTargetTest {
         fun captureCommands(device: AppleDevice, commands: MutableList<Int>) {
             val writer = mock(AACPManager::class.java)
             `when`(device.aacp).thenReturn(writer)
+            `when`(device.metadata).thenReturn(MutableStateFlow(AppleMetadata(model = AirPodsModel.AIRPODS_PRO_1)))
+            `when`(device.settings).thenReturn(MutableStateFlow(AppleSettings()))
+            `when`(device.state).thenReturn(MutableStateFlow(AppleState(controlStates = mapOf(
+                ControlCommandIdentifier.LISTENING_MODE to byteArrayOf(2)))))
             doAnswer { commands += it.getArgument<ByteArray>(1).single().toInt(); true }.`when`(writer)
                 .queueUiControl(eq(ControlCommandIdentifier.LISTENING_MODE) ?: ControlCommandIdentifier.LISTENING_MODE,
                     any(ByteArray::class.java) ?: byteArrayOf())
@@ -158,6 +166,26 @@ class WidgetAncTargetTest {
             assertTrue(firstCommands.isEmpty())
             assertTrue(otherCommands.isEmpty())
         }
+    }
+
+    @Test fun staleTargetsAndUnavailableModesNeverReachTheWriter() = runBlocking {
+        repository()
+        dispatch(widget().putExtra("MAC_ADDRESS", otherAddress.value))
+        dispatch(widget().putExtra("ANC_MODE", 4)) // The Pro 1 lacks Adaptive.
+        finishActions()
+        val state = MutableStateFlow(AppleState())
+        `when`(first.state).thenReturn(state)
+        dispatch(widget())
+        finishActions()
+        state.value = AppleState(controlStates = mapOf(ControlCommandIdentifier.LISTENING_MODE to byteArrayOf(2)),
+            requestedControls = mapOf(ControlCommandIdentifier.ALLOW_OFF_OPTION to byteArrayOf(2)))
+        dispatch(action().putExtra("MAC_ADDRESS", firstAddress.value).putExtra("ANC_MODE", 1))
+        finishActions()
+        `when`(first.metadata).thenReturn(MutableStateFlow(AppleMetadata(model = AirPodsModel.AIRPODS_1)))
+        dispatch(widget())
+        finishActions()
+        assertTrue(firstCommands.isEmpty())
+        assertTrue(otherCommands.isEmpty())
     }
 
     @Test fun failedPersistedLookupCannotSelectAnUnrelatedConnectedPair() = runBlocking {

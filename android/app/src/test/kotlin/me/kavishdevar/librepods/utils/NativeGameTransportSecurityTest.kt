@@ -30,16 +30,19 @@ class NativeGameTransportSecurityTest {
         assertFalse(allowed(0) || allowed(-1) || allowed(127) || allowed(128))
         assertFalse(allowed(79, 0) || allowed(79, 2) || allowed(79, 1, rules.HEARING_BENCH))
         assertEquals(3, rules.VOLUME_SNAPSHOT)
-        for (target in 1..126) assertFalse(allowed(target, rules.VOLUME_SNAPSHOT))
+        for (target in 1..126) {
+            assertFalse(allowed(target, rules.VOLUME_SNAPSHOT))
+            assertFalse(allowed(target, rules.RECONFIRM_LISTENING_LEVEL))
+        }
         val op = rules.EXACT_VOLUME
         assertEquals(12, op)
-        for (action in 0..rules.VOLUME_SNAPSHOT) {
+        for (action in 0..rules.RECONFIRM_LISTENING_LEVEL) {
             assertTrue(rules.validPayload(op, peer, 0, 0, interval = action))
             for (bad in listOf(null, ByteArray(6), ByteArray(6) { -1 }, peer.copyOf(5), peer.copyOf(7)))
                 assertFalse(rules.validPayload(op, bad, 0, 0, interval = action))
         }
         // A wire volume, UI index or hearing encoder trial cannot become a raw volume write.
-        for (action in listOf(Int.MIN_VALUE, -1, 4, 6, 16, 81, 103, 127, 128, Int.MAX_VALUE))
+        for (action in listOf(Int.MIN_VALUE, -1, 5, 6, 16, 81, 103, 127, 128, Int.MAX_VALUE))
             assertFalse(rules.validPayload(op, peer, 0, 0, interval = action))
     }
 
@@ -59,7 +62,7 @@ class NativeGameTransportSecurityTest {
     }
 
     @Test fun privateChecksRejectGameModeFieldsAndCannotRestoreAnUnrelatedHold() {
-        for ((op, last) in listOf(rules.HEARING_BENCH to 22, rules.EXACT_VOLUME to rules.VOLUME_SNAPSHOT)) {
+        for ((op, last) in listOf(rules.HEARING_BENCH to 22, rules.EXACT_VOLUME to rules.RECONFIRM_LISTENING_LEVEL)) {
             for (trial in 0..last) rejectGameModeFields(op, trial)
             assertEquals(0L, rules.timeoutRestoreSerial(op, 17, 18))
         }

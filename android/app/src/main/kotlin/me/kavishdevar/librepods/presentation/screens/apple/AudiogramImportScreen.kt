@@ -28,30 +28,52 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.kavishdevar.librepods.R
+import me.kavishdevar.librepods.BuildConfig
+import me.kavishdevar.librepods.core.bluetooth.att.types.hearingAidSettingsWritable
 import me.kavishdevar.librepods.core.bluetooth.att.types.parseHearingAidSettingsResponse
+import me.kavishdevar.librepods.core.devices.AppleState
+import me.kavishdevar.librepods.core.devices.hearingBackupPair
+import me.kavishdevar.librepods.presentation.viewmodel.AppleViewModel
 import me.kavishdevar.librepods.presentation.components.primitives.StyledListItem
 import me.kavishdevar.librepods.presentation.components.primitives.StyledScaffold
 import kotlin.math.log2
 
 @Composable
-internal fun AudiogramImportRow(session: Long, fitted: ByteArray?) {
-    var open by remember(session) { mutableStateOf(false) }
+internal fun AudiogramImportRow(viewModel: AppleViewModel, state: AppleState, fitted: ByteArray?, onClose: () -> Unit) {
+    val session = state.controlSession
+    val device = viewModel.hearingBackupDevice
+    val pair = remember(device, session, state.liveFirmwareMetadata) { state.hearingBackupPair(device.macAddress.value) }
+    val target = remember(device, pair, session) {
+        pair?.takeUnless { BuildConfig.PRIVATE_AUDIOGRAM_TRIAL }?.let { AudiogramApply(viewModel, it, session) }
+    }
+    var open by remember(device, session, pair) { mutableStateOf(false) }
+    var busy by remember(open) { mutableStateOf(false) }
+    fun close() {
+        if (!busy) {
+            open = false
+            onClose()
+        }
+    }
     StyledListItem(contentText = stringResource(R.string.audiogram_import),
-        supportingText = stringResource(R.string.audiogram_preview_only), onClick = { open = true })
-    if (open) Dialog(onDismissRequest = { open = false }, properties = DialogProperties(
+        supportingText = stringResource(R.string.audiogram_sources), onClick = { open = true })
+    if (open) Dialog(onDismissRequest = ::close, properties = DialogProperties(
         usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn, decorFitsSystemWindows = false
     )) {
-        AudiogramImportScreen(fitted, onClose = { open = false })
+        AudiogramImportScreen(fitted, target, onBusy = { busy = it }, onClose = ::close)
     }
 }
 
 @Composable
-internal fun AudiogramImportScreen(fitted: ByteArray?, onClose: () -> Unit) {
+internal fun AudiogramImportScreen(
+    fitted: ByteArray?, target: AudiogramApply? = null, onBusy: (Boolean) -> Unit = {}, onClose: () -> Unit,
+) {
     var draft by remember { mutableStateOf<AudiogramDraft?>(null) }
     var example by remember { mutableStateOf(false) }
     var manual by remember { mutableStateOf(false) }
@@ -59,6 +81,7 @@ internal fun AudiogramImportScreen(fitted: ByteArray?, onClose: () -> Unit) {
     val right = remember(manual) { mutableStateMapOf<Int, String>() }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf(false) }
+    var checking by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val resolver = LocalContext.current.contentResolver
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -81,6 +104,7 @@ internal fun AudiogramImportScreen(fitted: ByteArray?, onClose: () -> Unit) {
     }
     val result = draft
     fun back() {
+        if (checking) return
         when {
             result != null -> { draft = null; example = false }
             manual -> manual = false
@@ -98,7 +122,13 @@ internal fun AudiogramImportScreen(fitted: ByteArray?, onClose: () -> Unit) {
                     when {
                         result != null -> {
                             AudiogramReview(result, fitted, example)
-                            Button(onClick = onClose, modifier = Modifier.fillMaxWidth()) {
+                            if (!example) {
+                                AudiogramActions(result, fitted, target?.let { it::review }) {
+                                    checking = it
+                                    onBusy(it)
+                                }
+                            }
+                            OutlinedButton(onClick = onClose, enabled = !checking, modifier = Modifier.fillMaxWidth()) {
                                 Text(stringResource(R.string.audiogram_close))
                             }
                         }
@@ -107,7 +137,7 @@ internal fun AudiogramImportScreen(fitted: ByteArray?, onClose: () -> Unit) {
                         else -> {
                             Button(onClick = {
                                 try {
-                                    picker.launch(arrayOf("application/json", "text/plain"))
+                                    picker.launch(arrayOf("application/pdf", "application/json", "text/plain"))
                                 } catch (_: android.content.ActivityNotFoundException) {
                                     error = true
                                 }
@@ -116,6 +146,7 @@ internal fun AudiogramImportScreen(fitted: ByteArray?, onClose: () -> Unit) {
                                 Text(stringResource(R.string.audiogram_manual))
                             }
                             if (error) Text(stringResource(R.string.audiogram_invalid), color = MaterialTheme.colorScheme.error)
+                            Text(stringResource(R.string.audiogram_pdf_format), style = MaterialTheme.typography.bodyMedium)
                             Text(stringResource(R.string.audiogram_format), style = MaterialTheme.typography.bodySmall)
                             TextButton(onClick = {
                                 error = false
@@ -164,7 +195,7 @@ private fun AudiogramEntry(
 }
 
 @Composable
-private fun AudiogramReview(draft: AudiogramDraft, fitted: ByteArray?, example: Boolean) {
+internal fun AudiogramReview(draft: AudiogramDraft, fitted: ByteArray?, example: Boolean) {
     Text(stringResource(if (example) R.string.audiogram_sample_title else R.string.audiogram_review),
         style = MaterialTheme.typography.titleLarge)
     val current = remember(fitted?.toList()) {
@@ -220,11 +251,17 @@ private fun AudiogramReview(draft: AudiogramDraft, fitted: ByteArray?, example: 
                     curve(draft.left, blue, false, existing?.leftEQ)
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(start = 30.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+            // Canvas x coordinates increase from physical left to right, including in RTL.
+            Row(Modifier.fillMaxWidth().padding(start = 30.dp), horizontalArrangement = Arrangement.Absolute.SpaceBetween) {
                 for (tick in listOf("250", "500", "1k", "2k", "4k", "8k Hz"))
                     Text(tick, style = MaterialTheme.typography.labelSmall)
             }
         }
+    }
+    if (draft.left.fromPdf) {
+        Text(stringResource(R.string.audiogram_pdf_precision), style = MaterialTheme.typography.bodySmall)
+        if (draft.noiseLimited)
+            Text(stringResource(R.string.audiogram_pdf_noise), style = MaterialTheme.typography.bodySmall)
     }
     if (current != null) TextButton(onClick = { compare = !compare }) {
         Text(stringResource(if (compare) R.string.audiogram_hide else R.string.audiogram_compare))
@@ -245,16 +282,104 @@ private fun AudiogramReview(draft: AudiogramDraft, fitted: ByteArray?, example: 
             Text(hz.toString(), Modifier.weight(1f))
             for ((ear, baseline) in listOf(draft.left to existing?.leftEQ, draft.right to existing?.rightEQ)) {
                 val previous = baseline?.get(index)
-                val value = ear[hz].toString().removeSuffix(".0") + if (ear.estimated(hz)) "*" else ""
+                val value = ear.display(ear[hz]) + when {
+                    hz in ear.noiseLimited -> "†"
+                    ear.estimated(hz) -> "*"
+                    else -> ""
+                }
                 Column(Modifier.weight(1f)) {
-                    Text(if (previous == null) value else value + " (" + previous.toString().removeSuffix(".0") + ")")
-                    if (previous != null) thresholdDifference(ear[hz], previous)?.let {
+                    Text(if (previous == null) value else value + " (" + ear.display(previous) + ")")
+                    if (previous != null) ear.difference(hz, previous)?.let {
                         Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                     }
                 }
             }
         }
     }
-    if (audiogramHz.any { draft.left.estimated(it) || draft.right.estimated(it) })
+    if (draft.interpolated)
         Text(stringResource(R.string.audiogram_interpolation), style = MaterialTheme.typography.bodySmall)
+}
+
+@Composable
+internal fun AudiogramActions(
+    draft: AudiogramDraft, fitted: ByteArray?,
+    review: (suspend (AudiogramDraft, ByteArray) -> AudiogramReviewResult)?,
+    onBusy: (Boolean) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var working by remember { mutableStateOf(false) }
+    val profile = fitted?.toList()
+    var reviewMessage by remember(draft, profile) { mutableIntStateOf(0) }
+    var confirmation by remember(draft, profile) { mutableStateOf<AudiogramConfirmation?>(null) }
+    // Applying a profile changes its bytes. Keep the write outcome across that readback.
+    var outcome by remember(draft) { mutableIntStateOf(0) }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { confirmation = null }
+    fun runAction(block: suspend () -> Unit) {
+        if (working) return
+        working = true
+        onBusy(true)
+        scope.launch {
+            try {
+                block()
+            } finally {
+                working = false
+                onBusy(false)
+            }
+        }
+    }
+    when {
+        working -> LinearProgressIndicator(Modifier.fillMaxWidth())
+        outcome != 0 -> Text(stringResource(outcome), style = MaterialTheme.typography.titleMedium)
+        review == null || fitted == null || !hearingAidSettingsWritable(fitted) ->
+            Text(stringResource(R.string.audiogram_unsupported))
+        else -> {
+            if (reviewMessage != 0) Text(stringResource(reviewMessage))
+            val matched = reviewMessage == R.string.audiogram_already_matches || reviewMessage == R.string.audiogram_matches_saved
+            if (!matched) {
+                Text(stringResource(R.string.audiogram_scope), style = MaterialTheme.typography.bodySmall)
+                Button(modifier = Modifier.fillMaxWidth(), onClick = {
+                    val baseline = fitted.copyOf()
+                    runAction {
+                        val result = review(draft, baseline)
+                        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                            confirmation = result.confirmation
+                        }
+                        reviewMessage = result.message
+                    }
+                }) { Text(stringResource(R.string.audiogram_check)) }
+            }
+        }
+    }
+    confirmation?.let { pending ->
+        AlertDialog(
+            properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+            onDismissRequest = { confirmation = null },
+            title = { Text(stringResource(R.string.audiogram_question)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(stringResource(R.string.audiogram_difference_count, pending.leftChanges, pending.rightChanges))
+                    Text(stringResource(if (pending.replacesSnapshot) R.string.audiogram_replace else R.string.audiogram_saved))
+                    if (draft.noiseLimited) Text(stringResource(R.string.audiogram_pdf_noise))
+                    if (draft.interpolated) Text(stringResource(R.string.audiogram_interpolation))
+                    Text(stringResource(R.string.audiogram_warning))
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (confirmation === pending && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                        confirmation = null
+                        runAction {
+                            val result = pending.apply()
+                            if (result == R.string.audiogram_applied || result == R.string.audiogram_partial) outcome = result
+                            else reviewMessage = result
+                        }
+                    }
+                }) { Text(stringResource(R.string.audiogram_apply)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmation = null }) { Text(stringResource(R.string.cancel)) }
+            },
+        )
+    }
 }

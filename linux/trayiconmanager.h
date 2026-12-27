@@ -19,6 +19,7 @@ public:
     void updateBatteryStatus(const QString &status, std::optional<quint8> level);
 
     void updateNoiseControlState(AirpodsTrayApp::Enums::NoiseControlMode);
+    void updateListeningOptions(const QList<int> &modes);
 
     void updateConversationalAwareness(bool enabled);
 

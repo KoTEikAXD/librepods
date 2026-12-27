@@ -14,8 +14,14 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.click
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -48,7 +54,7 @@ class HearingAidAdjustmentControlsTest {
     private val revision = mutableStateOf(0L)
     private val enabled = mutableStateOf(true)
     private val swipe = mutableStateOf<Boolean?>(false)
-    private val waiting = mutableStateOf(false)
+    private val swipeRequests = mutableListOf<Boolean>()
     // UI intents update the displayed overlay. LiveRecordEditorTest covers actual ATT writes.
     private data class Edit(val value: ByteArray, val expected: ByteArray)
     private val edits = mutableListOf<Edit>()
@@ -62,8 +68,8 @@ class HearingAidAdjustmentControlsTest {
             LibrePodsTheme(designSystem = design) {
                 Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                     HearingAidAdjustmentControls(source.value, session.value, revision = revision.value,
-                        enabled = enabled.value, gainSwipe = swipe.value, gainSwipeUnconfirmed = waiting.value,
-                        onGainSwipe = { fail("A readback must never issue a swipe command") },
+                        enabled = enabled.value, gainSwipe = swipe.value,
+                        onGainSwipe = { swipeRequests += it; swipe.value = it },
                         onEdit = { transform ->
                             val expected = source.value.copyOf()
                             transform(expected)?.let { value ->
@@ -79,17 +85,24 @@ class HearingAidAdjustmentControlsTest {
         }
     }
 
-    @Test fun anUnconfirmedOrUnavailableSwipeSettingDoesNotLookLikeOff() {
+    @Test fun aMissingInitialReportIsNotOffAndSilentSwipeEditsRemainReversible() {
         swipe.value = null
         show()
         val toggle = compose.onNodeWithText("Swipe to control amplification")
         toggle.assertDoesNotExist()
         compose.onNodeWithText("Your AirPods haven’t reported the swipe setting on this connection.").assertExists()
-        compose.runOnIdle { waiting.value = true; swipe.value = true }
-        toggle.assertDoesNotExist()
-        compose.onNodeWithText("Waiting for your AirPods to confirm the swipe setting.", substring = true).assertExists()
-        compose.runOnIdle { waiting.value = false; swipe.value = false }
-        toggle.assertExists()
+        compose.runOnIdle { swipe.value = false }
+        val switch = compose.onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.ToggleableState) and
+            hasAnyAncestor(hasText("Swipe to control amplification")))
+        switch.assertIsOff()
+        toggle.performClick()
+        compose.mainClock.advanceTimeBy(11_000)
+        switch.assertIsEnabled().assertIsOn()
+        toggle.performClick()
+        switch.assertIsOff()
+        compose.runOnIdle { swipe.value = true }
+        switch.assertIsOn()
+        compose.runOnIdle { assertEquals(listOf(true, false), swipeRequests) }
     }
 
     private fun beginDrag() {

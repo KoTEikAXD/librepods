@@ -5,7 +5,9 @@ import android.app.Application
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import android.media.AudioManager
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -35,6 +37,7 @@ import java.nio.ByteOrder
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.CopyOnWriteArrayList
 
 @RunWith(RobolectricTestRunner::class)
@@ -80,6 +83,55 @@ class AacpHearingModesTest {
             assertEquals(AccommodationsResult.CONFIRMED, fixture.device.state.value.accommodationsRequest.result)
             assertEquals(0, fixture.shadow.closes)
         } }
+    }
+
+    @Test fun accommodationsWaitingForSocketCannotSendAfterCancellationPrimarySwapOrAFresherReport() = runBlocking<Unit> {
+        for (scenario in listOf("changed curves", "same bytes", "primary swap", "cancel")) {
+            val att = AccommodationsAtt()
+            mockConstruction(ATTManager::class.java, withSettings().defaultAnswer(att::answer)).use {
+                withFixture { fixture ->
+                    val latest = fixture.legacyReport().copyOf()
+                    val device = fixture.device
+                    val session = device.state.value.controlSession
+                    fun report() = requireNotNull(device.state.value.hearingModes.accommodationsReport(session))
+                    val original = report()
+                    val worker = AtomicReference<Thread>()
+                    val request = async(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                        worker.set(Thread.currentThread())
+                        device.setAccommodations(original, false, true, null)
+                    }
+                    synchronized(fixture.socket) {
+                        request.start()
+                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                        fun waiting() = worker.get()?.let { thread ->
+                            thread.state == Thread.State.BLOCKED && thread.stackTrace.any { it.methodName == "sendAudioPacket" }
+                        } == true
+                        while (!waiting() && System.nanoTime() < deadline) Thread.yield()
+                        assertTrue("writer did not reach socket: $scenario", waiting())
+                        when (scenario) {
+                            "cancel" -> request.cancel()
+                            "primary swap" -> {
+                                device.aacp.processPacket(byteArrayOf(4, 0, 4, 0, 0x47, 0), fixture.socket)
+                                assertTrue(device.state.value.stemPrimarySwitching)
+                            }
+                            else -> {
+                                if (scenario == "changed curves") ByteBuffer.wrap(latest).order(ByteOrder.LITTLE_ENDIAN).putFloat(12, 9f)
+                                device.aacp.processPacket(latest, fixture.socket)
+                                assertTrue(report().receptionRevision > original.receptionRevision)
+                            }
+                        }
+                    }
+                    if (scenario == "cancel") request.join() else assertEquals(AccommodationsResult.NOT_SENT, request.await())
+                    val result = device.state.value.accommodationsRequest
+                    assertFalse(result.pending)
+                    assertNull(result.requested)
+                    assertEquals(AccommodationsResult.NOT_SENT, result.result)
+                    assertArrayEquals(latest, report().packet())
+                    assertTrue(fixture.shadow.output.packets.isEmpty())
+                    assertTrue(att.writes.isEmpty())
+                }
+            }
+        }
     }
 
     @Test fun legacyPartialSendStaysUnconfirmedAndCannotReuseItsOldBaseline() = runBlocking<Unit> {
@@ -465,14 +517,70 @@ class AacpHearingModesTest {
         }
     }
 
+    @Test fun customTransparencyNeedsClinicalExclusionOnlyOnModelsWithHearingAid() = runBlocking<Unit> {
+        for (model in listOf(AirPodsModel.AIRPODS_PRO_1, AirPodsModel.UNKNOWN, AirPodsModel.AIRPODS_1,
+            AirPodsModel.AIRPODS_PRO_2_LIGHTNING, AirPodsModel.AIRPODS_PRO_2_USBC, AirPodsModel.AIRPODS_PRO_3)) {
+            val att = AccommodationsAtt()
+            mockConstruction(ATTManager::class.java, withSettings().defaultAnswer(att::answer)).use { construction ->
+                withFixture { fixture ->
+                    val device = fixture.device
+                    val original = att.transparency.copyOf()
+                    device.loadInitialState(AppleState(transparencyData = original), AppleSettings(), AppleMetadata(model = model))
+                    device.aacp.processPacket(control(0x0d, 3), fixture.socket)
+                    val session = device.state.value.controlSession
+                    assertTrue(session > 0)
+                    val requested = original.copyOf().also { ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN).putFloat(0, 1f) }
+                    val supported = model == AirPodsModel.AIRPODS_PRO_1
+                    assertEquals(supported, device.state.value.hearingModes.canEnableCustomTransparency(model))
+                    assertEquals(supported, device.writeATTCharacteristic(ATTHandle.TRANSPARENCY, requested, original, fixture.socket, session))
+                    if (supported) {
+                        assertArrayEquals(requested, device.state.value.transparencyData)
+                        assertTrue(device.writeATTCharacteristic(ATTHandle.TRANSPARENCY, original, requested, fixture.socket, session))
+                        assertArrayEquals(original, device.state.value.transparencyData)
+                        assertEquals(listOf(ATTHandle.TRANSPARENCY, ATTHandle.TRANSPARENCY), att.writes)
+                    } else verifyNoInteractions(construction.constructed().single())
+                    assertTrue(fixture.shadow.output.packets.isEmpty())
+                }
+            }
+        }
+    }
+
+    @Test fun freshModelInformationRetiresAnOlderCustomTransparencyPermission() = runBlocking<Unit> {
+        val att = AccommodationsAtt()
+        mockConstruction(ATTManager::class.java, withSettings().defaultAnswer(att::answer)).use {
+            withFixture { fixture ->
+                val device = fixture.device
+                val original = att.transparency.copyOf()
+                device.loadInitialState(AppleState(transparencyData = original), AppleSettings(),
+                    AppleMetadata(model = AirPodsModel.AIRPODS_PRO_1))
+                device.aacp.processPacket(control(0x0d, 3), fixture.socket)
+                val session = device.state.value.controlSession
+                att.onTransparencyRead = {
+                    val info = byteArrayOf(4, 0, 4, 0, 0x1d, 0, 0, 0, 0, 0, 0) +
+                        listOf("AirPods", "A3063", "Apple", "serial", "9A348", "9A348", "1.0", "update", "left", "right", "9A348")
+                            .joinToString("\u0000", postfix = "\u0000").toByteArray()
+                    device.aacp.processPacket(info, fixture.socket)
+                }
+                val requested = original.copyOf().also { ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN).putFloat(0, 1f) }
+                assertFalse(device.writeATTCharacteristic(ATTHandle.TRANSPARENCY, requested, original, fixture.socket, session))
+                assertEquals(AirPodsModel.AIRPODS_PRO_3, device.metadata.value.model)
+                assertEquals(session, device.state.value.controlSession)
+                assertTrue(att.writes.isEmpty())
+            }
+        }
+    }
+
     @Test fun unknownOrActiveHearingModesBlockCustomTransparencyBeforeAttWrite() = runBlocking<Unit> {
-        val customTransparency = ByteBuffer.allocate(100).order(ByteOrder.LITTLE_ENDIAN)
-            .putFloat(1f).array()
+        val baseline = ByteArray(104)
+        val customTransparency = ByteBuffer.allocate(104).order(ByteOrder.LITTLE_ENDIAN).putFloat(1f).array()
         mockConstruction(ATTManager::class.java).use { construction ->
             for (state in listOf("unknown", "hearing", "media")) withFixture { fixture ->
+                val device = fixture.device
+                device.loadInitialState(AppleState(transparencyData = baseline), AppleSettings(), device.metadata.value)
                 if (state != "unknown") fixture.report(hearing = state == "hearing", media = state == "media")
                 val att = construction.constructed().last()
-                assertFalse(fixture.device.writeATTCharacteristic(ATTHandle.TRANSPARENCY, customTransparency))
+                assertFalse(device.state.value.hearingModes.canEnableCustomTransparency(device.metadata.value.model))
+                assertFalse(device.writeATTCharacteristic(ATTHandle.TRANSPARENCY, customTransparency, baseline))
                 verifyNoInteractions(att)
                 assertTrue(fixture.shadow.output.packets.isEmpty())
             }
@@ -552,6 +660,7 @@ class AacpHearingModesTest {
             }
             assertFalse(fixture.device.setHearingAidEnabled(false))
             assertEquals(HearingMode.HEARING_AID, fixture.device.state.value.hearingModes.uncertain)
+            assertNull(fixture.device.state.value.hearingModes.hearingAidRequested)
             assertNull(fixture.device.state.value.hearingModes.hearingAidEnabled)
             assertFalse(fixture.device.state.value.hearingModes.customTransparencyAllowed)
             fixture.shadow.output.packets.clear()
@@ -567,19 +676,161 @@ class AacpHearingModesTest {
         }
     }
 
+    @Test fun silentHearingSwitchStaysOnTheSameSocketAndOnlyPublishesAfterTheCompleteWrite() = runBlocking<Unit> {
+        val att = AccommodationsAtt()
+        mockConstruction(ATTManager::class.java, withSettings().defaultAnswer(att::answer)).use {
+            withFixture { fixture ->
+                fixture.report(hearing = false, media = false)
+                val device = fixture.device
+                var previous: Boolean? = null
+                fixture.shadow.output.onPacket = {
+                    assertEquals(HearingMode.HEARING_AID, device.state.value.hearingModes.pending)
+                    assertNull(device.aacp.prepareControlSessionRefresh())
+                    assertEquals(previous, device.state.value.hearingModes.hearingAidRequested)
+                }
+                for (target in listOf(true, false, true)) {
+                    assertTrue(device.setHearingAidEnabled(target))
+                    val modes = device.state.value.hearingModes
+                    assertNull(modes.pending)
+                    assertNull(modes.uncertain)
+                    assertNull(modes.hearingAidEnabled)
+                    assertEquals(target, modes.hearingAidRequested)
+                    assertEquals(target, modes.hearingAidSelected)
+                    assertFalse(device.setMediaAssistEnabled(true))
+                    previous = target
+                }
+                assertEquals(listOf(0x33, 0x2c, 0x0d, 0x33, 0x2c, 0x33, 0x2c, 0x0d),
+                    fixture.shadow.output.packets.map { it[6].toInt() })
+                assertTrue(att.writes.isEmpty())
+                assertEquals(0, fixture.shadow.closes)
+                assertSame(fixture.socket, device.aacp.captureAudioSocket())
+                device.aacp.processPacket(control(0x2c, 1, 1), fixture.socket)
+                assertEquals(true, device.state.value.hearingModes.hearingAidRequested)
+                assertNull(device.state.value.hearingModes.hearingAidEnabled)
+                fixture.report(hearing = false, media = false)
+                assertNull(device.state.value.hearingModes.hearingAidRequested)
+                assertEquals(false, device.state.value.hearingModes.hearingAidSelected)
+            }
+        }
+    }
+
+    @Test fun reportBeforeItsOwnCommandIsNotAnEchoAndInactiveCurvesMayNormalize() = runBlocking<Unit> {
+        val att = AccommodationsAtt()
+        mockConstruction(ATTManager::class.java, withSettings().defaultAnswer(att::answer)).use {
+            withFixture { fixture ->
+                fixture.report(hearing = false, media = false)
+                val device = fixture.device
+                fixture.shadow.output.onPacket = { packet ->
+                    if (packet[6] == 0x33.toByte()) {
+                        fixture.report(hearing = true, media = false) // 2C has not been written yet.
+                        device.aacp.processPacket(pme(false).also { it.fill(0, 12) }, fixture.socket)
+                    }
+                }
+                assertTrue(device.setHearingAidEnabled(true))
+                assertEquals(true, device.state.value.hearingModes.hearingAidRequested)
+                assertNull(device.state.value.hearingModes.hearingAidEnabled)
+                device.aacp.processPacket(control(0x2c, 1, 1), fixture.socket)
+                assertNull(device.state.value.hearingModes.hearingAidRequested)
+                assertEquals(true, device.state.value.hearingModes.hearingAidEnabled)
+                assertEquals(0, fixture.shadow.closes)
+                assertTrue(att.writes.isEmpty())
+            }
+        }
+    }
+
+    @Test fun mediaAssistNeedsAPmeReportAfterItsOwnCommandAndCannotOverwriteNewCurves() = runBlocking<Unit> {
+        for (changedCurve in listOf(false, true)) withFixture { fixture ->
+            fixture.report(hearing = false, media = true)
+            val device = fixture.device
+            fixture.shadow.output.onPacket = { packet ->
+                if (packet[6] == 0x33.toByte()) {
+                    fixture.report(hearing = false, media = false)
+                    if (changedCurve) device.aacp.processPacket(pme(false).also { it[12] = 0 }, fixture.socket)
+                }
+            }
+            val result = async(Dispatchers.Unconfined) { device.setMediaAssistEnabled(false) }
+            try {
+                if (changedCurve) {
+                    assertFalse(result.await())
+                    assertEquals(HearingMode.MEDIA_ASSIST, device.state.value.hearingModes.uncertain)
+                    assertArrayEquals(control(0x33, 2), fixture.shadow.output.packets.single())
+                } else {
+                    assertFalse("The report triggered by the gate predates the PME write", result.isCompleted)
+                    device.aacp.processPacket(pme(false), fixture.socket)
+                    assertTrue(result.await())
+                    assertEquals(2, fixture.shadow.output.packets.size)
+                }
+                assertEquals(0, fixture.shadow.closes)
+            } finally { result.cancelAndJoin() }
+        }
+    }
+
+    @Test fun failedFinalCommandOrFailedClinicalReadDoesNotSelectHearingAid() = runBlocking<Unit> {
+        for (failure in listOf("transparency", "cancel", "profile")) {
+            val att = AccommodationsAtt(failure)
+            mockConstruction(ATTManager::class.java, withSettings().defaultAnswer(att::answer)).use {
+                withFixture { fixture ->
+                    fixture.report(hearing = true, media = false)
+                    assertTrue(fixture.device.setHearingAidEnabled(false))
+                    assertEquals(false, fixture.device.state.value.hearingModes.hearingAidRequested)
+                    fixture.shadow.output.packets.clear()
+                    fixture.shadow.output.onPacket = { packet ->
+                        if (failure == "transparency" && packet[6] == 0x0d.toByte()) throw IOException("Last write failed")
+                    }
+                    try {
+                        assertFalse(fixture.device.setHearingAidEnabled(true))
+                        assertNotEquals("cancel", failure)
+                    } catch (_: java.util.concurrent.CancellationException) {
+                        assertEquals("cancel", failure)
+                    }
+                    assertEquals(3, fixture.shadow.output.packets.size)
+                    val modes = fixture.device.state.value.hearingModes
+                    assertEquals(HearingMode.HEARING_AID, modes.uncertain)
+                    assertNull(modes.pending)
+                    assertNull(modes.hearingAidSelected)
+                    assertNull(modes.hearingAidRequested)
+                    assertEquals(0, fixture.shadow.closes)
+                    assertTrue(att.writes.isEmpty())
+                }
+            }
+        }
+    }
+
+    @Test fun hearingSwitchLosesItsRequestOnDisconnectIncludingDuringTheLastWrite() = runBlocking<Unit> {
+        for (duringWrite in listOf(false, true)) withFixture { fixture ->
+            fixture.report(hearing = true, media = false)
+            if (duringWrite) fixture.shadow.output.onPacket = {
+                if (it[6] == 0x2c.toByte()) fixture.device.aacp.disconnect()
+            }
+            assertEquals(!duringWrite, fixture.device.setHearingAidEnabled(false))
+            if (!duringWrite) {
+                assertEquals(false, fixture.device.state.value.hearingModes.hearingAidRequested)
+                fixture.device.aacp.disconnect()
+            }
+            val replacement = Shadow.newInstanceOf(BluetoothSocket::class.java).apply { connect() }
+            bind(fixture.device.aacp, replacement)
+            try {
+                fixture.report(hearing = false, media = false) // old socket
+                assertNull(fixture.device.state.value.hearingModes.hearingAidSelected)
+                assertFalse(fixture.device.setHearingAidEnabled(true))
+                assertTrue(Shadow.extract<HearingModeSocketShadow>(replacement).output.packets.isEmpty())
+            } finally { replacement.close() }
+        }
+    }
+
     @Test fun pendingHearingModeRejectsNewAndPreviouslyPreparedManualRefreshes() = runBlocking<Unit> {
         withFixture { fixture ->
             fixture.report(hearing = true, media = true)
             val prepared = requireNotNull(fixture.device.aacp.prepareControlSessionRefresh())
             var confirmed: Boolean? = null
-            val request = launch(Dispatchers.Unconfined) { confirmed = fixture.device.setHearingAidEnabled(false) }
+            val request = launch(Dispatchers.Unconfined) { confirmed = fixture.device.setMediaAssistEnabled(false) }
             try {
-                assertEquals(HearingMode.HEARING_AID, fixture.device.state.value.hearingModes.pending)
+                assertEquals(HearingMode.MEDIA_ASSIST, fixture.device.state.value.hearingModes.pending)
                 assertNull(fixture.device.aacp.prepareControlSessionRefresh())
                 assertFalse(fixture.device.aacp.refreshControlSession(prepared) { true })
                 assertEquals(0, fixture.shadow.closes)
                 assertSame(fixture.socket, fixture.device.aacp.captureAudioSocket())
-                fixture.report(hearing = false, media = true)
+                fixture.report(hearing = true, media = false)
                 request.join()
                 assertEquals(true, confirmed)
                 assertNull(fixture.device.state.value.hearingModes.pending)
@@ -587,31 +838,32 @@ class AacpHearingModesTest {
         }
     }
 
-    @Test fun cancellingAnUnconfirmedRequestReleasesPendingAndAllowsExplicitOffRecovery() = runBlocking<Unit> {
+    @Test fun cancellingAnUnconfirmedMediaAssistRequestReleasesPendingAndAllowsExplicitOffRecovery() = runBlocking<Unit> {
         withFixture { fixture ->
-            fixture.report(hearing = true, media = false)
-            val request = launch(Dispatchers.Unconfined) { fixture.device.setHearingAidEnabled(false) }
-            assertEquals(HearingMode.HEARING_AID, fixture.device.state.value.hearingModes.pending)
+            fixture.report(hearing = false, media = true)
+            val request = launch(Dispatchers.Unconfined) { fixture.device.setMediaAssistEnabled(false) }
+            assertEquals(HearingMode.MEDIA_ASSIST, fixture.device.state.value.hearingModes.pending)
             request.cancelAndJoin()
             assertNull(fixture.device.state.value.hearingModes.pending)
-            assertEquals(HearingMode.HEARING_AID, fixture.device.state.value.hearingModes.uncertain)
+            assertEquals(HearingMode.MEDIA_ASSIST, fixture.device.state.value.hearingModes.uncertain)
             fixture.shadow.output.packets.clear()
             fixture.shadow.output.onPacket = { packet ->
-                if (packet.getOrNull(6) == 0x2c.toByte()) fixture.report(hearing = false, media = false)
+                if (packet.getOrNull(4) == 0x53.toByte()) fixture.report(hearing = false, media = false)
             }
-            assertTrue(fixture.device.setHearingAidEnabled(false))
+            assertTrue(fixture.device.setMediaAssistEnabled(false))
             assertEquals(2, fixture.shadow.output.packets.size)
             assertNull(fixture.device.state.value.hearingModes.pending)
             assertNull(fixture.device.state.value.hearingModes.uncertain)
-            assertEquals(false, fixture.device.state.value.hearingModes.hearingAidEnabled)
+            assertEquals(false, fixture.device.state.value.hearingModes.mediaAssistEnabled)
             assertEquals(0, fixture.shadow.closes)
             assertSame(fixture.socket, fixture.device.aacp.captureAudioSocket())
         }
     }
 
-    @Test fun silentAcceptedModeWriteWaitsForReplacementSettingsStartupWithoutRepeatingWrites() = runBlocking<Unit> {
+    @Test fun silentAcceptedMediaAssistWriteWaitsForReplacementSettingsStartupWithoutRepeatingWrites() = runBlocking<Unit> {
         for (enabled in listOf(false, true)) {
             val att = AccommodationsAtt()
+            ByteBuffer.wrap(att.clinical).order(ByteOrder.LITTLE_ENDIAN).putFloat(4, -10f).putFloat(80, -2.5f)
             val replacement = Shadow.newInstanceOf(BluetoothSocket::class.java)
             var reportsOnReplacement = false
             var manager: AACPManager? = null
@@ -624,24 +876,23 @@ class AacpHearingModesTest {
             }).use {
                 withFixture(replacement) { fixture ->
                     manager = fixture.device.aacp
-                    fixture.report(hearing = !enabled, media = false)
-                    if (!enabled) fixture.device.aacp.processPacket(pme(false).also { it.fill(0, 12) }, fixture.socket)
+                    fixture.report(hearing = false, media = !enabled)
                     val startup = AtomicBoolean()
                     val next = Shadow.extract<HearingModeSocketShadow>(replacement)
                     next.output.onPacket = {
                         if (it.getOrNull(4) == 0x4d.toByte() && startup.compareAndSet(false, true)) {
-                            assertEquals(HearingMode.HEARING_AID, fixture.device.state.value.hearingModes.uncertain)
+                            assertEquals(HearingMode.MEDIA_ASSIST, fixture.device.state.value.hearingModes.uncertain)
                             fixture.device.aacp.processPacket(byteArrayOf(1, 0, 4, 0, 0, 0, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0), replacement)
                             reportsOnReplacement = true
-                            fixture.report(hearing = enabled, media = false, source = replacement)
-                            if (enabled) fixture.device.aacp.processPacket(pme(false).also { it.fill(0, 12) }, replacement)
+                            fixture.report(hearing = false, media = enabled, source = replacement)
                         }
                     }
-                    assertEquals(true, fixture.device.setHearingAidEnabled(enabled))
+                    assertEquals(true, fixture.device.setMediaAssistEnabled(enabled))
                     assertSame(replacement, fixture.device.aacp.captureAudioSocket())
-                    assertEquals(if (enabled) 3 else 2, fixture.shadow.output.packets.size)
-                    assertTrue(next.output.packets.none { (it.getOrNull(6) == 0x2c.toByte() || it.getOrNull(6) == 0x33.toByte()) && it.getOrNull(4) == 9.toByte() })
-                    assertEquals(enabled, fixture.device.state.value.hearingModes.hearingAidEnabled)
+                    assertEquals(2, fixture.shadow.output.packets.size)
+                    assertTrue(next.output.packets.none { it.getOrNull(4) == 0x53.toByte() ||
+                        (it.getOrNull(6) == 0x33.toByte() && it.getOrNull(4) == 9.toByte()) })
+                    assertEquals(enabled, fixture.device.state.value.hearingModes.mediaAssistEnabled)
                     assertNull(fixture.device.state.value.hearingModes.uncertain)
                     assertTrue(att.writes.isEmpty())
                 }
@@ -653,7 +904,7 @@ class AacpHearingModesTest {
         for (failure in listOf("partial", "curve", "enrollment")) {
             val replacement = Shadow.newInstanceOf(BluetoothSocket::class.java)
             withFixture(replacement) { fixture ->
-                fixture.report(hearing = true, media = false)
+                fixture.report(hearing = false, media = true)
                 val started = CompletableDeferred<Unit>()
                 val once = AtomicBoolean()
                 Shadow.extract<HearingModeSocketShadow>(replacement).output.onPacket = {
@@ -667,12 +918,12 @@ class AacpHearingModesTest {
                         started.complete(Unit)
                     }
                 }
-                val request = launch(Dispatchers.Unconfined) { assertFalse(fixture.device.setHearingAidEnabled(false)) }
+                val request = launch(Dispatchers.Unconfined) { assertFalse(fixture.device.setMediaAssistEnabled(false)) }
                 try {
                     withTimeout(5_000) { started.await() }
                     assertTrue(request.isActive)
                 } finally { request.cancelAndJoin() }
-                assertEquals(HearingMode.HEARING_AID, fixture.device.state.value.hearingModes.uncertain)
+                assertEquals(HearingMode.MEDIA_ASSIST, fixture.device.state.value.hearingModes.uncertain)
                 assertNull(fixture.device.state.value.hearingModes.pending)
                 assertSame(replacement, fixture.device.aacp.captureAudioSocket())
             }
@@ -684,14 +935,14 @@ class AacpHearingModesTest {
         val next = Shadow.extract<HearingModeSocketShadow>(replacement)
         next.blockConnect()
         withFixture(replacement) { fixture ->
-            fixture.report(hearing = true, media = false)
-            val request = launch(Dispatchers.Unconfined) { fixture.device.setHearingAidEnabled(false) }
+            fixture.report(hearing = false, media = true)
+            val request = launch(Dispatchers.Unconfined) { fixture.device.setMediaAssistEnabled(false) }
             try {
                 assertTrue(next.connectEntered.await(3, TimeUnit.SECONDS))
             } finally { request.cancelAndJoin() }
             assertFalse(replacement.isConnected)
             assertNull(fixture.device.state.value.hearingModes.pending)
-            assertEquals(HearingMode.HEARING_AID, fixture.device.state.value.hearingModes.uncertain)
+            assertEquals(HearingMode.MEDIA_ASSIST, fixture.device.state.value.hearingModes.uncertain)
         }
     }
 
@@ -699,12 +950,12 @@ class AacpHearingModesTest {
         for (busy in listOf("call", "voip", "microphone")) {
             val replacement = Shadow.newInstanceOf(BluetoothSocket::class.java)
             withFixture(replacement) { fixture ->
-                fixture.report(hearing = true, media = false)
+                fixture.report(hearing = false, media = true)
                 val audio = fixture.device.context.getSystemService(AudioManager::class.java)
                 if (busy == "microphone") fixture.device.updateMicrophoneState { it.copy(isActive = true) }
                 else audio.mode = if (busy == "call") AudioManager.MODE_IN_CALL else AudioManager.MODE_IN_COMMUNICATION
                 try {
-                    assertFalse(fixture.device.setHearingAidEnabled(false))
+                    assertFalse(fixture.device.setMediaAssistEnabled(false))
                     assertEquals(0, fixture.shadow.closes)
                     assertSame(fixture.socket, fixture.device.aacp.captureAudioSocket())
                     assertEquals(2, fixture.shadow.output.packets.size)
@@ -716,10 +967,10 @@ class AacpHearingModesTest {
     @Test fun aReplacementOwnerCannotBeRefreshedOrConfirmedByTheOldModeRequest() = runBlocking<Unit> {
         val replacement = Shadow.newInstanceOf(BluetoothSocket::class.java).apply { connect() }
         withFixture { fixture ->
-            fixture.report(hearing = true, media = false)
-            val request = launch(Dispatchers.Unconfined) { assertFalse(fixture.device.setHearingAidEnabled(false)) }
+            fixture.report(hearing = false, media = true)
+            val request = launch(Dispatchers.Unconfined) { assertFalse(fixture.device.setMediaAssistEnabled(false)) }
             try {
-                assertEquals(HearingMode.HEARING_AID, fixture.device.state.value.hearingModes.pending)
+                assertEquals(HearingMode.MEDIA_ASSIST, fixture.device.state.value.hearingModes.pending)
                 fixture.device.aacp.disconnect()
                 bind(fixture.device.aacp, replacement)
                 fixture.report(hearing = false, media = false, source = replacement)
@@ -735,21 +986,22 @@ class AacpHearingModesTest {
     @Test fun aNativeCallStartingDuringRefreshCannotPublishReplacementOrEraseUncertainty() = runBlocking<Unit> {
         val replacement = Shadow.newInstanceOf(BluetoothSocket::class.java)
         withFixture(replacement) { fixture ->
-            fixture.report(hearing = true, media = false)
+            fixture.report(hearing = false, media = true)
             val audio = fixture.device.context.getSystemService(AudioManager::class.java)
             Shadow.extract<HearingModeSocketShadow>(replacement).afterConnect = { audio.mode = AudioManager.MODE_IN_COMMUNICATION }
             try {
-                assertFalse(fixture.device.setHearingAidEnabled(false))
+                assertFalse(fixture.device.setMediaAssistEnabled(false))
                 assertNull(fixture.device.aacp.captureAudioSocket())
                 assertFalse(replacement.isConnected)
                 assertNull(fixture.device.state.value.hearingModes.pending)
-                assertEquals(HearingMode.HEARING_AID, fixture.device.state.value.hearingModes.uncertain)
+                assertEquals(HearingMode.MEDIA_ASSIST, fixture.device.state.value.hearingModes.uncertain)
             } finally { audio.mode = AudioManager.MODE_NORMAL }
         }
     }
 
     @Test fun nativePresetCoordinatesBothTransportsAndPreservesTheWholeClinicalProfile() = runBlocking<Unit> {
         val att = AccommodationsAtt()
+        ByteBuffer.wrap(att.clinical).order(ByteOrder.LITTLE_ENDIAN).putFloat(4, -5f).putFloat(80, -10f)
         mockConstruction(ATTManager::class.java, withSettings().defaultAnswer(att::answer)).use {
             withFixture { fixture ->
                 fixture.legacyReport()
@@ -829,6 +1081,7 @@ class AacpHearingModesTest {
         }.array()
         val writes = mutableListOf<ATTHandle>()
         var onFinalClinicalRead: (() -> Unit)? = null
+        var onTransparencyRead: (() -> Unit)? = null
         private var token = Any()
         private var owns = true
         private var clinicalReads = 0
@@ -842,7 +1095,7 @@ class AacpHearingModesTest {
                 assertTrue((call.arguments[1] as () -> Boolean).invoke())
                 (call.arguments[2] as () -> Unit).invoke()
                 when (call.arguments[0]) {
-                    ATTHandle.TRANSPARENCY -> transparency.copyOf()
+                    ATTHandle.TRANSPARENCY -> transparency.copyOf().also { onTransparencyRead?.invoke() }
                     ATTHandle.HEARING_AID -> {
                         clinicalReads++
                         if (clinicalReads > 1) onFinalClinicalRead?.invoke()
@@ -854,7 +1107,11 @@ class AacpHearingModesTest {
             }
             "writeCharacteristic" -> {
                 assertEquals(ATTHandle.TRANSPARENCY, call.arguments[0])
-                assertTrue((call.arguments[3] as () -> Boolean).invoke())
+                val guard = if (call.arguments[3] is Boolean) {
+                    assertEquals(false, call.arguments[3])
+                    call.arguments[4]
+                } else call.arguments[3]
+                assertTrue((guard as () -> Boolean).invoke())
                 assertArrayEquals(transparency, call.arguments[2] as ByteArray)
                 writes += call.arguments[0] as ATTHandle
                 transparency = (call.arguments[1] as ByteArray).copyOf()

@@ -13,7 +13,9 @@ qt_standard_project_setup()
 
 # Translation files
 set(TS_FILES
+    translations/librepods_it_IT.ts
     translations/librepods_tr.ts
+    translations/librepods_zh_TW.ts
 )
 
 qt_add_executable(librepods
@@ -37,6 +39,7 @@ qt_add_executable(librepods
     ble/bleutils.h
     ble/blemanager.cpp
     ble/blemanager.h
+    ble/proximity.hpp
     thirdparty/QR-Code-generator/qrcodegen.cpp
     thirdparty/QR-Code-generator/qrcodegen.hpp
     QRCodeImageProvider.hpp
@@ -109,6 +112,7 @@ if(BUILD_TESTING)
         media/pulseaudiocontroller.cpp)
     target_include_directories(conversation-volume-test PRIVATE . ${PULSEAUDIO_INCLUDE_DIRS})
     target_link_libraries(conversation-volume-test PRIVATE Qt6::DBus Qt6::Widgets ${PULSEAUDIO_LIBRARIES})
+    add_test(NAME audio-profiles COMMAND conversation-volume-test --profiles)
     add_test(NAME conversation-volume COMMAND bash
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/with-test-audio.sh $<TARGET_FILE:conversation-volume-test>)
     set_tests_properties(conversation-volume PROPERTIES TIMEOUT 20)

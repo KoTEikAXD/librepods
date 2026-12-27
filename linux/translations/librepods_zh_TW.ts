@@ -4,6 +4,58 @@
 <context>
     <name>Main</name>
     <message>
+        <source>Personalized Volume</source>
+        <translation>個人化音量</translation>
+    </message>
+    <message>
+        <source>Allow Off Listening Mode</source>
+        <translation>允許關閉聆聽模式</translation>
+    </message>
+    <message>
+        <source>Sleep Detection</source>
+        <translation>睡眠偵測</translation>
+    </message>
+    <message>
+        <source>Press Speed</source>
+        <translation>按壓速度</translation>
+    </message>
+    <message>
+        <source>Hold Duration</source>
+        <translation>按住時間</translation>
+    </message>
+    <message>
+        <source>Swipe for Volume</source>
+        <translation>滑動調整音量</translation>
+    </message>
+    <message>
+        <source>Volume Swipe Duration</source>
+        <translation>音量滑動時間</translation>
+    </message>
+    <message>
+        <source>On</source>
+        <translation>開啟</translation>
+    </message>
+    <message>
+        <source>Default</source>
+        <translation>預設</translation>
+    </message>
+    <message>
+        <source>Slower</source>
+        <translation>較慢</translation>
+    </message>
+    <message>
+        <source>Slowest</source>
+        <translation>最慢</translation>
+    </message>
+    <message>
+        <source>Longer</source>
+        <translation>較長</translation>
+    </message>
+    <message>
+        <source>Longest</source>
+        <translation>最長</translation>
+    </message>
+    <message>
         <source>Connected</source>
         <translation>已連線</translation>
     </message>
@@ -36,8 +88,12 @@
         <translation>對話感知</translation>
     </message>
     <message>
-        <source>Hearing Aid</source>
-        <translation>助聽器</translation>
+        <source>Hearing Aid · On</source>
+        <translation>助聽器 · 開啟</translation>
+    </message>
+    <message>
+        <source>Hearing Aid · Off</source>
+        <translation>助聽器 · 關閉</translation>
     </message>
     <message>
         <source>Settings</source>

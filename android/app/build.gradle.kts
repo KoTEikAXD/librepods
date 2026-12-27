@@ -235,6 +235,7 @@ val verifyFitSound by tasks.registering {
 tasks.named("preBuild") { dependsOn(verifyFitSound) }
 androidComponents {
     onVariants { variant ->
+        if (hearingBench) variant.sources.manifests.addStaticManifestFile("src/hearingBench/AndroidManifest.xml")
         variant.sources.assets?.addGeneratedSourceDirectory(prepareEldAssets, EldAssetsSync::assetsDirectory)
     }
 }

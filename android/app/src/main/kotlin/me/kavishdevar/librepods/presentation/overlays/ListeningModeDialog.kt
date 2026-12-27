@@ -435,17 +435,22 @@ class ListeningModeDialog(context: Context, private val address: MacAddress) :
         bound = false
     }
 
-    companion object {
-        private fun supportsListening(metadata: AppleMetadata) =
-            BaseCapability.LISTENING_MODE in AirPodsSpecs.getSpec(metadata.model).baseCapabilities
-    }
 }
+
+internal fun supportsListening(metadata: AppleMetadata) =
+    BaseCapability.LISTENING_MODE in AirPodsSpecs.getSpec(metadata.model).baseCapabilities
 
 internal data class ListeningModeSnapshot(val metadata: AppleMetadata, val state: AppleState, val settings: AppleSettings,
     val quickSettings: List<QuickSettingState> = emptyList(), val enabled: Boolean = true) {
     val adaptive get() = BaseCapability.ADAPTIVE_AUDIO in AirPodsSpecs.getSpec(metadata.model).baseCapabilities
     val allowOff get() = state.offListeningModeAvailable(settings, metadata)
-    val modes get() = buildList { if (allowOff) add(1); add(3); if (adaptive) add(4); add(2) }
+    val modes get() = buildList {
+        if (!supportsListening(metadata)) return@buildList
+        if (allowOff) add(1)
+        add(3)
+        if (adaptive) add(4)
+        add(2)
+    }
     val mode get() = state.listeningMode
     val pending get() = ControlCommandIdentifier.LISTENING_MODE in state.requestedControls
 }

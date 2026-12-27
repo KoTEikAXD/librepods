@@ -21,6 +21,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
@@ -28,6 +29,7 @@ import androidx.test.core.app.ApplicationProvider
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifier
 import me.kavishdevar.librepods.core.devices.AirPodsModel
+import me.kavishdevar.librepods.core.devices.AirPodsSpecs
 import me.kavishdevar.librepods.core.devices.AppleMetadata
 import me.kavishdevar.librepods.core.devices.AppleSettings
 import me.kavishdevar.librepods.core.devices.AppleState
@@ -180,6 +182,38 @@ class AppleSettingsRefreshTest {
     }
 
     @GraphicsMode(GraphicsMode.Mode.LEGACY)
+    @Test fun anUnknownModelDoesNotInheritProControlsWhileWaitingForIdentification() {
+        val model = mutableStateOf(AirPodsModel.UNKNOWN)
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Apple) { SettingsScreen(model = model.value) }
+        }
+        compose.onNodeWithText(text(R.string.show_island_popup)).assertIsDisplayed()
+        for (id in listOf(R.string.conversation_awareness, R.string.hearing_aid, R.string.ear_detection,
+            R.string.microphone_mode, R.string.recorder, R.string.automatically_connect)) {
+            compose.onNodeWithText(text(id)).assertDoesNotExist()
+        }
+        compose.onNode(hasScrollToIndexAction()).performScrollToKey("dynamic_end_of_charge")
+        compose.onNodeWithText(text(R.string.charge_limit_unavailable)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.keep_disconnected_battery)).assertIsDisplayed()
+        compose.runOnIdle { model.value = AirPodsModel.AIRPODS_PRO_3 }
+        val label = text(R.string.conversation_awareness)
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText(label))
+        compose.onNodeWithText(label).assertIsDisplayed()
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.LEGACY)
+    @Test fun recentFirmwareAloneCannotEnableAnUnverifiedRecorder() {
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Apple) {
+                SettingsScreen(model = AirPodsModel.AIRPODS_PRO_1, firmware = "9B47")
+            }
+        }
+        compose.onNode(hasScrollToIndexAction()).performScrollToKey("microphoneState")
+        compose.onNodeWithText(text(R.string.microphone_mode)).assertIsDisplayed()
+        compose.onNodeWithText(text(R.string.recorder)).assertDoesNotExist()
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.LEGACY)
     @Test fun recorderRemainsReachableWhenTheFirmwareBuildCannotBeRead() {
         var opened = 0
         compose.setContent {
@@ -215,7 +249,7 @@ class AppleSettingsRefreshTest {
         var writes = 0
         compose.setContent {
             LibrePodsTheme(designSystem = DesignSystem.Apple) {
-                SettingsScreen(navigateToSeal = { opened++ }, navigateToDiagnostics = { diagnostics++ },
+                SettingsScreen(navigateToSeal = { guided -> if (!guided) opened++ }, navigateToDiagnostics = { diagnostics++ },
                     firmware = "9B47", setBoolean = { _, _ -> writes++ })
             }
         }
@@ -342,6 +376,7 @@ class AppleSettingsRefreshTest {
             LibrePodsTheme(designSystem = DesignSystem.Material) {
                 SettingsScreen(
                     setBoolean = { control, value -> writes += control to value },
+                    updateSettings = { error("The settings row cannot persist an unsent ear-detection choice") },
                     state = choice.value.first, settings = choice.value.second)
             }
         }
@@ -393,7 +428,7 @@ class AppleSettingsRefreshTest {
         state: AppleState = AppleState(),
         settings: AppleSettings = AppleSettings(),
         navigateToHearingAid: () -> Unit = {},
-        navigateToSeal: (() -> Unit)? = null,
+        navigateToSeal: ((guided: Boolean) -> Unit)? = null,
         navigateToDiagnostics: (() -> Unit)? = null,
         firmware: String = "9A348",
         navigateToRecording: () -> Unit = {},
@@ -406,7 +441,8 @@ class AppleSettingsRefreshTest {
     ) {
         AppleSettingsScreen(
             uiState = AppleUiState(state = state, settings = settings, metadata = AppleMetadata(name = "AirPods Pro 3",
-                model = model, modelName = "AirPods Pro 3", modelNumber = "A3063",
+                model = model, modelName = AirPodsSpecs.getSpec(model).name,
+                modelNumber = AirPodsSpecs.getSpec(model).modelNumbers.firstOrNull().orEmpty(),
                 version1 = firmware),
                 appState = AppStateEntity(isPremium = false, timeUntilFOSSPremiumExpiry = 1)),
             setControlCommandInt = setInt,

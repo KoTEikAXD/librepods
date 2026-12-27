@@ -2,14 +2,19 @@ package me.kavishdevar.librepods.core.bluetooth.att
 
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.async
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import me.kavishdevar.librepods.core.bluetooth.aacp.SplNoise
 import me.kavishdevar.librepods.core.devices.AirPodsModel
 import me.kavishdevar.librepods.core.devices.AppleMetadata
 import me.kavishdevar.librepods.core.devices.AppleState
+import me.kavishdevar.librepods.core.devices.PlaybackMeterMode
+import me.kavishdevar.librepods.core.devices.compareNoiseProfile
 import me.kavishdevar.librepods.core.devices.findMyServiceTarget
 import me.kavishdevar.librepods.core.devices.submitSavedSpeakerCheck
 import org.junit.Assert.*
@@ -62,6 +67,7 @@ class ATTManagerTest {
         duplicate: Boolean = false,
         mode: Boolean = true,
         discover: Boolean = true,
+        toneProperties: List<Int> = emptyList(),
         test: suspend (ATTManager, Transport, AtomicReference<ATTOwner>) -> Unit,
     ) {
         val socket = Transport()
@@ -71,18 +77,28 @@ class ATTManagerTest {
         val fitting = byteArrayOf(9, 21, 0x21, 1, 0x16, 0x22, 1) + ATTHandle.HEARING_AID.uuid!!.attBytes()
         val first = if (mode) byteArrayOf(0x24, 1, properties.toByte(), 0x25, 1) + uuid else byteArrayOf()
         val second = if (duplicate) byteArrayOf(0x28, 1, 0x16, 0x29, 1) + uuid else byteArrayOf()
+        val toneUuid = UUID.fromString("a4120003-95c5-4d6f-9098-0f0b41457e0a").attBytes()
+        val tones = toneProperties.foldIndexed(byteArrayOf()) { index, page, props ->
+            val handle = 0x32 + index * 3
+            page + byteArrayOf((handle - 1).toByte(), 1, props.toByte(), handle.toByte(), 1) + toneUuid
+        }
         val replies = ArrayDeque(states)
         socket.reply = { request -> when (request[0].toInt()) {
             6 -> byteArrayOf(7, 0x20, 1, 0x40, 1)
-            8 -> if (request.u16(1) <= 0x121) fitting + first + second else byteArrayOf(1, 8, 0x40, 1, 10)
+            8 -> if (request.u16(1) <= 0x121) fitting + first + second + tones else byteArrayOf(1, 8, 0x40, 1, 10)
             10 -> {
                 assertEquals(0x125, request.u16(1))
                 val value = replies.removeFirst()
                 if (value == -1) null else byteArrayOf(11, value.toByte())
             }
             0x52 -> {
-                assertEquals(0x125, request.u16(1))
-                assertEquals(4, request.size)
+                if (request.u16(1) == 0x132) {
+                    assertEquals(listOf(4), toneProperties)
+                    assertEquals(15, request.size)
+                } else {
+                    assertEquals(0x125, request.u16(1))
+                    assertEquals(4, request.size)
+                }
                 null
             }
             else -> error("Unexpected ATT operation")
@@ -340,28 +356,121 @@ class ATTManagerTest {
 
     private fun Transport.commands() = requests.filter { it.first().toInt() == 0x52 }.map { it[3].toInt() }
 
-    @Test fun signedReadDoesNotAuthorizeChangingEitherFittingOnTheAttBearer() = runBlocking {
+    @Test fun roomCheckCannotCompareAcrossAttBearersEvenWhenTheControlOwnerAndBytesMatch() = runBlocking {
+        val handle = ATTHandle.HEARING_AID
+        val page = byteArrayOf(9, 21, 0x21, 1, 2, 0x22, 1) + handle.uuid!!.attBytes()
+        val profile = byteArrayOf(2, 2, 0x60, 0) + ByteArray(100)
+        val control = ATTOwner(Any(), 1)
+        val sockets = mutableListOf<Transport>()
+        val manager = ATTManager({ control }) {
+            Transport().also { socket ->
+                sockets += socket
+                socket.reply = { request -> when (request[0].toInt()) {
+                    6 -> byteArrayOf(7, 0x20, 1, 0x40, 1)
+                    8 -> if (request.u16(1) <= 0x121) page else byteArrayOf(1, 8, 0x40, 1, 10)
+                    10 -> byteArrayOf(11) + profile
+                    else -> error("Unexpected ATT operation")
+                } }
+            }
+        }
+        try {
+            val before = requireNotNull(manager.readCharacteristic(handle))
+            val owner = requireNotNull(manager.sessionToken())
+            assertEquals(true, manager.compareNoiseProfile(owner, before) { true })
+            assertEquals(false, manager.compareNoiseProfile(owner, before.copyOf().apply { this[2] = 0x64 }) { true })
+            assertNull(manager.compareNoiseProfile(owner, before) { false })
+            assertEquals(3, sockets.single().requests.count { it.first().toInt() == 10 })
+            sockets.single().connected = false
+            assertNull(manager.compareNoiseProfile(owner, before) { true })
+            assertEquals(1, sockets.size)
+            assertArrayEquals(before, manager.readCharacteristic(handle))
+            assertEquals(2, sockets.size)
+            assertNull(manager.compareNoiseProfile(owner, before) { true })
+            assertEquals(1, sockets.last().requests.count { it.first().toInt() == 10 })
+        } finally { manager.disconnect() }
+    }
+
+    @Test fun onlyAnInteractiveBoostSendCanDeferVerificationOfAnUnchangedFitting() = runBlocking {
+        val handle = ATTHandle.HEARING_AID
+        val page = byteArrayOf(9, 21, 0x21, 1, 0x0a, 0x22, 1) + handle.uuid!!.attBytes()
+        val baseline = byteArrayOf(2, 2, 0x60, 0) + ByteArray(100)
+        val on = ByteBuffer.wrap(baseline.copyOf()).order(ByteOrder.LITTLE_ENDIAN)
+            .put(2, 0x64).putFloat(44, 1f).putFloat(92, 1f).array()
+        for (case in listOf("toggle", "restore", "mixed", "rejected", "tone", "unconfirmedTone", "restoreTone")) {
+            val socket = Transport()
+            val owner = ATTOwner(Any(), 1)
+            val manager = ATTManager({ owner }, { socket })
+            var readback = baseline
+            socket.reply = { request -> when (request[0].toInt()) {
+                6 -> byteArrayOf(7, 0x20, 1, 0x40, 1)
+                8 -> if (request.u16(1) <= 0x121) page else byteArrayOf(1, 8, 0x40, 1, 10)
+                10 -> byteArrayOf(11) + readback
+                0x12 -> {
+                    if (case == "tone" || case == "restoreTone")
+                        readback = ByteBuffer.wrap(baseline.copyOf()).order(ByteOrder.LITTLE_ENDIAN).putFloat(40, .5f).array()
+                    if (case == "rejected") byteArrayOf(1, 0x12, 0x22, 1, 3) else byteArrayOf(0x13)
+                }
+                else -> error("Unexpected ATT operation")
+            } }
+            try {
+                val target = when (case) {
+                    "mixed" -> on.copyOf().apply { this[7] = 0x40 }
+                    "tone", "restoreTone", "unconfirmedTone" ->
+                        ByteBuffer.wrap(on.copyOf()).order(ByteOrder.LITTLE_ENDIAN).putFloat(40, .5f).array()
+                    else -> on
+                }
+                assertArrayEquals(baseline, manager.readCharacteristic(handle))
+                assertEquals(case, case == "toggle" || case == "tone",
+                    manager.writeCharacteristic(handle, target, baseline, !case.startsWith("restore")) { true })
+                assertEquals(1, socket.requests.count { it.first().toInt() == 0x12 })
+            } finally { manager.disconnect() }
+        }
+    }
+
+    @Test fun signedFittingsRequireFreshBaselineAndExactReadbackOnTheAttBearer() = runBlocking {
         val signed = ByteBuffer.allocate(104).order(ByteOrder.LITTLE_ENDIAN)
             .put(byteArrayOf(2, 2, 0x60, 0)).putFloat(4, -10f).putFloat(80, -.5f).array()
         val ordinary = byteArrayOf(2, 2, 0x60, 0) + ByteArray(100)
         val handle = ATTHandle.HEARING_AID
         val page = byteArrayOf(9, 21, 0x21, 1, 0x0a, 0x22, 1) + handle.uuid!!.attBytes()
-        for ((baseline, target) in listOf(signed to ordinary, ordinary to signed)) {
+        val changed = signed.copyOf().also {
+            ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN).putFloat(4, -9f)
+        }
+        for ((baseline, target, readback) in listOf(
+            Triple(signed, ordinary, ordinary),
+            Triple(ordinary, signed, signed),
+            Triple(ordinary, signed, changed),
+        )) {
             val socket = Transport()
             val owner = ATTOwner(Any(), 1)
             val manager = ATTManager({ owner }, { socket })
+            var written = false
             socket.reply = { request -> when (request[0].toInt()) {
                 6 -> byteArrayOf(7, 0x20, 1, 0x40, 1)
                 8 -> if (request.u16(1) <= 0x121) page else byteArrayOf(1, 8, 0x40, 1, 10)
-                10 -> byteArrayOf(11) + baseline
-                else -> error("A signed profile must stay read-only")
+                10 -> byteArrayOf(11) + (if (written) readback else baseline)
+                0x12 -> { written = true; byteArrayOf(0x13) }
+                else -> error("Unexpected ATT operation")
             } }
             try {
-                assertArrayEquals(baseline, manager.readCharacteristic(handle))
-                val count = socket.requests.size
                 val requested = target.copyOf().apply { this[2] = 0x64 }
                 assertFalse(manager.writeCharacteristic(handle, requested, baseline) { true })
+                assertArrayEquals(baseline, manager.readCharacteristic(handle))
+                assertTrue(manager.available(handle))
+                val count = socket.requests.size
+                val invalid = requested.copyOf().also {
+                    ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN).putFloat(4, Math.nextDown(-10f))
+                }
+                assertFalse(manager.writeCharacteristic(handle, invalid, baseline) { true })
+                assertFalse(manager.writeCharacteristic(handle, requested, changed) { true })
                 assertEquals(count, socket.requests.size)
+                val confirmed = target.contentEquals(readback)
+                assertEquals(confirmed, manager.writeCharacteristic(handle, requested, baseline) { true })
+                val exchange = socket.requests.drop(count)
+                assertEquals(listOf(10, 0x12, 10), exchange.map { it[0].toInt() })
+                assertArrayEquals(byteArrayOf(0x12, 0x22, 1) + requested, exchange[1])
+                assertEquals(confirmed, manager.available(handle))
+                if (!confirmed) assertNull(manager.sessionToken())
             } finally { manager.disconnect() }
         }
     }
@@ -661,6 +770,114 @@ class ATTManagerTest {
             assertEquals(SilentModeResult.RESTORED, result)
             assertFalse(stale())
             assertEquals(listOf(1, 2, 0), socket.commands())
+        }
+    }
+
+    @Test fun missingChangedOrDuplicateToneDeclarationBlocksOnlyRelativeListening() = runBlocking {
+        for (properties in listOf(emptyList(), listOf(2), listOf(6), listOf(8), listOf(4, 4), listOf(8, 4))) {
+            silentFixture(listOf(0, 1, 0), toneProperties = properties) { manager, socket, _ ->
+                assertNull(manager.listeningSessionToken())
+                assertEquals(SilentModeResult.UNAVAILABLE, manager.withSilentMode({ true }, { true }) { _, _ -> fail() })
+                assertTrue(socket.commands().isEmpty())
+                assertEquals(SilentModeResult.RESTORED, manager.withSilentMode({ true }, null) { _, tone ->
+                    assertNull(tone)
+                })
+                assertEquals(listOf(1, 0), socket.commands())
+            }
+        }
+    }
+
+    @Test fun toneCommandsUseDiscoveredHandleWithoutReadbackAndExpireBeforeOff() = runBlocking {
+        silentFixture(listOf(0, 1, 1, 0), toneProperties = listOf(4)) { manager, socket, _ ->
+            assertSame(manager.sessionToken(), manager.listeningSessionToken())
+            lateinit var stale: ToneInfoSender
+            val result = manager.withSilentMode({ true }, { true }) { beat, sender ->
+                stale = requireNotNull(sender)
+                assertTrue(beat { fail("Unexpected timeout") })
+                assertTrue(stale(4000.0, -4.0, false) { true })
+                assertTrue(stale(2000.375, 2.75, true) { true })
+            }
+            assertEquals(SilentModeResult.RESTORED, result)
+            assertFalse(stale(1000.0, 1.0, false) { true })
+            assertEquals(listOf(
+                "0a2501", "52250101", "0a2501", "52250102", "0a2501",
+                "52320100007a45000080c001000000", "523201000cfa440000304002000000",
+                "52250100", "0a2501",
+            ), socket.requests.drop(3).map { it.toHexString() })
+        }
+    }
+
+    @Test fun stalePlaybackPhaseProofOrBearerNeverSendsTone() = runBlocking {
+        for (loss in listOf("playback", "phase", "proof", "owner")) {
+            val states = if (loss == "owner") listOf(0, 1) else listOf(0, 1, 0)
+            silentFixture(states, toneProperties = listOf(4)) { manager, socket, owner ->
+                var playback = true
+                val result = manager.withSilentMode({ playback }, { loss != "phase" }) { _, sender ->
+                    if (loss == "owner") owner.set(ATTOwner(Any(), 2))
+                    if (loss == "playback") playback = false
+                    assertFalse(requireNotNull(sender)(1000.0, 0.0, true) { loss != "proof" })
+                }
+                assertEquals(if (loss == "owner") SilentModeResult.UNCONFIRMED else SilentModeResult.RESTORED, result)
+                assertEquals(if (loss == "owner") listOf(1) else listOf(1, 0), socket.commands())
+            }
+        }
+    }
+
+    @Test fun toneExpiringAtTheSocketStillAllowsVerifiedModeExit() = runBlocking {
+        silentFixture(listOf(0, 1, 0), toneProperties = listOf(4)) { manager, socket, _ ->
+            val result = manager.withSilentMode({ true }, { true }) { beat, sender ->
+                var checks = 0
+                assertFalse(requireNotNull(sender)(1000.0, 0.0, true) { ++checks == 1 })
+                assertEquals(2, checks)
+                assertFalse(beat { fail("Unexpected timeout") })
+            }
+            assertEquals(SilentModeResult.RESTORED, result)
+            assertEquals(listOf(1, 0), socket.commands())
+        }
+    }
+
+    @Test fun toneQueuedBehindFailedHeartbeatCannotSlipBetweenCommandAndRead() = runBlocking {
+        silentFixture(listOf(0, 1, 3, 0), toneProperties = listOf(4)) { manager, socket, _ ->
+            val inFlight = CountDownLatch(1)
+            val waiting = CountDownLatch(1)
+            val reply = socket.reply
+            socket.reply = { pdu ->
+                if (pdu.contentEquals(byteArrayOf(0x52, 0x25, 1, 2))) {
+                    inFlight.countDown()
+                    assertTrue(waiting.await(3, TimeUnit.SECONDS))
+                }
+                reply(pdu)
+            }
+            val result = manager.withSilentMode({ true }, { true }) { beat, sender ->
+                val pending = async(Dispatchers.IO) {
+                    assertTrue(inFlight.await(3, TimeUnit.SECONDS))
+                    waiting.countDown()
+                    requireNotNull(sender)(1000.0, 0.0, true) { true }
+                }
+                assertFalse(beat { fail("Unexpected timeout") })
+                assertFalse(pending.await())
+            }
+            assertEquals(SilentModeResult.RESTORED, result)
+            assertEquals(listOf(1, 2, 0), socket.commands())
+        }
+    }
+
+    @Test fun timedOutHeartbeatStopsPlaybackOnceBeforeEmergencyOff() = runBlocking {
+        silentFixture(listOf(0, 1, -1), toneProperties = listOf(4)) { manager, socket, _ ->
+            val mode = PlaybackMeterMode({ true }, { SplNoise(1, primaryRole = 2) },
+                { allowed, monitor -> manager.withSilentMode(allowed, { true }, monitor) },
+                { error("No replacement read after a timeout") })
+            val commandsAtStop = mutableListOf<List<Int>>()
+            val failure = runCatching {
+                withTimeout(5_000) {
+                    mode.run({ true }, { commandsAtStop += socket.commands() }) { awaitCancellation() }
+                }
+            }.exceptionOrNull()
+            assertTrue(failure is IllegalStateException)
+            assertEquals(listOf(listOf(1, 2)), commandsAtStop)
+            assertEquals(listOf(1, 2, 0), socket.commands())
+            assertFalse(mode.canRestoreVolume)
+            assertNull(manager.sessionToken())
         }
     }
 

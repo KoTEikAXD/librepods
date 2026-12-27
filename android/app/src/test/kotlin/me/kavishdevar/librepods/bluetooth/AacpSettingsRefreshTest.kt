@@ -25,6 +25,8 @@ import me.kavishdevar.librepods.core.bluetooth.aacp.types.ConnectedDevice
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.ControlCommandIdentifier
 import me.kavishdevar.librepods.core.bluetooth.aacp.types.MagicKeyType
 import me.kavishdevar.librepods.core.data.apple.BuddyState
+import me.kavishdevar.librepods.core.data.heartrate.HeartRateSample
+import me.kavishdevar.librepods.core.devices.AirPodsModel
 import me.kavishdevar.librepods.core.devices.AppleDevice
 import me.kavishdevar.librepods.core.devices.AppleMetadata
 import me.kavishdevar.librepods.core.devices.AppleSettings
@@ -35,6 +37,7 @@ import me.kavishdevar.librepods.core.devices.BatteryComponent
 import me.kavishdevar.librepods.core.devices.BatteryStatus
 import me.kavishdevar.librepods.core.devices.ConnectionState
 import me.kavishdevar.librepods.core.devices.effectiveAllowOff
+import me.kavishdevar.librepods.core.devices.listeningMode
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -279,7 +282,7 @@ class AacpSettingsRefreshTest {
             packet(0x2e, 0, 0, 1, 1, 2, 3, 4, 5, 6, 0, 0),
             routing,
             accommodation, information, packet(0x63, 5, 0, 1, 2, 80, 30, 65),
-            packet(0x58, 1, 0).copyOf(22) + byteArrayOf(1, 0, 0, 0, 1, 0x55), packet(0x7e, 1)
+            packet(0x58, 1, 0).copyOf(22) + byteArrayOf(1, 0, 0, 0, 2, 0x55, 0), packet(0x7e, 1)
         )
         for (report in reports) {
             val device = createDevice()
@@ -394,6 +397,48 @@ class AacpSettingsRefreshTest {
             assertFalse(device.state.value.liveWearReport)
             manager.processPacket(worn, replacement)
             assertTrue(device.state.value.liveWearReport)
+        } finally { manager.disconnect(); original.close(); replacement.close() }
+    }
+
+    @Test fun replacementBeforeReaderRetirementKeepsOnlyCachedSettingsAndForgetsPendingEdits() {
+        val device = createDevice()
+        device.loadInitialState(AppleState(headTrackingState = BuddyState.ACTIVE, hrmState = BuddyState.ACTIVE,
+            currentHeartRate = HeartRateSample(70, kotlin.time.Instant.fromEpochMilliseconds(1000))), AppleSettings(), fixtureMetadata())
+        val original = socket(connected = true)
+        val replacement = socket()
+        val manager = AACPManager(device) { replacement }
+        val mode = ControlCommandIdentifier.LISTENING_MODE
+        val awareness = ControlCommandIdentifier.CONVERSATION_DETECT_CONFIG
+        fun report(id: ControlCommandIdentifier, value: Byte) = byteArrayOf(4, 0, 4, 0, 9, 0, id.value, value, 0, 0, 0)
+        try {
+            bind(manager, original)
+            manager.processPacket(report(mode, 2), original)
+            manager.processPacket(report(awareness, 2), original)
+            assertTrue(manager.sendControlCommand(mode.value, byteArrayOf(4), quietListeningMode = true))
+            assertTrue(manager.sendControlCommand(awareness.value, true))
+            assertEquals(4, device.state.value.listeningMode)
+            assertEquals(setOf(mode, awareness), device.state.value.requestedControls.keys)
+            assertTrue(manager.requestMicrophoneStream())
+            assertTrue(manager.isMicrophoneRequested())
+            assertEquals(BuddyState.ACTIVE, device.state.value.headTrackingState)
+            assertNotNull(device.state.value.currentHeartRate)
+            original.close()
+            assertTrue(manager.connect())
+            assertFalse(manager.disconnect(original))
+            val fresh = device.state.value
+            assertFalse(manager.isMicrophoneRequested())
+            assertEquals(BuddyState.INACTIVE, fresh.headTrackingState)
+            assertEquals(BuddyState.INACTIVE, fresh.hrmState)
+            assertNull(fresh.currentHeartRate)
+            assertTrue(fresh.liveControlReports.isEmpty())
+            assertTrue(fresh.requestedControls.isEmpty())
+            assertNull(fresh.lastListeningModeRequest)
+            assertEquals(2, fresh.listeningMode)
+            assertArrayEquals(byteArrayOf(2), fresh.controlStates[awareness])
+            manager.processPacket(report(mode, 4), replacement)
+            assertNull("A new report cannot be the old slider's echo", device.state.value.quietListeningModeReport)
+            assertEquals(setOf(mode), device.state.value.liveControlReports)
+            assertEquals(4, device.state.value.listeningMode)
         } finally { manager.disconnect(); original.close(); replacement.close() }
     }
 
@@ -910,6 +955,86 @@ class AacpSettingsRefreshTest {
             assertEquals("A settings refresh must not disconnect native audio profiles", 0,
                 deviceShadow(device.bluetoothDevice).disconnects.get())
         } finally { manager.disconnect(); original.close(); replacement.close() }
+    }
+
+    @Test fun heartMonitoringResumesAcrossControlRefreshUnlessStoppedDuringTheGap() {
+        for (stop in listOf(false, true)) {
+            val device = createDevice()
+            device.loadInitialState(AppleState(), AppleSettings(), fixtureMetadata().copy(model = AirPodsModel.AIRPODS_PRO_3))
+            val original = socket()
+            val replacement = socket()
+            val shadow = socketShadow(replacement)
+            shadow.blockConnect()
+            val created = AtomicInteger()
+            val manager = AACPManager(device) { if (created.getAndIncrement() == 0) original else replacement }
+            assertTrue(manager.connect())
+            assertTrue(manager.setHeartRateEnabled(true))
+            val request = requireNotNull(manager.prepareControlSessionRefresh())
+            val result = AtomicReference<Boolean?>()
+            val worker = thread { result.set(manager.refreshControlSession(request) { true }) }
+            try {
+                assertTrue(shadow.connectEntered.await(2, TimeUnit.SECONDS))
+                assertNull(manager.captureAudioSocket())
+                assertEquals("Pause must remain available during the gap", BuddyState.WAITING, device.state.value.hrmState)
+                assertNull(device.state.value.currentHeartRate)
+                if (stop) {
+                    assertTrue(manager.setHeartRateEnabled(false))
+                    assertEquals(BuddyState.INACTIVE, device.state.value.hrmState)
+                }
+                shadow.unblockConnect()
+                worker.join(2_000)
+                assertEquals(true, result.get())
+                assertEquals(if (stop) BuddyState.INACTIVE else BuddyState.WAITING, device.state.value.hrmState)
+                assertNull(device.state.value.currentHeartRate)
+            } finally {
+                shadow.unblockConnect()
+                manager.disconnect(); original.close(); replacement.close(); worker.join(2_000)
+            }
+        }
+    }
+
+    @Test fun failedControlRefreshAndOrdinaryReconnectDoNotResumeHeartMonitoring() {
+        val device = createDevice()
+        device.loadInitialState(AppleState(), AppleSettings(), fixtureMetadata().copy(model = AirPodsModel.AIRPODS_PRO_3))
+        val original = socket()
+        val reconnected = socket()
+        val created = AtomicInteger()
+        val manager = AACPManager(device) {
+            when (created.getAndIncrement()) {
+                0 -> original
+                1 -> throw IOException("Test refresh failure")
+                else -> reconnected
+            }
+        }
+        try {
+            assertTrue(manager.connect())
+            assertTrue(manager.setHeartRateEnabled(true))
+            assertFalse(manager.refreshControlSession(requireNotNull(manager.prepareControlSessionRefresh())) { true })
+            assertEquals(BuddyState.INACTIVE, device.state.value.hrmState)
+            assertTrue(manager.connect())
+            assertEquals(BuddyState.INACTIVE, device.state.value.hrmState)
+            assertNull(device.state.value.currentHeartRate)
+        } finally { manager.disconnect(); original.close(); reconnected.close() }
+    }
+
+    @Test fun heartMonitoringRequiresSupportedHardwareAndStopsWithBothBudsInCase() {
+        for (model in listOf(AirPodsModel.UNKNOWN, AirPodsModel.AIRPODS_PRO_2_USBC, AirPodsModel.AIRPODS_PRO_3)) {
+            val device = createDevice()
+            device.loadInitialState(AppleState(), AppleSettings(), AppleMetadata(model = model))
+            val socket = socket()
+            val manager = AACPManager(device) { socket }
+            try {
+                assertTrue(manager.connect())
+                val supported = model == AirPodsModel.AIRPODS_PRO_3
+                assertEquals(supported, manager.setHeartRateEnabled(true))
+                assertEquals(if (supported) BuddyState.WAITING else BuddyState.INACTIVE, device.state.value.hrmState)
+                manager.processPacket(byteArrayOf(4, 0, 4, 0, 6, 0, 2, 2), socket)
+                assertEquals(BuddyState.INACTIVE, device.state.value.hrmState)
+                assertFalse(manager.setHeartRateEnabled(true))
+                manager.processPacket(byteArrayOf(4, 0, 4, 0, 6, 0, 0, 0), socket)
+                assertEquals(BuddyState.INACTIVE, device.state.value.hrmState)
+            } finally { manager.disconnect(); socket.close() }
+        }
     }
 
     @Test fun releasingMotionDuringTheControlRefreshGapCannotReplayItOnTheReplacement() {

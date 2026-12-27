@@ -264,6 +264,24 @@ class SwipeBackNavigationTest {
         assertDestinationFillsHost(Screen.AppSettings)
     }
 
+    @Test fun edgeDragTracksFingerTravelAfterTouchSlopWithoutEasingItAgain() {
+        val stack = NavBackStack<Screen>(Screen.DeviceList, Screen.AppSettings)
+        showNavigation(stack, swipeEnabled = true)
+        compose.mainClock.autoAdvance = false
+        val host = compose.onNodeWithTag("navigation-host")
+        val width = host.fetchSemanticsNode().size.width.toFloat()
+        host.performTouchInput {
+            down(Offset(8f, height * .75f))
+            moveBy(Offset(gestureTouchSlop + width / 4f, 0f))
+        }
+        advance(80)
+        assertEquals(width / 4f, pageX(Screen.AppSettings), 2f)
+        assertParentParallax(width, pageX(Screen.AppSettings))
+        host.performTouchInput { cancel() }
+        advance(300)
+        assertDestinationFillsHost(Screen.AppSettings)
+    }
+
     @Test fun cancellingAnEdgeDragReturnsThePageWithoutNavigating() {
         val stack = NavBackStack<Screen>(Screen.DeviceList, Screen.AppSettings)
         showNavigation(stack, swipeEnabled = true)

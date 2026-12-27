@@ -47,6 +47,8 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -286,22 +288,22 @@ internal fun StyledToggleContent(
     } else {
         val interactions = remember { MutableInteractionSource() }
         val isPressed by interactions.collectIsPressedAsState()
+        val pressed = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.1f)
         Column (modifier = modifier) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(
-                        shape = RoundedCornerShape(28.dp),
-                        color = if (enabled && isPressed) Color(0xFFE0E0E0) else Color.Transparent
-                    )
-                    .padding(16.dp)
+                    .drawBehind {
+                        if (enabled && isPressed) drawRoundRect(pressed, cornerRadius = CornerRadius(28.dp.toPx()))
+                    }
                     .clickable(
                         enabled = enabled,
                         indication = null,
                         interactionSource = interactions
                     ) {
                         onUserChange(!currentChecked)
-                    },
+                    }
+                    .padding(16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(

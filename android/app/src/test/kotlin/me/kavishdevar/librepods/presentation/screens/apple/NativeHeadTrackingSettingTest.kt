@@ -82,6 +82,27 @@ class NativeHeadTrackingSettingTest {
         assertEquals(listOf(true, false), changes)
     }
 
+    @Test fun uncertainTrackingOffersOnlyOffAndWaitsForAnySpatialWrite() {
+        val state = mutableStateOf(NativeHeadTrackingState(calibrated = true, desiredTrackingEnabled = true))
+        val changes = mutableListOf<Boolean>()
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Apple) {
+                StyledList { NativeHeadTrackingSetting(state.value, true, changes::add, { fail("Unexpected setup") }) }
+            }
+        }
+        compose.onAllNodes(isToggleable()).assertCountEquals(0)
+        compose.onNodeWithText("Turn off Head Tracking").performClick()
+        assertEquals(listOf(false), changes)
+        compose.runOnIdle { state.value = state.value.copy(calibrated = false) }
+        compose.onNodeWithText("Turn off Head Tracking").assertIsEnabled()
+        compose.runOnIdle { state.value = state.value.copy(spatialBusy = true) }
+        compose.onNodeWithText("Turn off Head Tracking").assertIsNotEnabled()
+        compose.runOnIdle { state.value = state.value.copy(enabled = false, calibrated = true, available = true) }
+        compose.onNode(isToggleable()).assertIsNotEnabled()
+        compose.runOnIdle { state.value = state.value.copy(calibrated = false) }
+        compose.onNodeWithText("Head Tracking").assertIsNotEnabled()
+    }
+
     @Test fun offRemainsAvailableWhenAConfiguredNativeChoiceLosesItsStartEligibility() {
         val changes = mutableListOf<Boolean>()
         val state = mutableStateOf(NativeHeadTrackingState(enabled = true, calibrated = true, available = false))

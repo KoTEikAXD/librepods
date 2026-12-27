@@ -83,7 +83,7 @@ internal fun rememberStemAppName(packageName: String?): State<String?> {
 }
 
 internal fun StemAppRule?.stemRuleAction(side: String, type: StemPressType) =
-    this?.clickAction(type, if (side == "left") StemPressBud.LEFT else StemPressBud.RIGHT)
+    StemPressBud.fromSide(side)?.let { this?.clickAction(type, it) }
 
 @Composable
 internal fun rememberStemAccessibilitySetup(onFailure: () -> Unit): () -> Unit {

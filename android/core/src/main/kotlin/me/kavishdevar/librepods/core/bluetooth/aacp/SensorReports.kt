@@ -22,6 +22,7 @@ internal class SensorReports {
     var motionDescriptorSeen = false
         private set
     private var heartDescriptorSeen = false
+    private var lastLegacyHeartService: Int? = null
     // An address explicitly claimed or withdrawn cannot be guessed again on this socket.
     private val retiredFallbacks = mutableSetOf<Int>()
     private var lastDescriptorSequence: Int? = null
@@ -80,8 +81,10 @@ internal class SensorReports {
             SensorDescriptorLayout.Kind.MOTION -> motion = service
             SensorDescriptorLayout.Kind.HEART_RATE -> heart = service
         }
+        val heartChanged = restart || heart != heartRateService || lastLegacyHeartService in touched
+        if (heartChanged) lastLegacyHeartService = null
         val changed = (if (restart || motion != motionService) MOTION_MAPPING_CHANGED else 0) or
-            (if (restart || heart != heartRateService) HEART_MAPPING_CHANGED else 0)
+            (if (heartChanged) HEART_MAPPING_CHANGED else 0)
         motionService = motion
         heartRateService = heart
         motionDescriptorSeen = motionDescriptorSeen || motion != null
@@ -128,6 +131,7 @@ internal class SensorReports {
         val bytes = data.command.payload.toByteArray()
         if (bytes.size != 18 || bytes[1].toInt() and 255 !in 30..220 || bytes[2].toInt() and 255 < 0x80 ||
             HEART_TAILS.none { it.indices.all { index -> it[index] == bytes[15 + index] } }) return null
+        if (heartRateService == null) lastLegacyHeartService = service
         return HeartRate(bytes[1].toInt() and 255, bytes[2].toInt() and 255)
     }
 

@@ -20,6 +20,7 @@ struct HearingTrial {
     EldFdkEncoder* precision = nullptr;
     static inline HearingTrial* current = nullptr;
     static inline unsigned quiet = 0;
+    static inline bool pending_quiet = false;
 
     ~HearingTrial() {
         ho_destroy(meter);
@@ -37,7 +38,13 @@ struct HearingTrial {
 
     static void invalidate() {
         quiet = 0;
+        pending_quiet = false;
         stop(-1);
+    }
+
+    static bool recent_media(uint64_t now) {
+        const auto last = state.status.continuity.last_media_us;
+        return last && now >= last && now-last <= 50000;
     }
 
     static bool silent(const int32_t* pcm) {
@@ -49,7 +56,7 @@ struct HearingTrial {
         if (!eligible) {
             invalidate();
         } else {
-            quiet = silent(pcm) ? std::min(quiet+1, 50u) : 0;
+            pending_quiet = silent(pcm);
             if (current && (real_us() >= current->deadline ||
                 std::any_of(pcm,pcm+960,[](int32_t v){return v < -Ceiling || v > Ceiling;})))
                 stop(-2);
@@ -58,10 +65,22 @@ struct HearingTrial {
     }
 
     static void accepted(const AccessUnit& au, bool sent) {
+        // A discarded packet cannot establish a quiet boundary, even before
+        // Start. The encoder publishes last_media_us just after this call.
+        if (!sent || !au.size || au.size>321) {
+            quiet = 0;
+            stop(-3);
+            return;
+        }
+        if ((quiet || current) && !recent_media(real_us())) {
+            quiet = 0;
+            stop(-5);
+        }
+        quiet = pending_quiet ? std::min(quiet+1, 50u) : 0;
         auto* t = current;
         if (!t) return;
         const unsigned n = t->next.load();
-        if (!sent || !au.size || au.size>321 || n>=350 || n-t->consumed.load()>=Slots) {
+        if (n>=350 || n-t->consumed.load()>=Slots) {
             stop(-3);
             return;
         }
@@ -115,7 +134,10 @@ struct HearingTrial {
         if (!trial) {
             std::lock_guard<std::mutex> hold(mutex);
             if (!current || owner!=current->owner) return 0;
-            const bool clean=quiet>=4;
+            const auto now=real_us();
+            const bool clean=quiet>=4 && !state.filled && !state.status.continuity.underflow_run &&
+                recent_media(now) && now<current->deadline;
+            if (!clean) quiet=0;
             int frames=stop(clean?1:-5);
             return clean?frames:-5;
         }
@@ -138,9 +160,9 @@ struct HearingTrial {
                cfg.pcm_sample_bytes!=4 || cfg.max_au_bytes!=321) return -3;
         }
         std::lock_guard<std::mutex> hold(mutex);
-        const auto now=real_us(), last=state.status.continuity.last_media_us;
+        const auto now=real_us();
         if (current || !state.encoder || !state.status.active || state.status.failed ||
-            state.filled || !last || now<last || now-last>50000 || clock_pending() ||
+            state.filled || !recent_media(now) || clock_pending() ||
             state.status.continuity.underflow_run ||
             state.config.pcm_sample_bytes!=4 || state.status.bitrate!=Rate ||
             state.primer || state.staged.size || !real_us()) return -4;

@@ -92,15 +92,15 @@ class AppDataRepositoryTest {
                 repository.updateState { it.copy(reviewPrompted = true) }
                 settingsEntered.await()
                 stateEntered.await()
-                repository.updateSettings { it.copy(debugMode = false, useHighestRefreshRate = true) }
+                repository.updateSettings { it.copy(debugMode = false, swipeAnywhereForBack = false) }
                 repository.updateState { it.copy(reviewPrompted = false, hasConnectedToAACP = true) }
                 delay(100)
-                assertFalse("New settings must not pass a blocked older write", settings.saved.value.useHighestRefreshRate)
+                assertTrue("New settings must not pass a blocked older write", settings.saved.value.swipeAnywhereForBack)
                 assertFalse("New state must not pass a blocked older write", state.saved.value.hasConnectedToAACP)
             } finally { release.complete(Unit) }
             settings.saved.first { it == repository.settings.value }
             state.saved.first { it == repository.state.value }
-            assertTrue(settings.saved.value.useHighestRefreshRate)
+            assertFalse(settings.saved.value.swipeAnywhereForBack)
             assertTrue(state.saved.value.hasConnectedToAACP)
         }
     }

@@ -3,9 +3,7 @@ package me.kavishdevar.librepods.presentation.components.primitives
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -16,7 +14,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.unit.dp
 import me.kavishdevar.librepods.presentation.design.DesignSystem
 import me.kavishdevar.librepods.presentation.design.LocalDesignSystem
@@ -71,20 +68,21 @@ fun LazyListScope.styledListSection(section: StyledListSection) {
         key = { _, row -> "${section.key}/${row.key}" },
         contentType = { _, row -> row.contentType },
     ) { index, row ->
-        val material = LocalDesignSystem.current == DesignSystem.Material
-        val shape = if (material) RectangleShape else RoundedCornerShape(
-            topStart = if (index == 0) 28.dp else 0.dp,
-            topEnd = if (index == 0) 28.dp else 0.dp,
-            bottomStart = if (index == section.rows.lastIndex) 28.dp else 0.dp,
-            bottomEnd = if (index == section.rows.lastIndex) 28.dp else 0.dp,
-        )
-        Box(Modifier.fillMaxWidth()
-            .background(if (material) Color.Transparent else MaterialTheme.colorScheme.surfaceContainerHigh, shape)
-            .clip(shape)) {
+        Box(Modifier.sectionRowModifier(index == 0, index == section.rows.lastIndex)) {
             row.content(index, section.rows.size)
         }
     }
-    item(key = "${section.key}/end", contentType = "styled-list-spacing") {
-        if (LocalDesignSystem.current == DesignSystem.Material) Spacer(Modifier.height(4.dp))
+}
+
+@Composable
+private fun Modifier.sectionRowModifier(first: Boolean, last: Boolean): Modifier {
+    val row = this.fillMaxWidth()
+    if (LocalDesignSystem.current == DesignSystem.Material) {
+        return if (last) row.padding(bottom = 4.dp) else row
     }
+    // Only the two rounded ends of the group need clip layers.
+    val top = if (first) 28.dp else 0.dp
+    val bottom = if (last) 28.dp else 0.dp
+    val shape = if (first || last) row.clip(RoundedCornerShape(top, top, bottom, bottom)) else row
+    return shape.background(MaterialTheme.colorScheme.surfaceContainerHigh)
 }

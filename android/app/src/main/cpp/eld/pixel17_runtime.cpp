@@ -211,14 +211,17 @@ bool admissible() {
 }
 bool wire_active() { return prepared.load(std::memory_order_acquire); }
 bool quarantined() { return poisoned.load() || !enabled.load(); }
-bool verified_mustang_image(const Image& image) {
-    static constexpr uint8_t expected[32] = {
-        0x5d,0x96,0xa1,0xd6,0xd9,0x13,0x26,0x5d,0x5b,0x91,0x83,0x39,0xac,0xa2,0xf2,0x13,
-        0xe0,0xde,0xbe,0x27,0xff,0x52,0x6d,0xab,0x79,0x90,0xed,0x18,0x48,0x7b,0xe7,0x54};
+bool image_matches(const Image& image, const uint8_t (&expected)[32]) {
     xz_sha256 hash;
     xz_sha256_reset(&hash);
     xz_sha256_update(image.data,image.size,&hash);
     return xz_sha256_validate(expected,&hash);
+}
+bool verified_mustang_image(const Image& image) {
+    static constexpr uint8_t expected[32] = {
+        0x5d,0x96,0xa1,0xd6,0xd9,0x13,0x26,0x5d,0x5b,0x91,0x83,0x39,0xac,0xa2,0xf2,0x13,
+        0xe0,0xde,0xbe,0x27,0xff,0x52,0x6d,0xab,0x79,0x90,0xed,0x18,0x48,0x7b,0xe7,0x54};
+    return image_matches(image, expected);
 }
 #if defined(LIBREPODS_RTP_TRIAL) && LIBREPODS_RTP_TRIAL
 std::atomic<bool> rtp_installed{false};
@@ -536,7 +539,7 @@ bool prepare_game(const Image& image,RuntimeHook install,RuntimeUnhook remove,bo
     hci.view_byte=reinterpret_cast<decltype(hci.view_byte)>(image.function(symbols.view_byte));
     packet_type_command=reinterpret_cast<decltype(packet_type_command)>(image.function(packets.command));
     Pixel17PacketBindings packet_bindings{hci.view_size,hci.view_byte,game_packet_send,
-        pixel17_game_packet_changed,packets.event_name};
+        pixel17_game_packet_changed,packets.event_name,boottime_us};
     if(!pixel17_packet_prepare(packet_bindings) || !pixel17_game_host_prepare(host,layout) ||
        !pixel17_game_runtime_prepare(main,hci,&pixel17_packet_policy(),pixel17_packet_send,verified_profile)) return false;
     size_t count=0; const auto* specs=pixel17_game_host_hook_specs(&count);
@@ -1125,8 +1128,9 @@ bool pixel17_runtime_prepare(void* module,RuntimeHook install,RuntimeUnhook remo
         EncoderHost encoder{api,packet_allocate,packet_release,encoder_failed,actual_peer,pixel17_codec_info,peer_mtu,
             kPixel17CatchUpExperiment,boottime_us,pixel17_game_clock_opportunity,kPixel17PcmBits/8};
         char device[PROP_VALUE_MAX]{};
-        const bool verified_profile=__system_property_get("ro.product.device",device)>0 &&
-            !std::strcmp(device,"mustang") && verified_mustang_image(image);
+        const bool mustang=__system_property_get("ro.product.device",device)>0 &&
+            !std::strcmp(device,"mustang");
+        const bool verified_profile=mustang && verified_mustang_image(image);
         char pcm_recovery[PROP_VALUE_MAX]{};
         __system_property_get("log.tag.LibrePodsPcmRecovery", pcm_recovery);
         if (verified_profile && std::strcmp(pcm_recovery, "off") != 0) {
@@ -1179,9 +1183,10 @@ bool pixel17_runtime_prepare(void* module,RuntimeHook install,RuntimeUnhook remo
             log(prepare_media_timing(image, install, remove) ? "Game Mode ACL send timing prepared" :
                 "Game Mode ACL send timing unavailable");
 #if LIBREPODS_HEARING_BENCH
-        if (verified_profile)
+        if (verified_profile || (mustang && volume::verified_observer_image(image)))
             log(prepare_volume(image, install, remove) ? "AVRCP volume observer ready" :
                 "AVRCP volume observer unavailable");
+        else log("AVRCP volume observer unsupported on this Bluetooth image");
 #endif
 #if defined(LIBREPODS_RTP_TRIAL) && LIBREPODS_RTP_TRIAL
         log(game && prepare_rtp(image, install, remove) ? "RTP sequence trial boundary prepared" :

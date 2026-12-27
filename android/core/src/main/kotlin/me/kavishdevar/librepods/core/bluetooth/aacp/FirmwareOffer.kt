@@ -65,9 +65,10 @@ class FirmwareOffer private constructor(
             val table = data.uint32()
             val tableSize = data.uint32()
             if (table != 44L || tableSize !in 40L..(40L * 65535) || tableSize % 40L != 0L) return null
-            if (table + tableSize > minOf(size, headerAndRows.size.toLong())) return null
+            val tableEnd = table + tableSize
+            if (tableEnd > minOf(size, headerAndRows.size.toLong())) return null
             val count = (tableSize / 40).toInt()
-            val images = data.images(count, size) ?: return null
+            val images = data.images(count, size, tableEnd) ?: return null
             if (images.none { it.tag == FTAB }) return null
             return FirmwareOffer(family, version, size, count, images)
         }
@@ -81,7 +82,7 @@ class FirmwareOffer private constructor(
         private const val STFW = 0x53544657
         private val imageTags = setOf(FTAB, BAPP, NERF, R1FW, ROSE, STFC, STFW)
 
-        private fun ByteBuffer.images(count: Int, size: Long): List<Image>? {
+        private fun ByteBuffer.images(count: Int, size: Long, tableEnd: Long): List<Image>? {
             val images = mutableListOf<Image>()
             repeat(count) {
                 if (int != 40) return null
@@ -90,7 +91,7 @@ class FirmwareOffer private constructor(
                 if (!rangeWithin(size)) return null
                 val offset = uint32()
                 val length = uint32()
-                if (offset + length > size) return null
+                if (offset + length > size || (length > 0 && offset < tableEnd)) return null
                 if (length > 0 && tag in imageTags) images += Image(tag, offset, offset + length)
             }
             return images

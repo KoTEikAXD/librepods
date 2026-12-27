@@ -35,11 +35,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -50,20 +48,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
-import androidx.health.connect.client.HealthConnectClient
-import androidx.health.connect.client.PermissionController
-import androidx.health.connect.client.permission.HealthPermission
-import androidx.health.connect.client.records.HeartRateRecord
 import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.google.accompanist.permissions.isGranted
 import com.google.accompanist.permissions.rememberMultiplePermissionsState
 import com.google.accompanist.permissions.rememberPermissionState
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.bluetooth.nearbyDevicesPermissions
 import me.kavishdevar.librepods.presentation.screens.settings.PrivilegedAccessSetting
@@ -73,6 +62,7 @@ import me.kavishdevar.librepods.presentation.components.primitives.StyledListIte
 import me.kavishdevar.librepods.presentation.components.primitives.styledListItem
 import me.kavishdevar.librepods.presentation.components.primitives.StyledListItemOrientation
 import me.kavishdevar.librepods.presentation.icons.MaterialIcons
+import me.kavishdevar.librepods.presentation.utils.rememberHeartRatePermission
 
 private enum class PermissionStep { BLUETOOTH, NOTIFICATIONS, PHONE, MICROPHONE, HEALTH, OVERLAY, PRIVILEGED }
 
@@ -106,36 +96,9 @@ fun PermissionsPage(
     val accessState by access.state.collectAsState()
     var privilegedRequested by rememberSaveable { mutableStateOf(false) }
     val canDrawOverlays = remember { mutableStateOf(Settings.canDrawOverlays(context)) }
-    var healthAvailable by remember { mutableStateOf(HealthConnectClient.getSdkStatus(context) == HealthConnectClient.SDK_AVAILABLE) }
-    var healthGranted by remember { mutableStateOf(false) }
-    var healthLoaded by remember { mutableStateOf(false) }
-    var resumeCount by remember { mutableIntStateOf(0) }
-    val healthPermission = remember { HealthPermission.getWritePermission(HeartRateRecord::class) }
-    val healthClient = remember(healthAvailable) {
-        if (healthAvailable) runCatching { HealthConnectClient.getOrCreate(context) }.getOrNull() else null
-    }
-    LaunchedEffect(healthClient, resumeCount) {
-        healthLoaded = false
-        healthGranted = try {
-            withTimeoutOrNull(3_000) {
-                withContext(Dispatchers.IO) {
-                    healthClient?.permissionController?.getGrantedPermissions()?.contains(healthPermission) == true
-                }
-            } == true
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (expectedReadFailure: Exception) {
-            // Health Connect may be missing, unbound or refuse the query; that reads as not granted.
-            false
-        }
-        healthLoaded = true
-    }
-    val healthPermissions = rememberLauncherForActivityResult(
-        PermissionController.createRequestPermissionResultContract()
-    ) { granted ->
-        healthGranted = healthPermission in granted
-        advance(PermissionStep.HEALTH)
-    }
+    val health = rememberHeartRatePermission { advance(PermissionStep.HEALTH) }
+    val healthGranted = health?.granted == true
+    val healthLoaded = health == null || health.granted != null
     val overlayPermission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         canDrawOverlays.value = Settings.canDrawOverlays(context)
         advance(PermissionStep.OVERLAY)
@@ -168,8 +131,8 @@ fun PermissionsPage(
             PermissionStep.MICROPHONE -> if (microphonePermissionState.status.isGranted) advance(PermissionStep.MICROPHONE)
                 else request(PermissionStep.MICROPHONE) { microphonePermissionState.launchPermissionRequest() }
             PermissionStep.HEALTH -> if (healthLoaded) {
-                if (healthClient == null || healthGranted) advance(PermissionStep.HEALTH)
-                else request(PermissionStep.HEALTH) { healthPermissions.launch(setOf(healthPermission)) }
+                if (health == null || healthGranted) advance(PermissionStep.HEALTH)
+                else request(PermissionStep.HEALTH, health.request)
             }
             PermissionStep.OVERLAY -> if (canDrawOverlays.value) advance(PermissionStep.OVERLAY)
                 else request(PermissionStep.OVERLAY) { requestOverlay() }
@@ -182,17 +145,8 @@ fun PermissionsPage(
         }
     }
 
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                canDrawOverlays.value = Settings.canDrawOverlays(context)
-                healthAvailable = HealthConnectClient.getSdkStatus(context) == HealthConnectClient.SDK_AVAILABLE
-                resumeCount++
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        canDrawOverlays.value = Settings.canDrawOverlays(context)
     }
 
     val scrollState = rememberScrollState()
@@ -340,16 +294,16 @@ fun PermissionsPage(
             val animatedHealthConnectIconColor by animateColorAsState(if (healthGranted) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
             val animatedHealthConnectContainerColor by animateColorAsState(if (healthGranted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)
 
-            if (healthClient != null) StyledListItem(
+            if (health != null) StyledListItem(
                 contentText = stringResource(R.string.permission_healthconnect),
                 onClick = if (canRequest && healthLoaded && !healthGranted) {
                     {
                         grantAllStep = null
-                        request(PermissionStep.HEALTH) { healthPermissions.launch(setOf(healthPermission)) }
+                        request(PermissionStep.HEALTH, health.request)
                     }
                 } else null,
                 supportingText = permissionSummary(R.string.permission_description_healthconnect,
-                    healthGranted.takeIf { healthLoaded }),
+                    health.granted),
                 leadingContent = {
                     Box(
                         modifier = Modifier
@@ -431,7 +385,7 @@ fun PermissionsPage(
                         .weight(1f),
                     enabled = grantAllStep == null && pendingStep == null && (!bluetoothPermissionsState.allPermissionsGranted ||
                         !notificationPermissionState.status.isGranted || !phonePermissionState.allPermissionsGranted ||
-                        !microphonePermissionState.status.isGranted || (healthClient != null && !healthGranted) ||
+                        !microphonePermissionState.status.isGranted || (health != null && !healthGranted) ||
                         !canDrawOverlays.value || !accessState.connected)
                 ) {
                     Text(

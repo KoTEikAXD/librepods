@@ -23,7 +23,9 @@ import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.data.StemPressType
 import me.kavishdevar.librepods.core.devices.AppleDevice
 import me.kavishdevar.librepods.core.devices.AppleSettings
+import me.kavishdevar.librepods.core.devices.BaseCapability
 import me.kavishdevar.librepods.core.devices.ConnectionState
+import me.kavishdevar.librepods.core.devices.stemCapabilities
 import me.kavishdevar.librepods.core.devices.supportsStemSwipeScrolling
 import me.kavishdevar.librepods.presentation.components.primitives.StyledList
 import me.kavishdevar.librepods.presentation.components.primitives.styledListItem
@@ -50,6 +52,7 @@ fun StemAppRuleScreen(
         StemAppRuleContent(settings, packageName, appName ?: stringResource(R.string.stem_app_rules_unavailable_app),
             connected, writing, supportsStemSwipeScrolling(metadata), service != null, error, navigateBack,
             navigateToPressAction, navigateToSwipeAction, setup,
+            capabilities = metadata.model.stemCapabilities,
             onRemove = {
                 val currentSession = device.state.value.controlSession == session &&
                     device.connectionState.value == ConnectionState.CONNECTED
@@ -77,16 +80,17 @@ internal fun StemAppRuleContent(
     supportsSwipeActions: Boolean, accessibilityAvailable: Boolean, @StringRes error: Int?,
     navigateBack: (() -> Unit)?, onPress: (String, StemPressType) -> Unit, onSwipe: () -> Unit,
     onAccessibility: () -> Unit, onRemove: () -> Unit,
+    capabilities: Set<BaseCapability> = emptySet(),
 ) {
     val rule = settings.stemAppRules[packageName]
     StemRulesPage(appName, navigateBack) {
         StemRulesStatus(connected, writing, error)
         for ((side, title) in listOf("left" to R.string.left, "right" to R.string.right)) {
-            StyledList(title = stringResource(title), key = Triple(settings, side, writing)) {
+            StyledList(title = stringResource(title), key = listOf(settings, side, writing, capabilities)) {
                 for (type in stemClickTypes) {
                     val overrideAction = rule.stemRuleAction(side, type)
                     val action = overrideAction ?: settings.stemClickAction(side, type)
-                    val label = stringResource(displayedStemAction(action, type).stemActionLabel())
+                    val label = action.stemActionSummary(type, capabilities)
                     styledListItem(modifier = Modifier.testTag("stem-app-$side-${type.name}"),
                         contentText = stringResource(type.stemPressLabel()),
                         supportingText = if (overrideAction == null) stringResource(R.string.stem_app_rule_inherited, label) else label,
@@ -95,8 +99,8 @@ internal fun StemAppRuleContent(
             }
         }
         if (supportsSwipeActions || rule?.swipeAction != null) StyledList(
-            key = Triple(rule?.swipeAction, settings.stemSwipeAction, writing)) {
-            val label = stringResource((rule?.swipeAction ?: settings.stemSwipeAction).stemSwipeLabel())
+            key = listOf(rule?.swipeAction, settings.stemSwipeAction, writing, supportsSwipeActions)) {
+            val label = (rule?.swipeAction ?: settings.stemSwipeAction).stemSwipeSummary(supportsSwipeActions)
             styledListItem(modifier = Modifier.testTag("stem-app-swipe"),
                 contentText = stringResource(R.string.stem_swipe_action_title),
                 supportingText = if (rule?.swipeAction == null) stringResource(R.string.stem_app_rule_inherited, label) else label,

@@ -150,11 +150,12 @@ def validate_options(values):
         require(values.get(name) == expected, "Native build option mismatch: " + name)
 
 
-def validate_game_config(source):
+def validate_app_config(source):
     fields = dict(re.findall(r"public static final (?:int|boolean) (\w+) = (\d+|true|false);", source))
     for name, expected in (("GAME_RECEIVER_TARGET_MS", "60"), ("GAME_RECEIVER_TARGET_LOCKED", "false"),
-                           ("PRIVATE_GAME_KEEP_FLUSH_BASELINE", "false")):
-        require(fields.get(name) == expected, "Game Mode app build option mismatch: " + name)
+                           ("PRIVATE_GAME_KEEP_FLUSH_BASELINE", "false"), ("HEARING_BENCH", "false"),
+                           ("PRIVATE_AUDIOGRAM_TRIAL", "false"), ("FIND_MY_RUST", "false")):
+        require(fields.get(name) == expected, "Public app build option mismatch: " + name)
 
 
 def source_tree(path):
@@ -218,6 +219,7 @@ def compile_contract(cache_path, source):
                 "encoder_interface.cpp": ROOT / "android/app/src/main/cpp/eld/encoder_interface.cpp",
                 "pixel17_runtime.cpp": ROOT / "android/app/src/main/cpp/eld/pixel17_runtime.cpp",
                 "psy_main.cpp": source / "libAACenc/src/psy_main.cpp",
+                "aacenc.cpp": source / "libAACenc/src/aacenc.cpp",
                 "owned_fdk_encoder.cpp": ROOT / "android/app/src/main/cpp/eld/owned_fdk_encoder.cpp",
                 "aacenc_lib.cpp": source / "libAACenc/src/aacenc_lib.cpp"}
     found = {}
@@ -273,7 +275,8 @@ def source_bundle(results, build_tools, notices_dir):
            b"#define WAV_BITS 32\n#define SAMPLE_BITS 32")
     require(q31 in tree["libSYS/include/machine_type.h"].replace(b"\r\n", b"\n"),
             "Encoder source does not contain its Q31 PCM definition")
-    for unit, overlay in (("psy_main.cpp", "owned_fdk_stereo.inc"), ("aacenc_lib.cpp", "owned_fdk_hearing.inc")):
+    for unit, overlay in (("psy_main.cpp", "owned_fdk_stereo.inc"), ("aacenc_lib.cpp", "owned_fdk_hearing.inc"),
+                          ("aacenc.cpp", "owned_fdk_gain.inc")):
         require(f'#include "{overlay}"'.encode() in tree["libAACenc/src/" + unit] and
                 tree.get("libAACenc/src/" + overlay) == (ROOT / "android/app/src/main/cpp/eld" / overlay).read_bytes(),
                 "Encoder source does not match the configured overlay: " + overlay)
@@ -287,6 +290,7 @@ def source_bundle(results, build_tools, notices_dir):
     require(pin is not None and pin[1] == FDK_REVISION and digest is not None, "FDK source pin changed")
     files = {"fdk-aac/" + name: data for name, data in tree.items()}
     for name in ("LICENSE", "android/app/src/main/cpp/eld/owned_fdk.cmake",
+                 "android/app/src/main/cpp/eld/owned_fdk_gain.inc",
                  "android/app/src/main/cpp/eld/owned_fdk_hearing.inc",
                  "android/app/src/main/cpp/eld/owned_fdk_stereo.inc",
                  "android/app/src/main/cpp/eld/owned_fdk_encoder.cpp", "android/app/src/main/cpp/eld/owned_fdk_encoder.h",
@@ -373,6 +377,18 @@ def self_test():
         else:
             raise AssertionError("Incorrect encoder notice accepted")
     validate_options(NATIVE_OPTIONS)
+    options = ("GAME_RECEIVER_TARGET_LOCKED", "PRIVATE_GAME_KEEP_FLUSH_BASELINE",
+               "HEARING_BENCH", "PRIVATE_AUDIOGRAM_TRIAL", "FIND_MY_RUST")
+    config = "public static final int GAME_RECEIVER_TARGET_MS = 60;\n" + "".join(
+        f"public static final boolean {option} = false;\n" for option in options)
+    validate_app_config(config)
+    for option in options:
+        try:
+            validate_app_config(config.replace(option + " = false", option + " = true"))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Unexpected public app option accepted: " + option)
     check_private_trials(compiler_defines("clang -DLIBREPODS_HEARING_BENCH=0"))
     check_private_trials({})
     for flag in ("LIBREPODS_HEARING_BENCH", "LIBREPODS_RTP_TRIAL"):
@@ -448,7 +464,7 @@ def main():
     notices_dir = ROOT / "android/app/build/generated/eld-assets/aac-eld"
     for variant in ("debug", "release"):
         config = ROOT / "android/app/build/generated/source/buildConfig" / variant / "me/kavishdevar/librepods/BuildConfig.java"
-        validate_game_config(config.read_text())
+        validate_app_config(config.read_text())
         apks = list((ROOT / "android/app/build/outputs/apk" / variant).glob("*.apk"))
         require(len(apks) == 1, "Expected exactly one " + variant + " APK")
         results.append(verify(apks[0], notices_dir, version + ("-debug" if variant == "debug" else ""),

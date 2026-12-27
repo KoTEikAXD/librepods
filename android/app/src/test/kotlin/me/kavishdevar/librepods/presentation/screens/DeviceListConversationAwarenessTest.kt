@@ -6,6 +6,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.core.app.ApplicationProvider
@@ -31,6 +32,8 @@ import org.mockito.ArgumentMatchers.eq
 import org.mockito.Mockito.`when`
 import org.mockito.Mockito.doAnswer
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.timeout
+import org.mockito.Mockito.verify
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
@@ -46,6 +49,24 @@ class DeviceListConversationAwarenessTest {
 
     @Test fun materialWaitsForModeOnProOneWithoutConversationAwareness() = homeListeningMode(DesignSystem.Material)
     @Test fun appleWaitsForModeOnProOneWithoutConversationAwareness() = homeListeningMode(DesignSystem.Apple)
+
+    @Test fun accessibleDisconnectButtonLeavesSettingsNavigationOnTheRow() {
+        val device = connectedAirPods(AppleMetadata(name = "My pair"), MutableStateFlow(AppleState()))
+        val opened = mutableListOf<MacAddress>()
+        compose.setContent {
+            LibrePodsTheme(designSystem = DesignSystem.Apple) {
+                DeviceListScreen(mapOf(address to device), {}, { opened += it }, {})
+            }
+        }
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        compose.onNodeWithText(context.getString(R.string.listening_mode_reading)).assertDoesNotExist()
+        compose.onNodeWithText(context.getString(R.string.conversation_awareness)).assertDoesNotExist()
+        compose.onNodeWithText("My pair").performClick()
+        compose.onNodeWithContentDescription(context.getString(R.string.device_disconnect_description, "My pair"))
+            .performClick()
+        verify(device, timeout(2_000)).disconnect()
+        compose.runOnIdle { assertEquals(listOf(address), opened) }
+    }
 
     private fun homeListeningMode(design: DesignSystem) {
         val metadata = AppleMetadata(name = "AirPods Pro", model = AirPodsModel.AIRPODS_PRO_1, modelNumber = "A2084")

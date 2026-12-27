@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QByteArray>
 #include <QSettings>
+#include <QRegularExpression>
 #include <optional>
 #include "battery.hpp"
 #include "enums.h"
@@ -14,7 +15,11 @@ class DeviceInfo : public QObject
 {
     Q_OBJECT
     Q_PROPERTY(QString batteryStatus READ batteryStatus WRITE setBatteryStatus NOTIFY batteryStatusChanged)
-    Q_PROPERTY(int noiseControlMode READ noiseControlModeInt WRITE setNoiseControlModeInt NOTIFY noiseControlModeChangedInt)
+    Q_PROPERTY(int noiseControlMode READ noiseControlModeInt NOTIFY noiseControlModeChangedInt)
+    Q_PROPERTY(QList<int> listeningModes READ listeningModes NOTIFY listeningOptionsChanged)
+    Q_PROPERTY(QVariantMap playbackSettings READ playbackSettings NOTIFY playbackSettingsChanged)
+    Q_PROPERTY(bool adaptiveSupported READ adaptiveSupported NOTIFY modelChanged)
+    Q_PROPERTY(bool oneBudANCSupported READ oneBudANCSupported NOTIFY modelChanged)
     Q_PROPERTY(bool conversationalAwareness READ conversationalAwareness WRITE setConversationalAwareness NOTIFY conversationalAwarenessChanged)
     Q_PROPERTY(bool hearingAidEnabled READ hearingAidEnabled NOTIFY hearingAidReportChanged)
     Q_PROPERTY(bool hearingAidReported READ hearingAidReported NOTIFY hearingAidReportChanged)
@@ -33,6 +38,12 @@ class DeviceInfo : public QObject
     Q_PROPERTY(QString magicAccEncKey READ magicAccEncKeyHex CONSTANT)
 
 public:
+    enum PlaybackSetting {
+        PressSpeed = 0x17, HoldDuration = 0x18, SwipeDuration = 0x23, SwipeVolume = 0x25,
+        PersonalizedVolume = 0x26, AllowOff = 0x34, SleepDetection = 0x35
+    };
+    Q_ENUM(PlaybackSetting)
+
     explicit DeviceInfo(QObject *parent = nullptr) : QObject(parent), m_battery(new Battery(this)), m_earDetection(new EarDetection(this)) {
         connect(getBattery(), &Battery::batteryStatusChanged, this, &DeviceInfo::updateBatteryStatus);
         connect(getBattery(), &Battery::primaryChanged, this, &DeviceInfo::primaryChanged);
@@ -57,12 +68,86 @@ public:
             m_noiseControlMode = mode;
             emit noiseControlModeChanged(mode);
             emit noiseControlModeChangedInt(static_cast<int>(mode));
+            emit listeningOptionsChanged();
         }
     }
     int noiseControlModeInt() const { return static_cast<int>(noiseControlMode()); }
-    void setNoiseControlModeInt(int mode) { setNoiseControlMode(static_cast<NoiseControlMode>(mode)); }
 
-    bool conversationalAwareness() const { return m_conversationalAwareness; }
+    bool adaptiveSupported() const
+    {
+        return model() == AirPodsModel::AirPodsPro2Lightning || model() == AirPodsModel::AirPodsPro2USBC ||
+               model() == AirPodsModel::AirPodsPro3 || model() == AirPodsModel::AirPods4ANC ||
+               model() == AirPodsModel::AirPods5 || model() == AirPodsModel::AirPods5Wireless ||
+               model() == AirPodsModel::AirPodsMax2;
+    }
+
+    bool oneBudANCSupported() const
+    {
+        return !isModelHeadset(model()) && (model() == AirPodsModel::AirPodsPro || adaptiveSupported());
+    }
+
+    bool newerPro() const
+    {
+        return model() == AirPodsModel::AirPodsPro2Lightning || model() == AirPodsModel::AirPodsPro2USBC ||
+               model() == AirPodsModel::AirPodsPro3;
+    }
+
+    QList<int> listeningModes() const
+    {
+        if (!oneBudANCSupported() && !isModelHeadset(model())) return {};
+        QList<int> modes;
+        const int allowOff = m_playbackReports.value(AllowOff);
+        if (allowOff == 1 || (!allowOff && (!newerPro() || noiseControlMode() == NoiseControlMode::Off)))
+            modes << int(NoiseControlMode::Off);
+        modes << int(NoiseControlMode::NoiseCancellation) << int(NoiseControlMode::Transparency);
+        if (adaptiveSupported()) modes << int(NoiseControlMode::Adaptive);
+        return modes;
+    }
+
+    QVariantMap playbackSettings() const
+    {
+        QVariantMap result;
+        for (auto [id, value] : m_playbackReports.asKeyValueRange())
+            if (supportsPlaybackSetting(id)) result.insert(QString::number(id), value);
+        return result;
+    }
+
+    QByteArray playbackCommand(int id, int value) const
+    {
+        if (!validPlaybackValue(id, value) || !supportsPlaybackSetting(id) || !m_playbackReports.contains(id))
+            return {};
+        return ControlCommand::createCommand(id, value);
+    }
+
+    void applyControlReport(const QByteArray &data)
+    {
+        using namespace AirPodsPackets;
+        if (data.size() != 11 || !data.startsWith(ControlCommand::HEADER)) return;
+        if (data.startsWith(HearingAid::HEADER)) {
+            setHearingAidReport(HearingAid::parseState(data));
+            return;
+        }
+        if (data[8] || data[9] || data[10]) return;
+        if (data.startsWith(NoiseControl::HEADER)) {
+            if (auto mode = NoiseControl::parseMode(data)) setNoiseControlMode(*mode);
+        } else if (data.startsWith(AdaptiveNoise::HEADER)) {
+            const auto level = static_cast<quint8>(data[7]);
+            if (level <= 100) setAdaptiveNoiseLevel(level);
+        } else if (auto enabled = ConversationalAwareness::parseState(data)) {
+            setConversationalAwareness(*enabled);
+        } else if (auto enabled = OneBudANCMode::parseState(data)) {
+            setOneBudANCMode(*enabled);
+        } else {
+            const int id = quint8(data[6]), value = quint8(data[7]);
+            if (!validPlaybackValue(id, value) || m_playbackReports.value(id, -1) == value) return;
+            m_playbackReports.insert(id, value);
+            emit playbackSettingsChanged();
+            if (id == AllowOff) emit listeningOptionsChanged();
+        }
+    }
+
+    bool conversationalAwareness() const { return m_conversationalAwareness.value_or(false); }
+    bool acceptsSpeechEvents() const { return m_conversationalAwareness.value_or(true); }
     void setConversationalAwareness(bool enabled)
     {
         if (m_conversationalAwareness != enabled)
@@ -122,6 +207,8 @@ public:
         {
             m_model = model;
             emit modelChanged();
+            emit listeningOptionsChanged();
+            emit playbackSettingsChanged();
         }
     }
 
@@ -133,11 +220,28 @@ public:
     void setMagicAccEncKey(const QByteArray &key) { m_magicAccEncKey = key; }
     QString magicAccEncKeyHex() const { return QString::fromUtf8(m_magicAccEncKey.toHex()); }
 
-    QString modelNumber() const { return m_modelNumber; }
-    void setModelNumber(const QString &modelNumber) { m_modelNumber = modelNumber; }
-
-    QString manufacturer() const { return m_manufacturer; }
-    void setManufacturer(const QString &manufacturer) { m_manufacturer = manufacturer; }
+    bool applyMetadata(const QByteArray &data)
+    {
+        if (!data.startsWith(AirPodsPackets::Parse::METADATA) || data.size() < 11) return false;
+        // The device name, model and manufacturer are the first three terminated fields.
+        const auto fields = data.mid(11).split('\0');
+        if (fields.size() < 4 || fields[1].isEmpty()) return false;
+        // Prefer the third version string, then the first. Only recognize public build IDs.
+        static const QRegularExpression build(QStringLiteral("\\A([1-9][0-9]?)[A-Z][0-9]+[a-z]?\\z"));
+        int major = 0;
+        for (int index : {10, 4}) {
+            if (fields.size() <= index + 1) continue;
+            major = build.match(QString::fromLatin1(fields[index])).captured(1).toInt();
+            if (major) break;
+        }
+        if (m_firmwareMajor != major) {
+            m_firmwareMajor = major;
+            emit playbackSettingsChanged();
+        }
+        setDeviceName(QString::fromUtf8(fields[0]));
+        setModel(parseModelNumber(QString::fromUtf8(fields[1])));
+        return true;
+    }
 
     QString bluetoothAddress() const { return m_bluetoothAddress; }
     void setBluetoothAddress(const QString &address)
@@ -174,9 +278,12 @@ public:
         setModel(AirPodsModel::Unknown);
         m_battery->reset();
         setBatteryStatus("");
-        setNoiseControlMode(NoiseControlMode::Off);
+        m_playbackReports.clear();
+        m_firmwareMajor = 0;
+        setNoiseControlMode(NoiseControlMode::Unknown);
         setOneBudANCMode(false);
         setConversationalAwareness(false);
+        m_conversationalAwareness.reset();
         setAdaptiveNoiseLevel(50);
         setBluetoothAddress("");
         getEarDetection()->reset();
@@ -217,6 +324,8 @@ signals:
     void batteryStatusChanged(const QString &status);
     void noiseControlModeChanged(NoiseControlMode mode);
     void noiseControlModeChangedInt(int mode);
+    void listeningOptionsChanged();
+    void playbackSettingsChanged();
     void conversationalAwarenessChanged(bool enabled);
     void hearingAidReportChanged();
     void adaptiveNoiseLevelChanged(int level);
@@ -228,8 +337,32 @@ signals:
 
 private:
     QString m_batteryStatus;
-    NoiseControlMode m_noiseControlMode = NoiseControlMode::Transparency;
-    bool m_conversationalAwareness = false;
+    NoiseControlMode m_noiseControlMode = NoiseControlMode::Unknown;
+    static bool validPlaybackValue(int id, int value)
+    {
+        switch (id) {
+        case PressSpeed: case HoldDuration: case SwipeDuration: return value >= 0 && value <= 2;
+        case SwipeVolume: case PersonalizedVolume: case AllowOff: case SleepDetection: return value == 1 || value == 2;
+        default: return false;
+        }
+    }
+
+    bool supportsPlaybackSetting(int id) const
+    {
+        switch (id) {
+        case PressSpeed: case HoldDuration:
+            return model() == AirPodsModel::AirPods3 || model() == AirPodsModel::AirPods4 || oneBudANCSupported();
+        case SwipeVolume: case SwipeDuration: return newerPro() || model() == AirPodsModel::AirPods5Wireless;
+        case SleepDetection: return m_firmwareMajor >= 8 && (model() == AirPodsModel::AirPods4 || adaptiveSupported());
+        case PersonalizedVolume: return model() == AirPodsModel::AirPods4 || adaptiveSupported();
+        case AllowOff: return newerPro();
+        default: return false;
+        }
+    }
+
+    QHash<int, int> m_playbackReports;
+    int m_firmwareMajor = 0;
+    std::optional<bool> m_conversationalAwareness;
     std::optional<bool> m_hearingAidEnabled;
     int m_adaptiveNoiseLevel = 50;
     QString m_deviceName;
@@ -238,8 +371,6 @@ private:
     QByteArray m_magicAccEncKey;
     bool m_oneBudANCMode = false;
     AirPodsModel m_model = AirPodsModel::Unknown;
-    QString m_modelNumber;
-    QString m_manufacturer;
     QString m_bluetoothAddress;
     EarDetection *m_earDetection;
 };

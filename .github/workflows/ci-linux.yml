@@ -25,6 +25,8 @@ jobs:
           cmake -S . -B build -G Ninja -DBUILD_TESTING=ON
           cmake --build build --parallel 2
           ctest --test-dir build --output-on-failure
+          mkdir -p build/translations
+          cp build/librepods_*.qm build/translations/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -33,3 +35,5 @@ jobs:
           path: |
             linux/build/librepods
             linux/build/librepods-ctl
+            linux/build/translations/*.qm
+          if-no-files-found: error

@@ -8,10 +8,97 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import me.kavishdevar.librepods.utils.MeterPlan
+import me.kavishdevar.librepods.utils.TestQuietMode
 import org.junit.Assert.*
 import org.junit.Test
 
 class SealChecksTest {
+    private class Quiet : TestQuietMode {
+        var active = false
+        var changes = 0
+        var allowed = true
+        var opening: CompletableDeferred<Unit>? = null
+        override suspend fun begin(): Boolean {
+            if (!allowed) return false
+            if (!active) changes++
+            active = true
+            opening?.await()
+            return true
+        }
+        override fun end() {
+            if (active) changes++
+            active = false
+        }
+    }
+
+    @Test fun noNotificationGapThroughFitAndBothEarsOrAfterSuccess() = runBlocking {
+        val quiet = Quiet()
+        val checks = SealChecks(this, quiet) { true }
+        for (stage in listOf(SealCheck.ROOM, SealCheck.FIT, SealCheck.LISTENING)) {
+            checks.start(stage) {
+                assertTrue(quiet.active)
+                checks.continueQuietly()
+            }
+            yield()
+            assertTrue(quiet.active)
+            assertEquals(1, quiet.changes)
+        }
+        checks.start(SealCheck.LISTENING) { assertTrue(quiet.active) }
+        yield()
+        assertFalse(quiet.active)
+        assertEquals(2, quiet.changes)
+    }
+
+    @Test fun gapExitFailedEarAndStandaloneFitAllReleaseQuietMode() = runBlocking {
+        val quiet = Quiet()
+        val checks = SealChecks(this, quiet) { true }
+        checks.start(SealCheck.ROOM) { checks.continueQuietly() }
+        yield()
+        checks.stop()
+        assertFalse(quiet.active)
+        checks.start(SealCheck.LISTENING) { assertTrue(quiet.active) }
+        yield()
+        assertFalse(quiet.active)
+        checks.start(SealCheck.FIT) { assertTrue(quiet.active) }
+        yield()
+        assertFalse(quiet.active)
+        checks.start(SealCheck.ENCODER) { assertFalse(quiet.active) }
+        yield()
+        assertEquals(6, quiet.changes)
+    }
+
+    @Test fun cancellingWhileAndroidConfirmsCannotPlayOrLeaveQuietModeOn() = runBlocking {
+        val quiet = Quiet().apply { opening = CompletableDeferred() }
+        val checks = SealChecks(this, quiet) { true }
+        checks.start(SealCheck.FIT) { fail("Unexpected playback") }
+        yield()
+        assertTrue(quiet.active)
+        checks.stop()
+        yield()
+        assertFalse(quiet.active)
+        quiet.allowed = false
+        checks.start(SealCheck.LISTENING) { fail("Unexpected tones") }
+        yield()
+        assertTrue(checks.quietUnavailable)
+        checks.dismissQuietWarning()
+        assertFalse(checks.quietUnavailable)
+        quiet.allowed = true
+        quiet.opening = null
+        checks.start(SealCheck.LISTENING) { assertTrue(quiet.active) }
+        yield()
+        assertFalse(quiet.active)
+        assertEquals(4, quiet.changes)
+    }
+
+    @Test fun losingWindowFocusBeforeDispatchAlsoBlocksChecksWithoutQuietMode() = runBlocking {
+        var focused = true
+        val checks = SealChecks(this) { focused }
+        checks.start(SealCheck.FIT) { fail("Unexpected playback") }
+        focused = false
+        yield()
+        assertFalse(checks.busy)
+    }
+
     @Test fun cancelBeforeDispatchReleasesTheControls() = runBlocking {
         val checks = SealChecks(this) { true }
         checks.start(SealCheck.COMPARISON) { fail("Cancelled before dispatch") }

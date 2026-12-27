@@ -54,14 +54,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,12 +74,15 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleStartEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.drop
-import kotlinx.coroutines.launch
 import me.kavishdevar.librepods.R
 import me.kavishdevar.librepods.core.data.apple.BuddyState
 import me.kavishdevar.librepods.presentation.components.primitives.MaterialButtonStyle
@@ -111,41 +113,48 @@ fun HeadTrackingScreen(
     val settings = uiState.settings
 
     val motionOwner = remember(viewModel) { Any() }
-    val gestureOwner = remember(viewModel) { Any() }
+    var gestureOwner by remember(viewModel) { mutableStateOf<Any?>(null) }
+    var gestureText by remember(viewModel) { mutableStateOf("") }
+    fun stopTest() {
+        val owner = gestureOwner
+        gestureOwner = null
+        gestureText = ""
+        if (owner != null) viewModel.stopHeadTracking(owner)
+    }
+
     var motionRequested by remember(viewModel) { mutableStateOf(true) }
-    val motionPlaying = motionRequested && state.headTrackingState == BuddyState.ACTIVE
-    val previewRunning = motionRequested && state.headTrackingState != BuddyState.INACTIVE
+    var subscribed by remember(viewModel) { mutableStateOf(false) }
+    val motionPlaying = subscribed && state.headTrackingState == BuddyState.ACTIVE
+    val previewRunning = subscribed && state.headTrackingState != BuddyState.INACTIVE
     val motionStatus = when {
         !motionRequested -> R.string.head_gesture_preview_paused
-        state.headTrackingState == BuddyState.WAITING -> R.string.head_gesture_preview_waiting
+        subscribed && state.headTrackingState == BuddyState.WAITING -> R.string.head_gesture_preview_waiting
         !motionPlaying -> R.string.head_gesture_preview_unavailable
         else -> null
     }
     val previewAction = stringResource(if (previewRunning) R.string.head_gesture_preview_pause else R.string.head_gesture_preview_start)
     val toggleMotion: () -> Unit = {
         if (previewRunning) {
+            stopTest()
             viewModel.stopHeadTracking(motionOwner)
+            subscribed = false
             motionRequested = false
         } else {
             motionRequested = true
-            viewModel.startHeadTracking(motionOwner)
+            subscribed = viewModel.startHeadTracking(motionOwner)
         }
     }
 
-    DisposableEffect(viewModel, motionOwner, gestureOwner) {
-        viewModel.startHeadTracking(motionOwner)
-        onDispose {
-            viewModel.stopHeadTracking(motionOwner)
-            viewModel.stopHeadTracking(gestureOwner)
+    LifecycleStartEffect(viewModel, state.controlSession, state.stemPrimaryGeneration) {
+        if (motionRequested) subscribed = viewModel.startHeadTracking(motionOwner)
+        onStopOrDispose {
+            stopTest()
+            if (subscribed) viewModel.stopHeadTracking(motionOwner)
+            subscribed = false
         }
     }
 
     val backdrop = rememberLayerBackdrop()
-
-    var gestureText by remember { mutableStateOf("") }
-    val coroutineScope = rememberCoroutineScope()
-
-
     val scrollState = rememberScrollState()
 
     StyledScaffold(
@@ -221,29 +230,42 @@ fun HeadTrackingScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(bottom = 8.dp).semantics { liveRegion = LiveRegionMode.Polite })
                 }
-                Plot(motionPlaying)
-                if (motionRequested) motionReadings(viewModel, state)?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 8.dp))
+                key(viewModel, state.controlSession, state.budRoleRaw, state.stemPrimaryGeneration, state.stemOwnerGeneration) {
+                    Plot(motionPlaying)
+                    if (subscribed) motionReadings(viewModel, state)?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 8.dp))
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(16.dp))
 
-                LaunchedEffect(gestureText) {
+                LaunchedEffect(gestureText, gestureOwner) {
                     if (gestureText.isNotEmpty()) {
                         delay(3.seconds)
-                        gestureText = ""
+                        stopTest()
                     }
                 }
             }
             val gestureTextValue = stringResource(R.string.shake_your_head_or_nod)
             val nod = stringResource(R.string.head_gesture_yes)
             val shake = stringResource(R.string.head_gesture_no)
+            val unavailable = stringResource(R.string.head_gesture_preview_unavailable)
             StyledButton(
+                enabled = gestureOwner == null,
                 onClick = {
+                    val owner = Any()
+                    gestureOwner = owner
                     gestureText = gestureTextValue
-                    coroutineScope.launch {
-                        viewModel.detectHeadGestures(gestureOwner) { gestureText = if (it) nod else shake }
+                    val started = viewModel.detectHeadGestures(owner) { accepted ->
+                        if (gestureOwner === owner) {
+                            gestureOwner = null
+                            gestureText = if (accepted) nod else shake
+                        }
+                    }
+                    if (!started) {
+                        gestureOwner = null
+                        gestureText = unavailable
                     }
                 },
                 backdrop = backdrop,
@@ -323,21 +345,23 @@ fun HeadTrackingScreen(
 
 @Composable
 private fun Plot(playing: Boolean) {
-    val acceleration by HeadTracking.angularVelocity.collectAsState()
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     val maxPoints = 100
     val points = remember { mutableStateListOf<Pair<Float, Float>>() }
 
     var maxAbs by remember { mutableFloatStateOf(1000f) }
 
-    LaunchedEffect(acceleration, playing) {
-        if (!playing) return@LaunchedEffect
-        points.add(Pair(acceleration.horizontal, acceleration.vertical))
-        if (points.size > maxPoints) {
-            points.removeAt(0)
+    LaunchedEffect(lifecycle, playing) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            points.clear()
+            maxAbs = 1000f
+            if (playing) HeadTracking.angularVelocity.collect { acceleration ->
+                points.add(Pair(acceleration.horizontal, acceleration.vertical))
+                if (points.size > maxPoints) points.removeAt(0)
+                val currentMax = points.maxOf { maxOf(abs(it.first), abs(it.second)) }
+                maxAbs = maxOf(currentMax * 1.2f, 1000f)
+            }
         }
-
-        val currentMax = points.maxOf { maxOf(abs(it.first), abs(it.second)) }
-        maxAbs = maxOf(currentMax * 1.2f, 1000f)
     }
 
     val horizontalColor = MaterialTheme.colorScheme.primary

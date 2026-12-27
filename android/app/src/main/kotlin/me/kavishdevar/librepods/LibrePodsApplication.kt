@@ -8,7 +8,6 @@ import me.kavishdevar.librepods.audio.CommunicationAudioController
 import me.kavishdevar.librepods.utils.NativeGameModeController
 import me.kavishdevar.librepods.utils.BluetoothIdentitySettings
 import me.kavishdevar.librepods.core.bluetooth.MacAddress
-import androidx.health.connect.client.HealthConnectClient
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
@@ -47,15 +46,6 @@ class LibrePodsApplication: Application(), XposedServiceHelper.OnServiceListener
 
     val recordingRepository by lazy { RecordingRepository(applicationContext) }
     val heartRateRepository by lazy { HeartRateRepository(database.heartRateDao()) }
-
-    val healthConnectClient: HealthConnectClient? by lazy {
-        val status = HealthConnectClient.getSdkStatus(this)
-        if (status == HealthConnectClient.SDK_AVAILABLE) {
-            HealthConnectClient.getOrCreate(this)
-        } else {
-            null
-        }
-    }
 
     lateinit var islandWindow: IslandWindow
         private set

@@ -44,7 +44,8 @@ int main(int argc, char **argv)
     if (!server.listen(path)) qFatal("Cannot start test server");
     QIODevice *current = nullptr;
     bool reopened = false;
-    LocalCommands::serve(server, &app, [&] { reopened = true; }, [&] { return current; });
+    QList<int> modes{1, 2};
+    LocalCommands::serve(server, &app, [&] { reopened = true; }, [&] { return current; }, [&] { return modes; });
     run({"noise:transparency"}, 1, "No AirPods");
     FailedWrite failed;
     failed.open(QIODevice::WriteOnly);
@@ -56,6 +57,10 @@ int main(int argc, char **argv)
     QBuffer device;
     device.open(QIODevice::WriteOnly);
     current = &device;
+    run({"noise:adaptive"}, 1, "unavailable");
+    run({"noise:off"}, 1, "unavailable");
+    if (!device.data().isEmpty()) qFatal("Unsupported mode reached the AirPods");
+    modes = {0, 1, 2, 3};
     QLocalServer second;
     if (!startOrReopen(second, path) || second.isListening()) qFatal("Second instance failed");
     for (const auto &command : {"noise:off", "noise:anc", "noise:transparency", "noise:adaptive"})
