@@ -153,6 +153,7 @@ internal fun SpatialCalibrationScreen(
                         Text(stringResource(message), style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurface, textAlign = TextAlign.Center,
                             modifier = Modifier.fillMaxWidth())
+                        if (!running) result?.reason?.let { Text("Debug: $it", color = MaterialTheme.colorScheme.onSurface) }
                         val remaining = progress?.secondsRemaining?.takeIf { running && stage != SpatialCalibrationStage.READY && it > 0 }
                         if (remaining != null) {
                             Text(pluralStringResource(R.plurals.spatial_calibration_seconds, remaining, remaining),
