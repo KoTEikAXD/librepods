@@ -58,7 +58,7 @@ internal class RootHeadTrackerProbe(
         }
         lease.start()
         try {
-            if (!lease.prepared.await(3_000, TimeUnit.MILLISECONDS)) lease.stop("startup_timeout")
+            if (!lease.prepared.await(6_000, TimeUnit.MILLISECONDS)) lease.stop("startup_timeout")
         } catch (_: InterruptedException) { Thread.currentThread().interrupt(); lease.stop("cancelled") }
         return lease.state()
     }
@@ -128,7 +128,7 @@ internal class RootHeadTrackerProbe(
         private val cleanupLock = Any()
         private val started = now()
         private val deadline = seconds?.let { started + it * 1_000L } ?: Long.MAX_VALUE
-        private val startupDeadline = minOf(started + 3_000, deadline)
+        private val startupDeadline = minOf(started + 6_000, deadline)
         private val timer = if (normal) null else Timer("head-tracker-deadline", true)
         @Volatile private var sink: HeadTrackerSinkSession? = null
         @Volatile private var ready = false
@@ -232,6 +232,10 @@ internal class RootHeadTrackerProbe(
                     handshake = current.halHandshake
                     if (handshake) break
                     Thread.sleep(25)
+                }
+                // Android registers a new HID sensor asynchronously, after the HAL handshake.
+                while (now() < startupDeadline - 500 && readEligible(true).headTrackerPresent != true) {
+                    Thread.sleep(100)
                 }
                 mutate(false) {
                     val state = readEligible(true)
