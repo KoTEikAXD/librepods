@@ -215,6 +215,10 @@ internal class RootHeadTrackerProbe(
                 while (ownerCheckedAt == Long.MIN_VALUE && !stopping.get() && now() < firstOwnerDeadline) Thread.sleep(5)
                 val initial = readEligible(true)
                 before = checkNotNull(initial.device())
+                // Some systems report the saved tracker preference as off until the tracker is discovered.
+                fun unchanged(state: SpatialAudioAccess.State) =
+                    if (initial.headTrackerPresent == true) state.device() == before
+                    else state.device()?.enabled == before?.enabled
                 mutate(false) {
                     requireLive(true)
                     check(readEligible(true).device() == before) { "state_changed" }
@@ -224,7 +228,7 @@ internal class RootHeadTrackerProbe(
                 while (true) {
                     requireLive(true)
                     if (now() >= nextStartupRead) {
-                        check(readEligible(true).device() == before) { "state_changed" }
+                        check(unchanged(readEligible(true))) { "state_changed" }
                         nextStartupRead = now() + 250
                     }
                     val current = checkNotNull(sink)
@@ -239,7 +243,10 @@ internal class RootHeadTrackerProbe(
                 }
                 mutate(false) {
                     val state = readEligible(true)
-                    check(state.device() == before && state.headTrackerPresent == true) { "head_tracker_not_discovered" }
+                    check(state.headTrackerPresent == true) { "head_tracker_not_discovered" }
+                    check(unchanged(state)) { "state_changed" }
+                    // With the tracker discovered, this is the real preference to keep or restore.
+                    if (initial.headTrackerPresent != true) before = state.device()
                     if (before?.headTracking == false) {
                         attempted = true
                         restoreReason = "pending"
