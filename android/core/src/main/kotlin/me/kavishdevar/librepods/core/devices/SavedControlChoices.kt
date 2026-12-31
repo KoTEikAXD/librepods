@@ -7,15 +7,21 @@ val AppleState.listeningMode: Int?
     get() = (requestedControls[ControlCommandIdentifier.LISTENING_MODE]
         ?: controlStates[ControlCommandIdentifier.LISTENING_MODE])?.firstOrNull()?.toInt()?.takeIf { it in 1..4 }
 
-/** Saved intent is a fallback only, never a received report or an instruction to the accessory. */
+/**
+ * Saved intent is a fallback only, never a received report. Auto-connect is the exception: it is this
+ * phone's own choice, so it wins over the report and is sent to the accessory again on each connection.
+ */
 fun AppleState.effectiveControl(id: ControlCommandIdentifier, settings: AppleSettings): ByteArray? =
-    requestedControls[id] ?: controlStates[id]?.takeIf { id in liveControlReports } ?: savedControlValue(id, settings) ?: controlStates[id]
+    requestedControls[id]
+        ?: savedControlValue(id, settings)?.takeIf { id == ControlCommandIdentifier.SMART_ROUTING_MODE }
+        ?: controlStates[id]?.takeIf { id in liveControlReports } ?: savedControlValue(id, settings) ?: controlStates[id]
 
 fun savedControlKey(id: ControlCommandIdentifier): String? = when (id) {
     ControlCommandIdentifier.MIC_MODE -> "desired_microphone_side"
     ControlCommandIdentifier.EAR_DETECTION_CONFIG -> "desired_ear_detection"
     ControlCommandIdentifier.LISTENING_MODE_CONFIGS -> "desired_noise_modes_cycle"
     ControlCommandIdentifier.VOLUME_SWIPE_INTERVAL -> "desired_swipe_duration"
+    ControlCommandIdentifier.SMART_ROUTING_MODE -> "desired_auto_connect"
     else -> null
 }
 
@@ -26,6 +32,7 @@ fun savedControlValue(id: ControlCommandIdentifier, settings: AppleSettings): By
         ControlCommandIdentifier.EAR_DETECTION_CONFIG -> when (value) { "on" -> 2; "off" -> 1; else -> null }
         ControlCommandIdentifier.LISTENING_MODE_CONFIGS -> value.toIntOrNull(16)?.takeIf { it in 1..15 && it.countOneBits() >= 2 }
         ControlCommandIdentifier.VOLUME_SWIPE_INTERVAL -> value.toIntOrNull()?.takeIf { it in 0..2 }
+        ControlCommandIdentifier.SMART_ROUTING_MODE -> when (value) { "on" -> 1; "off" -> 2; else -> null }
         else -> null
     } ?: return null
     return byteArrayOf(number.toByte())
@@ -39,6 +46,7 @@ fun savedControlChoice(id: ControlCommandIdentifier, raw: ByteArray): String? {
         ControlCommandIdentifier.EAR_DETECTION_CONFIG -> when (number) { 2 -> "on"; 1 -> "off"; else -> null }
         ControlCommandIdentifier.LISTENING_MODE_CONFIGS -> number.takeIf { it in 1..15 && it.countOneBits() >= 2 }?.toString(16)?.padStart(2, '0')
         ControlCommandIdentifier.VOLUME_SWIPE_INTERVAL -> number.takeIf { it in 0..2 }?.toString()
+        ControlCommandIdentifier.SMART_ROUTING_MODE -> when (number) { 1 -> "on"; 2 -> "off"; else -> null }
         else -> null
     }
 }
