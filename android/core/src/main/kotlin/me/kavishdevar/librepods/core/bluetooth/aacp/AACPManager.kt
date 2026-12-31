@@ -91,6 +91,7 @@ import me.kavishdevar.librepods.core.devices.ChargeToFullResult
 import me.kavishdevar.librepods.core.devices.chargeToFullAvailability
 import me.kavishdevar.librepods.core.devices.currentBudLevels
 import me.kavishdevar.librepods.core.devices.cachedControlStates
+import me.kavishdevar.librepods.core.devices.savedControlValue
 import me.kavishdevar.librepods.core.devices.withAudioRoute
 import me.kavishdevar.librepods.core.devices.withControlReport
 import me.kavishdevar.librepods.core.devices.selectedGainSwipe
@@ -686,9 +687,17 @@ class AACPManager(private val device: AppleDevice,
             startup?.inlineStartedMs?.let { started ->
                 Log.i(TAG, "Stem discovery WX session=${startup.session} requested=$requested elapsedMs=${SystemClock.elapsedRealtime() - started}")
             }
+            restoreAutoConnectChoice(expected)
             return ownsAudioSocket(expected)
         }
         return false
+    }
+
+    /** The buds can forget this phone's auto-connect choice, so repeat it on each connection. */
+    private fun restoreAutoConnectChoice(expected: BluetoothSocket) {
+        val id = ControlCommandIdentifier.SMART_ROUTING_MODE
+        val value = savedControlValue(id, device.settings.value) ?: return
+        sendControlCommand(id.value, value, expectedSocket = expected)
     }
 
     private suspend fun openSettingsService(expected: BluetoothSocket, hearingCapability: Boolean,
@@ -753,6 +762,7 @@ class AACPManager(private val device: AppleDevice,
         sendCountryCode(expected)
         delay(200.milliseconds)
         sendRequestMagicKeys((MagicKeyType.IRK.value + MagicKeyType.ENC_KEY.value).toByte(), expected)
+        restoreAutoConnectChoice(expected)
         startInitialSettingsRead(startup)
     }
 
