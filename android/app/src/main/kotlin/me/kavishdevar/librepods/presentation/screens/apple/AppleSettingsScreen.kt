@@ -19,6 +19,20 @@
 package me.kavishdevar.librepods.presentation.screens.apple
 
 import androidx.compose.runtime.getValue
+import android.content.Context
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.edit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
+import me.kavishdevar.librepods.presentation.components.primitives.StyledSlider
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 import android.annotation.SuppressLint
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -214,7 +228,70 @@ internal fun nativeSpatialSection(
                     R.string.spatial_head_tracking_recalibrate else R.string.spatial_calibration_entry_description),
                     onClick = setup, enabled = connected && !headTracking.audioBusy)
             }
+            KeyedRow("head-prediction", "slider") {
+                item { _, _ -> HeadPredictionSlider() }
+            }
         }
+    }
+}
+
+private const val PREDICTION_PROPERTY = "audio.spatializer.prediction_duration_ms"
+private const val PREDICTION_MODULE_FILE = "/data/adb/modules/airpods_spatial_tweaks/system.prop"
+private const val DEFAULT_PREDICTION_MILLIS = 120
+
+@Composable
+private fun HeadPredictionSlider() {
+    val preferences = LocalContext.current.getSharedPreferences("head_prediction", Context.MODE_PRIVATE)
+    var millis by remember {
+        mutableFloatStateOf(preferences.getInt("millis", DEFAULT_PREDICTION_MILLIS).toFloat())
+    }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    StyledSlider(
+        label = "Прогноз поворота головы: ${millis.roundToInt()} мс",
+        value = millis,
+        onValueChange = { millis = it },
+        valueRange = 50f..200f,
+        steps = 14,
+        independent = true,
+        description = status ?: "Больше: меньше отставание, но звук может «перелетать». " +
+            "После смены звук прервётся на пару секунд.",
+        enabled = !busy,
+        onValueChangeFinished = {
+            val chosen = millis.roundToInt()
+            busy = true
+            scope.launch {
+                status = if (applyHeadPrediction(chosen) == chosen) {
+                    preferences.edit { putInt("millis", chosen) }
+                    "Применено: $chosen мс. Выключи и снова включи Head Tracking."
+                } else "Не получилось применить. Проверь рут для LibrePods."
+                busy = false
+            }
+        },
+    )
+}
+
+/**
+ * Android reads this property when it creates the head pose controller, so audioserver is restarted.
+ * Returns the value Android reports afterwards. [millis] is a number, never user text.
+ */
+private suspend fun applyHeadPrediction(millis: Int): Int? = runInterruptible(Dispatchers.IO) {
+    val command = "R=\$(command -v resetprop || echo /data/adb/ap/bin/resetprop); " +
+        "\$R $PREDICTION_PROPERTY $millis; " +
+        "[ -f $PREDICTION_MODULE_FILE ] && " +
+        "sed -i 's/^$PREDICTION_PROPERTY=.*/$PREDICTION_PROPERTY=$millis/' $PREDICTION_MODULE_FILE; " +
+        "killall audioserver; getprop $PREDICTION_PROPERTY"
+    try {
+        val process = ProcessBuilder("su", "-c", command).start()
+        if (process.waitFor(10, TimeUnit.SECONDS)) {
+            process.inputStream.bufferedReader().use { it.readText() }.trim().toIntOrNull()
+        } else {
+            process.destroy()
+            null
+        }
+    } catch (ignored: IOException) {
+        null
     }
 }
 
